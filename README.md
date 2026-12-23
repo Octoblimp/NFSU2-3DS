@@ -22,8 +22,8 @@ Local Wireless races up to six New 3DS consoles against each other.
 - A **New 3DS, New 3DS XL or New 2DS XL** with custom firmware (Luma3DS)
   and FBI. An Old 3DS or 2DS can't run it: it has too little memory and too
   little speed.
-- The 3DS's **DSP firmware** dumped to `sdmc:/3ds/dspfirm.cdc` (or `sdmc:/dspfirm.cdc` if
-  using CIA version), for the sound. From the Rosalina menu (L + D-Pad Down + SELECT): Miscellaneous
+- The 3DS's **DSP firmware** dumped to `sdmc:/3ds/dspfirm.cdc` (the same place for
+  the CIA and the .3dsx), for the sound. From the Rosalina menu (L + D-Pad Down + SELECT): Miscellaneous
   options > Dump DSP firmware.
 - **Your own PC copy** of Need for Speed: Underground 2, installed (the
   folder `SPEED2.EXE` is in). The port has only been tested with the **US
@@ -210,7 +210,7 @@ language at boot.
 | `Language=FR` | the game's language: `EN`, `FR`, `DE`, `IT`, `ES`, `NL`, `SV` or `DA`, if its `LANGUAGES/<name>.bin` is in the game data folder (the apps copy every one your PC game has); English otherwise. With more than one on the card, a picker shows at boot and goes on by itself after 7 seconds; `Language=ASK`, or holding SELECT as the game starts, makes it wait for a choice |
 | `Region=US` | which region's version of the game to be: its cars, badges and cheat codes (see [Regions](#regions)) |
 | `Mods=CarPack,HudSkin` | which mods in `mods/` load, and in what order (`Mods=off` turns them all off); without the line, all of them load |
-| `HwVideo=0` | plays the movies on the CPU instead of the New 3DS's video hardware |
+| `HwVideo=0` | converts the movies' colours on the CPU instead of the video hardware |
 | `DebugLogging=1` | writes a debug log, `sdmc:/nfsu2_debug.txt`, as the game runs; off without the line |
 
 ### Regions

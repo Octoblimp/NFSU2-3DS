@@ -493,10 +493,10 @@ static void loadTimeEnd(const char* step) {
 //   DebugMenuEnabled 1 puts the Debug Menu's DEBUG item on the main menu from
 //                    boot (#448); without it, L + R held with D-Pad Up, Up,
 //                    Down on the main menu shows it until the game closes.
-//   HwVideo          1 (default) plays the boot movies through the New 3DS's
-//                    hardware H.264 decoder when GameDir/video/<name>.mvd
-//                    exists (tools/fmv_mvd_pack.py); 0 forces the software
-//                    VP6 decoder everywhere. See movie.c.
+//   HwVideo          1 (default) plays the boot movies' VP6 with the Y2R block
+//                    converting their colour; 0 does it all on the CPU; 2 is
+//                    the hardware H.264 decoder, test only: it froze some
+//                    consoles (#560). See movie.h.
 //   HwVideoSelfTest  1 replaces every movie with mvd_player.c's test card,
 //                    to check that display path on hardware without an MVD
 //                    (Azahar). Default 0.
@@ -861,7 +861,7 @@ typedef struct {
 	int  wirelessTest;
 	int  wirelessTestSeconds;
 	int  wirelessTestConsoles;
-	bool hwVideo;
+	int hwVideo;
 	bool hwVideoSelfTest;
 	// The Dbg* keys; see above.
 	bool  haveDbgSpawn;
@@ -1042,7 +1042,7 @@ static bool loadConfig(int argc, char** argv, Config* out) {
 	out->wirelessTest = 0;
 	out->wirelessTestSeconds = 60;
 	out->wirelessTestConsoles = 2;
-	out->hwVideo = true;
+	out->hwVideo = 1;
 	out->hwVideoSelfTest = false;
 	out->haveDbgSpawn = false;
 	out->dbgSpawn[4] = 0.0f;
@@ -1251,7 +1251,7 @@ static bool loadConfig(int argc, char** argv, Config* out) {
 		} else if (strcmp(key, "WirelessTestConsoles") == 0) {
 			out->wirelessTestConsoles = atoi(val);
 		} else if (strcmp(key, "HwVideo") == 0) {
-			out->hwVideo = atoi(val) != 0;
+			out->hwVideo = atoi(val);
 		} else if (strcmp(key, "HwVideoSelfTest") == 0) {
 			out->hwVideoSelfTest = atoi(val) != 0;
 		} else if (strcmp(key, "DbgSpawn") == 0) {
@@ -43491,6 +43491,10 @@ static bool raceStartTrack(int i) {
 		dlog(b);
 		return false;
 	}
+	// NotifyEnterEvent's last step (0x80126384): GPSManager::Stop. Here, where
+	// the race is sure to run, so every way into one takes it (#559); a race
+	// that will not start leaves the player's GPS alone.
+	gps_stop();
 	// The field first, because its draws decide which grid position the
 	// player itself takes. Career: RaceStarter::AddCareerEventAIOpponents,
 	// run once per race start, so a multi-track event picks its field again

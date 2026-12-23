@@ -23,9 +23,7 @@ AccessControlInfo:
   DescVersion                   : 2
   ReleaseKernelMajor            : "02"
   # 2.44 (8.0.0+), up from 2.33: the kernel only gives a process the linear
-  # heap at 0x30000000 -- the mapping the New 3DS's hardware video decoder
-  # (mvd:STD, mvd_player.c) can address -- when its ExHeader declares 2.44 or
-  # later. makerom reads this field as decimal (2.33 was descriptor 0x0221).
+  # heap at 0x30000000 when its ExHeader declares 2.44 or later. makerom reads this field as decimal (2.33 was descriptor 0x0221).
   ReleaseKernelMinor            : "44"
 
   UseExtSaveData                : false
@@ -220,15 +218,11 @@ AccessControlInfo:
    # The perf tour's nol2 step switches the L2 off and on through it.
    - ptm:sysm
    - dsp::DSP
-   # Hardware H.264 decode for the boot movies (mvd_player.c). New 3DS only;
-   # the code asks srv whether it is registered before connecting, and falls
-   # back to the software VP6 decoder when it is not.
-   - mvd:STD
-   # Hardware YUV->RGB for the software VP6 path (#197, vp6_display.c). Hosted
-   # by the camera module, which is deliberately not in Dependency below: it
-   # has a separate New 3DS title, and pm matches running modules by exact
-   # title ID, so naming the Old 3DS one could start a second camera module
-   # on a New 3DS. If y2r:u is not running, VP6 converts on the CPU instead.
+   # No mvd:STD (#560): the hardware H.264 decoder froze some consoles at the
+   # first boot movie, and only the CIA ever had it. The movies now decode as
+   # the .3dsx always decoded them, VP6 with y2r:u below.
+   # Hardware YUV->RGB for the boot movies (#197, vp6_display.c). Hosted by
+   # the camera module, which Dependency below starts with the title.
    - y2r:u
    # Local wireless (#321a, wireless.c's udsInit): the consoles race each other
    # over UDS. udsInit takes ndm:u's exclusive state too, which is above.
@@ -251,6 +245,13 @@ SystemControlInfo:
   Dependency:
     ac: 0x0004013000002402
     am: 0x0004013000001502
+    # y2r:u's module. sm holds a request for a service that is not registered
+    # until it is, so without this line a console with no camera module running
+    # hung in y2rInit() (#560). The plain ID is right on a New 3DS too: pm
+    # drops the New 3DS bits from every dependency before it matches or loads.
+    camera: 0x0004013000001602
+    # dsp::DSP's module, for the same reason: ndspInit() waits for it.
+    dsp: 0x0004013000001a02
     cfg: 0x0004013000001702
     gsp: 0x0004013000001c02
     hid: 0x0004013000001d02
@@ -258,6 +259,3 @@ SystemControlInfo:
     pdn: 0x0004013000002102
     ptm: 0x0004013000002202
     nwm: 0x0004013000002d02
-    # New 3DS-only MVD sysmodule, launched with this title so mvd:STD is
-    # registered while the boot movies play. 0x2000xxxx = N3DS-only title.
-    mvd: 0x0004013020004102
