@@ -493,10 +493,10 @@ static void loadTimeEnd(const char* step) {
 //   DebugMenuEnabled 1 puts the Debug Menu's DEBUG item on the main menu from
 //                    boot (#448); without it, L + R held with D-Pad Up, Up,
 //                    Down on the main menu shows it until the game closes.
-//   HwVideo          1 (default) plays the boot movies' VP6 with the Y2R block
-//                    converting their colour; 0 does it all on the CPU; 2 is
-//                    the hardware H.264 decoder, test only: it froze some
-//                    consoles (#560). See movie.h.
+//   HwVideo          1 (default) plays the boot movies through the New 3DS's
+//                    hardware H.264 decoder when GameDir/video/<name>.mvd
+//                    exists (tools/fmv_mvd_pack.py); 0 forces the software
+//                    VP6 decoder everywhere. See movie.c.
 //   HwVideoSelfTest  1 replaces every movie with mvd_player.c's test card,
 //                    to check that display path on hardware without an MVD
 //                    (Azahar). Default 0.
@@ -861,7 +861,7 @@ typedef struct {
 	int  wirelessTest;
 	int  wirelessTestSeconds;
 	int  wirelessTestConsoles;
-	int hwVideo;
+	bool hwVideo;
 	bool hwVideoSelfTest;
 	// The Dbg* keys; see above.
 	bool  haveDbgSpawn;
@@ -1042,7 +1042,7 @@ static bool loadConfig(int argc, char** argv, Config* out) {
 	out->wirelessTest = 0;
 	out->wirelessTestSeconds = 60;
 	out->wirelessTestConsoles = 2;
-	out->hwVideo = 1;
+	out->hwVideo = true;
 	out->hwVideoSelfTest = false;
 	out->haveDbgSpawn = false;
 	out->dbgSpawn[4] = 0.0f;
@@ -1251,7 +1251,7 @@ static bool loadConfig(int argc, char** argv, Config* out) {
 		} else if (strcmp(key, "WirelessTestConsoles") == 0) {
 			out->wirelessTestConsoles = atoi(val);
 		} else if (strcmp(key, "HwVideo") == 0) {
-			out->hwVideo = atoi(val);
+			out->hwVideo = atoi(val) != 0;
 		} else if (strcmp(key, "HwVideoSelfTest") == 0) {
 			out->hwVideoSelfTest = atoi(val) != 0;
 		} else if (strcmp(key, "DbgSpawn") == 0) {
@@ -43491,10 +43491,6 @@ static bool raceStartTrack(int i) {
 		dlog(b);
 		return false;
 	}
-	// NotifyEnterEvent's last step (0x80126384): GPSManager::Stop. Here, where
-	// the race is sure to run, so every way into one takes it (#559); a race
-	// that will not start leaves the player's GPS alone.
-	gps_stop();
 	// The field first, because its draws decide which grid position the
 	// player itself takes. Career: RaceStarter::AddCareerEventAIOpponents,
 	// run once per race start, so a multi-track event picks its field again
@@ -55149,7 +55145,7 @@ static bool buildSetupMessage(const Config* cfg, bool haveAudioHw, char* out, si
 		break;
 	}
 	if (!haveAudioHw)
-		SETUP_APPEND("No DSP firmware (sdmc:/3ds/dspfirm.cdc or sdmc:/dspfirm.cdc). The game cannot start without "
+		SETUP_APPEND("No DSP firmware (sdmc:/3ds/dspfirm.cdc). The game cannot start without "
 			"it. Dump it from the Rosalina menu (L + Down + Select): Miscellaneous "
 			"options > Dump DSP firmware.\n");
 #undef SETUP_APPEND
@@ -60051,7 +60047,7 @@ int main(int argc, char* argv[])
 
 	// libctru's ndspInit() loads a DSP "component" onto the ARM11's DSP
 	// coprocessor, which requires Nintendo's DSP firmware to be present at
-	// sdmc:/3ds/dspfirm.cdc or the SD root (dumped by the user via Luma3DS's Rosalina menu
+	// sdmc:/3ds/dspfirm.cdc (dumped by the user via Luma3DS's Rosalina menu
 	// -> "Miscellaneous options..." -> "Dump DSP firmware" -- it can't be
 	// bundled with this project since it's Nintendo's copyrighted firmware).
 	// Confirmed via real-hardware testing (session 22, 2026-08-30): when this
@@ -60068,7 +60064,7 @@ int main(int argc, char* argv[])
 	// starts at 0.7). A no-op when audio is down.
 	applyAudioOptions(&gProfile.options);
 	if (!haveAudioHw) {
-		dlog("NDSP unavailable (dump dspfirm.cdc via Luma3DS Rosalina menu > "
+		dlog("NDSP unavailable (dump sdmc:/3ds/dspfirm.cdc via Luma3DS Rosalina menu > "
 			"Miscellaneous options... > Dump DSP firmware) -- running silent");
 		bootState = BOOT_DONE; // no audio available -- skip straight through
 	} else if (!haveConfig) {

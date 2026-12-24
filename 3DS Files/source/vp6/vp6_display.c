@@ -365,17 +365,14 @@ bool vp6_player_open(Vp6Player *p, const char *path, int downscaleDiv) {
     }
 
     /* #197: connect to y2r:u now, so movie.c's open log already names the
-     * colour path; y2r_configure() confirms it once the size is known. The
-     * CIA starts its module (camera, app.rsf); a .3dsx has what its host has.
-     * Ask srv first: y2rInit() waits forever for a service that is not
-     * registered (#560). Not on Azahar, which always has y2r:u and never
-     * answers the question. */
+     * colour path; y2r_configure() confirms it once the size is known. Not
+     * listed as an app.rsf dependency: y2r:u lives in the camera module,
+     * which has a separate New 3DS title, and pm matches a running module by
+     * exact title ID -- naming the Old 3DS one could start a second camera
+     * module on a New 3DS. If it is not running, this fails and the CPU
+     * path runs. */
     if (g_hw_colour) {
-        s64 emu = 0;
-        bool reg = R_SUCCEEDED(svcGetSystemInfo(&emu, 0x20000, 0)) && emu != 0;
-        Result rc = reg ? 0 : srvIsServiceRegistered(&reg, "y2r:u");
-        if (R_SUCCEEDED(rc))
-            rc = reg ? y2rInit() : -1;
+        Result rc = y2rInit();
         p->y2r = R_SUCCEEDED(rc);
         if (!p->y2r) {
             char b[96];

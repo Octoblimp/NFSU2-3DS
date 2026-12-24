@@ -19,13 +19,11 @@ typedef struct MoviePlayer {
     Vp6Player vp6;
 } MoviePlayer;
 
-/* nfsu2_config.txt's HwVideo (default 1) and HwVideoSelfTest (default off).
- * 1: the VP6 movies, their colour converted by the Y2R block. 0: VP6 all on
- * the CPU. 2: the H.264 copies on the MVD block, which froze some consoles
- * outright (#560) -- a test setting, and app.rsf no longer grants it.
+/* nfsu2_config.txt's HwVideo (default on) and HwVideoSelfTest (default off).
+ * HwVideo=0 forces the VP6 path everywhere, for A/B comparison on a New 3DS.
  * HwVideoSelfTest=1 replaces every movie with mvd_player.c's test card,
  * hardware or not. */
-void movie_set_policy(int hwVideo, bool hwSelfTest);
+void movie_set_policy(bool hwVideo, bool hwSelfTest);
 
 /* mvdPath may be NULL (no hardware version of this clip). */
 bool movie_open(MoviePlayer *m, const char *mvdPath, const char *vp6Path, int vp6DownscaleDiv);

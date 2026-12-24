@@ -15,6 +15,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 // ---------------------------------------------------------------- .dspm
 
@@ -1115,54 +1116,14 @@ static void streamThread(void* arg)
 
 // ---------------------------------------------------------------- lifecycle
 
-// The DSP firmware, kept for the run: ndsp reloads it from this buffer after
-// a sleep or a HOME-Menu trip.
-static void* s_dspFirm;
-
-static bool loadDspFirm(void)
-{
-	char msg[128];
-	if (s_dspFirm) return true;
-	const char* own   = envIsHomebrew() ? "sdmc:/3ds/dspfirm.cdc" : "sdmc:/dspfirm.cdc";
-	const char* other = envIsHomebrew() ? "sdmc:/dspfirm.cdc" : "sdmc:/3ds/dspfirm.cdc";
-	const char* path = own;
-	FILE* f = fopen(path, "rb");
-	if (!f) { path = other; f = fopen(path, "rb"); }
-	if (!f) {
-		snprintf(msg, sizeof(msg), "audio: no DSP firmware at %s or %s", own, other);
-		dbglog_line(NULL, msg);
-		return false;
-	}
-	fseek(f, 0, SEEK_END);
-	long n = ftell(f);
-	fseek(f, 0, SEEK_SET);
-	void* buf = (n > 0 && n < 0x100000) ? malloc((size_t)n) : NULL;
-	bool ok = buf && fread(buf, 1, (size_t)n, f) == (size_t)n;
-	fclose(f);
-	if (!ok) {
-		free(buf);
-		snprintf(msg, sizeof(msg), "audio: %s could not be read", path);
-		dbglog_line(NULL, msg);
-		return false;
-	}
-	s_dspFirm = buf;
-	ndspUseComponent(s_dspFirm, (u32)n, 0xFF, 0x7F);
-	snprintf(msg, sizeof(msg), "audio: DSP firmware from %s (%ld bytes)", path, n);
-	dbglog_line(NULL, msg);
-	return true;
-}
-
 bool audioInit(void)
 {
 	if (s_ready) return true;
 
-	// The DSP firmware (dumped with Rosalina), at sdmc:/3ds/ or the SD root
-	// (#562; the CIA looks at the root first). libctru's ndspInit() would only
-	// read sdmc:/3ds/dspfirm.cdc, and faults deep inside ndspSetCounter rather
-	// than failing when there is none, so the file is read here and handed over
-	// with ndspUseComponent (libctru's own masks for it); without one, ndsp is
-	// never touched.
-	if (!loadDspFirm())
+	// libctru's ndspInit() loads a DSP component from sdmc:/3ds/dspfirm.cdc and
+	// does not reliably fail when it is missing -- it faults deep inside
+	// ndspSetCounter -- so check for the file before touching ndsp at all.
+	if (access("sdmc:/3ds/dspfirm.cdc", F_OK) != 0)
 		return false;
 	if (R_FAILED(ndspInit()))
 		return false;

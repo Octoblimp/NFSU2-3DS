@@ -10,24 +10,24 @@
  * jumps straight back onto the wall clock, the frames in between decoded (H.264
  * needs them as references) but never transferred. */
 
-static bool g_mvd = false;
+static bool g_hwVideo = true;
 static bool g_hwSelfTest = false;
 
 static void movie_log(const char *msg) {
     dbglog_line("[movie] ", msg);
 }
 
-void movie_set_policy(int hwVideo, bool hwSelfTest) {
-    g_mvd = hwVideo == 2;
+void movie_set_policy(bool hwVideo, bool hwSelfTest) {
+    g_hwVideo = hwVideo;
     g_hwSelfTest = hwSelfTest;
     /* HwVideo=0 is the all-CPU baseline: no MVD, and no Y2R under VP6. */
-    vp6_set_hw_colour(hwVideo != 0);
+    vp6_set_hw_colour(hwVideo);
 }
 
 bool movie_open(MoviePlayer *m, const char *mvdPath, const char *vp6Path, int vp6DownscaleDiv) {
     char b[700];
     memset(m, 0, sizeof(*m));
-    if (mvdPath && (g_mvd || g_hwSelfTest)) {
+    if (mvdPath && (g_hwVideo || g_hwSelfTest)) {
         if (mvd_player_open(&m->mvd, mvdPath, g_hwSelfTest)) {
             m->hw = true;
             snprintf(b, sizeof(b), "%s: %s", mvdPath, movie_backend(m));
@@ -36,7 +36,8 @@ bool movie_open(MoviePlayer *m, const char *mvdPath, const char *vp6Path, int vp
         }
     }
     if (vp6_player_open(&m->vp6, vp6Path, vp6DownscaleDiv)) {
-        snprintf(b, sizeof(b), "%s: %s", vp6Path, movie_backend(m));
+        snprintf(b, sizeof(b), "%s: %s%s", vp6Path, movie_backend(m),
+                 !mvdPath ? " (no hardware version)" : !g_hwVideo ? " (HwVideo=0)" : "");
         movie_log(b);
         return true;
     }

@@ -60,10 +60,8 @@ APP_VERSION_MINOR	:= 0
 #   arrival animation (#552) (the user: "This can be version 1.0.3").
 # 1.0.4: cover stars on the world map (#556) and PR #6 without its touch
 #   screen (#557) (the user: "mark the release v1.0.4").
-# 1.0.5: the CIA's boot freeze (#560) and the GPS rings in races (#559) (the user:
-#   "Ship it out as the next version on GH, v1.0.5").
 # MINOR has 6 bits (0..63), MICRO 4 (0..15).
-APP_VERSION_MICRO	:= 5
+APP_VERSION_MICRO	:= 4
 
 # The HOME Menu banner (a spinning 3D logo, CGFX), its stereo sound and the
 # icon, made from the PC data by tools/make_banner.py (build_cia.ps1 runs it

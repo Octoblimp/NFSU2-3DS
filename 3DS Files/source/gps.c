@@ -2231,12 +2231,8 @@ bool gps_is_target(const float target[3]) {
 	return true;
 }
 
-// The arrival cancels the path and leaves the manager started (+0x1C), as in
-// retail, so `started` alone kept the rings pulsing on a spot already reached,
-// through the race begun there and back in free roam after it (#559). The
-// status is what says the GPS is on.
 bool gps_icon(float out[2]) {
-	if (gps_status() == GPS_STATUS_IDLE)
+	if (!mgr.started)
 		return false;
 	out[0] = mgr.icon[0];
 	out[1] = mgr.icon[1];
