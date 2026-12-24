@@ -43491,6 +43491,10 @@ static bool raceStartTrack(int i) {
 		dlog(b);
 		return false;
 	}
+	// NotifyEnterEvent's last step (0x80126384): GPSManager::Stop. Here, where
+	// the race is sure to run, so every way into one takes it (#559); a race
+	// that will not start leaves the player's GPS alone.
+	gps_stop();
 	// The field first, because its draws decide which grid position the
 	// player itself takes. Career: RaceStarter::AddCareerEventAIOpponents,
 	// run once per race start, so a multi-track event picks its field again
