@@ -520,6 +520,7 @@ struct Model3D {
 	// and then the set bits are not read at all.
 	const u8* sceneryOn;
 	void*    verts;       // linearAlloc: numVerts * VERTEX_SIZE
+	bool     barriersMirrored;   // model3d_mirror_barriers()
 	u16*     indices;     // linearAlloc: numIndices * 2
 
 	float    bbmin[3];
@@ -6119,6 +6120,48 @@ void model3d_set_scenery(Model3D* m, const u8* setOn)
 {
 	if (m)
 		m->sceneryOn = setOn;
+}
+
+// Retail scales the matrix of every instance flagged 0x200 -- the three
+// XO_TrackBarrier models, 5622 of them in L4RA -- by -1 along its own x. The
+// port's instances are baked into the section, so the arrows turn here
+// instead: their panel is centred on that axis with u running 0..1 across it,
+// so mirrored it shows 1 - u, moving the other way as the scroll is added
+// after. The frame is the same both ways round to 2 cm. Only the barriers use
+// these two textures.
+#define BARRIER_ARROWS_A 0xEFF8F36Au   // OBJ_TRACKBARRIERB_NEON_, scrolls
+#define BARRIER_ARROWS_B 0x944F4C9Cu   // the low barrier's
+
+int model3d_mirror_barriers(Model3D* m, bool mirrored)
+{
+	if (!m || m->barriersMirrored == mirrored || !m->texHashes)
+		return 0;
+	u8* seen = NULL;
+	int n = 0;
+	for (int b = 0; b < m->numBatches; b++) {
+		const ModelBatch* mb = &m->batches[b];
+		if (mb->texIndex < 0 || mb->texIndex >= m->numTextures)
+			continue;
+		const u32 h = m->texHashes[mb->texIndex];
+		if (h != BARRIER_ARROWS_A && h != BARRIER_ARROWS_B)
+			continue;
+		if (!seen && !(seen = (u8*)calloc(1, (size_t)m->numVerts / 8 + 1)))
+			return 0;
+		for (u32 i = mb->firstIndex; i < mb->firstIndex + mb->indexCount; i++) {
+			const u32 v = m->indices[i];
+			if (v >= (u32)m->numVerts || (seen[v >> 3] & (1u << (v & 7))))
+				continue;
+			seen[v >> 3] |= (u8)(1u << (v & 7));
+			float* u = (float*)((u8*)m->verts + v * VERTEX_SIZE + 24);
+			*u = 1.0f - *u;
+			n++;
+		}
+	}
+	free(seen);
+	m->barriersMirrored = mirrored;
+	if (n)
+		GSPGPU_FlushDataCache(m->verts, (u32)m->numVerts * VERTEX_SIZE);
+	return n;
 }
 
 // ------------------------------------------------------------ ground probe

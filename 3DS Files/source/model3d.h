@@ -915,6 +915,12 @@ void model3d_set_untextured_paint(Model3D* m, u32 rgba);
 // before that. NULL, the default, draws every batch and reads no set bits.
 void model3d_set_scenery(Model3D* m, const u8* setOn);
 
+// ScenerySectionHeader::FlipObjectsOnBackwardsTrack (SPEED2.EXE 0x5DB4B0): the
+// race barriers mirrored for a race run backwards, so their arrows point the
+// way it goes, or put back. Does nothing when `m` already stands that way.
+// Returns how many vertices it changed.
+int model3d_mirror_barriers(Model3D* m, bool mirrored);
+
 // Highest drivable surface directly under (`x`,`y`) that is no higher than
 // `zMax`, in the same world space the vertices are in. False when the model
 // has no near-horizontal triangle over that point -- the caller is off the

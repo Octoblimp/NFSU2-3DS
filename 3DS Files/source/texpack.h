@@ -217,6 +217,17 @@ void texcache_free(TexCache* c);
 void texcache_pool_enable(bool on);
 void texcache_pool_flush(void);
 void texcache_pool_stats(u32* hits, u32* misses, int* parked, u32* bytes);
+// #565: the in-world screens' textures kept decoded in the ordinary heap (not
+// the linear one the world is sized from), so opening one mid-drive neither
+// reads the card nor decodes. On while a world is open, in place of the pool;
+// off leaves what is in it for the next world, drop frees it. Same pixels as a
+// fresh decode, byte for byte.
+void texcache_ram_enable(bool on);
+// Decodes `hash` into it ahead of any screen. False = the pack has no such
+// texture (try the next one), as texcache_get()'s empty image.
+bool texcache_ram_warm(const TexPack* pack, u32 hash);
+void texcache_ram_drop(void);
+void texcache_ram_stats(int* count, u32* bytes, u32* hits, u32* misses);
 // Textures that went into the world arena because the ordinary linear heap
 // was full, and ones that fit nowhere (upload_rgba_tiled), since boot.
 u32 texpack_arena_uploads(void);

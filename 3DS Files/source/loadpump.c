@@ -77,9 +77,30 @@ void loadpump_take_stats(int* frames, u32* longestMs, u32* drawMs) {
 // frame between them when one is due, and a small one is followed by a poll.
 size_t __real_fread(void* buf, size_t size, size_t n, FILE* f);
 
+static u32 s_cardOps;
+static u64 s_cardTicks;
+
+void loadpump_add_card(u64 ticks) {
+	s_cardOps++;
+	s_cardTicks += ticks;
+}
+
+void loadpump_take_card(u32* ops, u64* ticks) {
+	*ops = s_cardOps;
+	*ticks = s_cardTicks;
+	s_cardOps = 0;
+	s_cardTicks = 0;
+}
+
 size_t __wrap_fread(void* buf, size_t size, size_t n, FILE* f) {
-	if (!s_tick || size == 0)
-		return __real_fread(buf, size, n, f);
+	if (!s_tick || size == 0) {
+		if (threadGetCurrent())
+			return __real_fread(buf, size, n, f);
+		const u64 t0 = svcGetSystemTick();
+		const size_t got = __real_fread(buf, size, n, f);
+		loadpump_add_card(svcGetSystemTick() - t0);
+		return got;
+	}
 	if (size * n <= LOADPUMP_READ_PIECE || size > LOADPUMP_READ_PIECE) {
 		const size_t got = __real_fread(buf, size, n, f);
 		loadpump_poll();

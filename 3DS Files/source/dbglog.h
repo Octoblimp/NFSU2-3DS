@@ -32,6 +32,14 @@ void dbglog_init(void);
 // lines are dropped and logging stops for the run. Only the first call counts.
 void dbglog_start(bool on);
 
+// False once dbglog_start(false) has run: work done only for a log line can
+// be skipped (#565).
+bool dbglog_on(void);
+
+// Ticks the main thread has spent handing lines over since the last call, for
+// the stutter lines (#565).
+unsigned long long dbglog_take_ticks(void);
+
 // `prefix` (may be NULL) + `msg` + '\n'.
 void dbglog_line(const char* prefix, const char* msg);
 

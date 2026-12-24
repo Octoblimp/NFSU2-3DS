@@ -209,7 +209,24 @@ static void ringPut(const char* p, u32 n) {
 	s_head += n;
 }
 
+static u64 s_mainTicks;   // the main thread's own
+
+unsigned long long dbglog_take_ticks(void) {
+	const u64 t = s_mainTicks;
+	s_mainTicks = 0;
+	return t;
+}
+
+static void submitLine(const char* a, u32 na, const char* b, u32 nb, bool newline);
+
 static void submit(const char* a, u32 na, const char* b, u32 nb, bool newline) {
+	const u64 t0 = svcGetSystemTick();
+	submitLine(a, na, b, nb, newline);
+	if (!threadGetCurrent())   // NULL is the main thread
+		s_mainTicks += svcGetSystemTick() - t0;
+}
+
+static void submitLine(const char* a, u32 na, const char* b, u32 nb, bool newline) {
 	if (!s_inited)
 		dbglog_init();
 	if (s_disabled)
@@ -255,6 +272,10 @@ void dbglog_init(void) {
 	memset(s_pattern, ' ', sizeof(s_pattern));
 	for (u32 i = BLANK_LINE - 1; i < sizeof(s_pattern); i += BLANK_LINE)
 		s_pattern[i] = '\n';
+}
+
+bool dbglog_on(void) {
+	return !s_disabled;
 }
 
 void dbglog_start(bool on) {

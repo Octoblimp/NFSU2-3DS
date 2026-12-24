@@ -14,6 +14,7 @@
 #include "gpuwatch.h"
 #include "heapcfg.h"
 #include "loadpump.h"
+#include "cacheflush.h"
 #include "linarena.h"
 #include "model3d.h"
 #include "scenery.h"
@@ -721,6 +722,7 @@ struct World {
 	// NULL and all clear with no WORLD.NFSG, which hides every tagged batch.
 	Scenery*      scenery;
 	u8            sceneryOn[SCENERY_SET_BYTES];
+	bool          backwards;   // the race runs in reverse: its barriers mirrored
 
 	Loader        ld;
 
@@ -1398,7 +1400,9 @@ static bool bankVramWanted(const BankTexture* t) {
 // no dirty line of a fresh destination lands on the copy later), then a raw
 // TextureCopy that returns once the transfer is done.
 static void vramDmaCopy(const void* from, void* to, u32 bytes, void* linearSide) {
-	GSPGPU_FlushDataCache(linearSide, bytes);
+	// Dropped, not only cleaned: the arena's compaction reads a bank that came
+	// back to the linear heap with the CPU.
+	cacheflush_drop(linearSide, bytes);
 	// #481: the copy submits the draws so far itself, unflushed; on the 3DS
 	// a running queue then reads the list before the cache has written it.
 	C3D_FrameSplit(GX_CMDLIST_FLUSH);
@@ -2479,6 +2483,19 @@ void world_set_groups(World* w, int trackId, int careerStage,
 	topo_set_groups(w->topo, trackId, careerStage);
 	scenery_set_groups(w->scenery, trackId, careerStage, hasCareerCar, reverse,
 		w->sceneryOn);
+	// ReflipAllSceneryOnBackwardsTrack; a section still loading is turned as
+	// it is handed over.
+	const bool turn = w->backwards != reverse;
+	int verts = 0, secs = 0;
+	w->backwards = reverse;
+	for (int i = 0; i < w->count; i++) {
+		const int n = model3d_mirror_barriers(w->secs[i].model, reverse);
+		verts += n;
+		secs += n > 0;
+	}
+	if (turn)
+		wlog("scenery: race barriers %s -- %d arrow panel(s) in %d loaded section(s)",
+			reverse ? "mirrored for the reversed race" : "back to forwards", verts / 4, secs);
 }
 
 static void dropSection(World* w, int i) {
@@ -2639,6 +2656,7 @@ static bool commitSection(World* w) {
 		return false;   // the remaining slots get the frames after this one
 	}
 	L->binding = false;
+	model3d_mirror_barriers(L->model, w->backwards);
 	s->model = L->model;
 	L->model = NULL;
 	s->serial = ++s_sectionSerial;
@@ -4376,7 +4394,7 @@ static void heapFlush(void) {
 			s_gspFlush = true;
 			wlog("world: svcStoreProcessDataCache refused, back to GSPGPU_FlushDataCache");
 		}
-		GSPGPU_FlushDataCache((const void*)__ctru_linear_heap, __ctru_linear_heap_size);
+		cacheflush_drop((const void*)__ctru_linear_heap, __ctru_linear_heap_size);
 	}
 	s_flushTicks += svcGetSystemTick() - t0;
 	s_flushes++;

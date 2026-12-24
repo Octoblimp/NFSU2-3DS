@@ -20,6 +20,7 @@
  * sdmc:/nfsu2_debug.txt): the refusal reason when it falls back, the status of
  * the first few feeds, and per-clip timing at close.
  */
+#include "cacheflush.h"   // the decoder writes what the CPU reads: drop, not store
 #include "mvd_player.h"
 #include "dbglog.h"
 #include "framepace.h"
@@ -120,7 +121,7 @@ static void arm_sentinels(MvdPlayer *p, u8 *out) {
     for (int i = 0; i < 4; i++)
         out[off[i]] = SENTINEL;
     for (int i = 0; i < 4; i++)
-        GSPGPU_FlushDataCache(out + (off[i] & ~31u), 32);
+        cacheflush_drop(out + (off[i] & ~31u), 32);
 }
 
 /* The decoder writes RAM behind the CPU's back, so drop the cached copies
@@ -149,7 +150,7 @@ static bool read_au(MvdPlayer *p, u32 i, u32 *sizeOut) {
     if (fread(p->packet, 1, size, p->f) != size)
         return false;
     g_filePos = (long)off + (long)size;
-    GSPGPU_FlushDataCache(p->packet, size);
+    cacheflush_drop(p->packet, size);
     *sizeOut = size;
     return true;
 }
@@ -163,7 +164,7 @@ static bool feed_param_set(MvdPlayer *p, u32 off, u32 size, const char *what) {
         return false;
     }
     g_filePos = -1;
-    GSPGPU_FlushDataCache(p->packet, size);
+    cacheflush_drop(p->packet, size);
     Result ret = mvdstdProcessVideoFrame(p->packet, size, 0, NULL);
     snprintf(b, sizeof(b), "%s: %lu bytes -> 0x%08lx", what, (unsigned long)size, (unsigned long)ret);
     mlog(b);
@@ -306,7 +307,7 @@ static int synth_frame(MvdPlayer *p, int s) {
             px[y * p->codedW + x] = c;
         }
     }
-    GSPGPU_FlushDataCache(p->out[s], (u32)p->codedW * p->codedH * 2);
+    cacheflush_drop(p->out[s], (u32)p->codedW * p->codedH * 2);
     p->nextAu++;
     p->statFed++;
     u64 dt = svcGetSystemTick() - t0;
@@ -513,9 +514,9 @@ bool mvd_player_open(MvdPlayer *p, const char *path, bool selfTest) {
         return false;
     }
     memset(p->packet, 0, packetBytes);
-    GSPGPU_FlushDataCache(p->packet, packetBytes);
+    cacheflush_drop(p->packet, packetBytes);
     for (int i = 0; i < MVD_SLOTS; i++)
-        GSPGPU_FlushDataCache(p->out[i], outBytes);
+        cacheflush_drop(p->out[i], outBytes);
     for (int i = 0; i < 2; i++) {
         C3D_TexSetFilter(&p->tex[i], GPU_LINEAR, GPU_LINEAR);
         C3D_TexSetWrap(&p->tex[i], GPU_CLAMP_TO_EDGE, GPU_CLAMP_TO_EDGE);

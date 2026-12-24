@@ -17,8 +17,16 @@ typedef struct {
 	// #128); when it is set, the entry offsets have been rewritten to index
 	// it and the original blob has been dropped.
 	char* utf8;
+	bool kept; // borrowed from the kept table: langbin_free() only forgets it
 } LangTable;
 
 bool langbin_load(const char* path, LangTable* out);
 const char* langbin_lookup(const LangTable* t, u32 hash);
 void langbin_free(LangTable* t);
+
+// #565: English.bin (~270 KB) held in memory while a world is open, so an
+// in-world screen does not read it off the card again. langbin_load_kept() is
+// langbin_load() while nothing is kept. A table it returned must be freed
+// before langbin_keep(false).
+void langbin_keep(bool on);
+bool langbin_load_kept(const char* path, LangTable* out);

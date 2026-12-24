@@ -48,7 +48,33 @@ static float rdf32le(const u8* p) {
 	return f;
 }
 
+// The last table read, for the next caller: opening the race dialog while
+// driving went back to the card for the same records (#565). Filled once, and
+// s_keptReady last, so a reader on another thread sees all of it or nothing.
+static TrackDb s_kept;
+static char s_keptPath[600];
+static volatile bool s_keptReady;
+
+static bool trackdb_read(const char* bunPath, TrackDb* out);
+
 bool trackdb_load(const char* bunPath, TrackDb* out) {
+	if (__atomic_load_n(&s_keptReady, __ATOMIC_ACQUIRE) && strcmp(s_keptPath, bunPath) == 0) {
+		*out = s_kept;
+		return true;
+	}
+	if (!trackdb_read(bunPath, out))
+		return false;
+	static bool claimed;
+	if (strlen(bunPath) < sizeof(s_keptPath) &&
+			!__atomic_test_and_set(&claimed, __ATOMIC_ACQ_REL)) {
+		s_kept = *out;
+		strcpy(s_keptPath, bunPath);
+		__atomic_store_n(&s_keptReady, true, __ATOMIC_RELEASE);
+	}
+	return true;
+}
+
+static bool trackdb_read(const char* bunPath, TrackDb* out) {
 	memset(out, 0, sizeof(*out));
 
 	FILE* f = fopen(bunPath, "rb");

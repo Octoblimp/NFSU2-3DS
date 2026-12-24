@@ -1,3 +1,4 @@
+#include "heapcfg.h"
 #include "texpack.h"
 #include "linarena.h"
 #include <stdio.h>
@@ -794,36 +795,10 @@ static bool tex_init_anywhere(C3D_Tex* tex, int w, int h, GPU_TEXCOLOR fmt) {
 	return ok;
 }
 
-static bool upload_rgba_tiled(const u8* rgba, u16 srcW, u16 srcH, C3D_Tex* tex, Tex3DS_SubTexture* subtex) {
-	int texW = next_pow2(srcW);
-	int texH = next_pow2(srcH);
-
-	// #437: opaque art that fills its texture exactly goes up as RGB8, three
-	// bytes a texel instead of four and the same picture bit for bit -- the
-	// GPU samples an RGB8 texel's alpha as 1, which is what the 255 was. The
-	// PC's frontend art is all power-of-two sized (no upload since boot was
-	// padded, measured on Azahar), so this covers the full-screen backdrops,
-	// Loading.fng's among them, which stays resident through the world.
-	// Never a padded texture: its padding is transparent, which an RGB8
-	// texture cannot hold, and the filter reads it at the art's edge.
-	bool rgb8 = texW == srcW && texH == srcH;
-	for (size_t i = 0, n = (size_t)srcW * srcH; rgb8 && i < n; i++)
-		rgb8 = rgba[i * 4 + 3] == 255;
-	const int bpp = rgb8 ? 3 : 4;
-	size_t bufBytes = (size_t)texW * texH * bpp;
-
-	// Swizzled straight into the texture's own linear block: a staging copy
-	// beside it used to need the same size again, for the length of the
-	// upload, from a heap that may have neither.
-	if (!tex_init_anywhere(tex, texW, texH, rgb8 ? GPU_RGB8 : GPU_RGBA8))
-		return false;
-	if (rgb8) {
-		s_rgb8Uploads++;
-		s_rgb8SavedKB += (u32)((size_t)texW * texH) >> 10;
-	}
-	u8* tiled = (u8*)tex->data;
-	memset(tiled, 0, bufBytes);
-
+// `rgba` into the PICA's 8x8-tile order at `tiled` (zeroed by the caller),
+// `bpp` 3 for RGB8 or 4 for RGBA8.
+static void swizzle_rgba(const u8* rgba, u16 srcW, u16 srcH, int texW, int bpp, u8* tiled) {
+	const bool rgb8 = bpp == 3;
 	int blocksX = texW >> 3;
 	for (int y = 0; y < srcH; y++) {
 		int tyBlock = y >> 3, ly = y & 7;
@@ -846,6 +821,54 @@ static bool upload_rgba_tiled(const u8* rgba, u16 srcW, u16 srcH, C3D_Tex* tex, 
 			dst[3] = src[0]; // R
 		}
 	}
+}
+
+// Opaque art that fills its texture exactly (see upload_rgba_tiled()).
+static bool rgba_is_rgb8(const u8* rgba, u16 srcW, u16 srcH, int texW, int texH) {
+	bool rgb8 = texW == srcW && texH == srcH;
+	for (size_t i = 0, n = (size_t)srcW * srcH; rgb8 && i < n; i++)
+		rgb8 = rgba[i * 4 + 3] == 255;
+	return rgb8;
+}
+
+static void subtex_for(Tex3DS_SubTexture* subtex, u16 srcW, u16 srcH, int texW, int texH) {
+	subtex->width = srcW;
+	subtex->height = srcH;
+	subtex->left = 0.0f;
+	subtex->top = 1.0f;
+	subtex->right = (float)srcW / (float)texW;
+	subtex->bottom = 1.0f - (float)srcH / (float)texH;
+}
+
+static bool upload_rgba_tiled(const u8* rgba, u16 srcW, u16 srcH, C3D_Tex* tex, Tex3DS_SubTexture* subtex) {
+	int texW = next_pow2(srcW);
+	int texH = next_pow2(srcH);
+
+	// #437: opaque art that fills its texture exactly goes up as RGB8, three
+	// bytes a texel instead of four and the same picture bit for bit -- the
+	// GPU samples an RGB8 texel's alpha as 1, which is what the 255 was. The
+	// PC's frontend art is all power-of-two sized (no upload since boot was
+	// padded, measured on Azahar), so this covers the full-screen backdrops,
+	// Loading.fng's among them, which stays resident through the world.
+	// Never a padded texture: its padding is transparent, which an RGB8
+	// texture cannot hold, and the filter reads it at the art's edge.
+	const bool rgb8 = rgba_is_rgb8(rgba, srcW, srcH, texW, texH);
+	const int bpp = rgb8 ? 3 : 4;
+	size_t bufBytes = (size_t)texW * texH * bpp;
+
+	// Swizzled straight into the texture's own linear block: a staging copy
+	// beside it used to need the same size again, for the length of the
+	// upload, from a heap that may have neither.
+	if (!tex_init_anywhere(tex, texW, texH, rgb8 ? GPU_RGB8 : GPU_RGBA8))
+		return false;
+	if (rgb8) {
+		s_rgb8Uploads++;
+		s_rgb8SavedKB += (u32)((size_t)texW * texH) >> 10;
+	}
+	u8* tiled = (u8*)tex->data;
+	memset(tiled, 0, bufBytes);
+
+	swizzle_rgba(rgba, srcW, srcH, texW, bpp, tiled);
 
 	// Deliberately NOT mipmapped, unlike model3d.c and world.c. Two reasons,
 	// and the first one is a correctness argument rather than a cost one:
@@ -861,12 +884,7 @@ static bool upload_rgba_tiled(const u8* rgba, u16 srcW, u16 srcH, C3D_Tex* tex, 
 
 	C3D_TexFlush(tex);
 
-	subtex->width = srcW;
-	subtex->height = srcH;
-	subtex->left = 0.0f;
-	subtex->top = 1.0f;
-	subtex->right = (float)srcW / (float)texW;
-	subtex->bottom = 1.0f - (float)srcH / (float)texH;
+	subtex_for(subtex, srcW, srcH, texW, texH);
 	return true;
 }
 
@@ -957,6 +975,142 @@ static bool poolPark(const TexCacheSlot* sl) {
 	p->len = sl->key.len;
 	p->stamp = ++s_poolClock;
 	s_poolBytes += sz;
+	return true;
+}
+
+static u8* decode_entry_rgba(const TexPackEntry* e);
+
+// ---- #565: the in-world screens' textures, kept decoded -------------------
+// The pool above holds linear memory, which a world has none to spare of. This
+// one holds the swizzled bytes in the ordinary heap (13 MB free at the worst
+// in the hardware logs), and a screen's texture is then one copy into a fresh
+// linear block: no card read, no DXT decode. A pause opened mid-drive took
+// ~290 ms, most of it those and the .fng and string reads.
+#define TEX_RAM_MAX    160
+#define TEX_RAM_BYTES  (2u << 20)
+#define TEX_RAM_FLOOR  (6u << 20)   // ordinary heap left alone
+
+typedef struct {
+	u32 hash, fmt, len;   // the pack entry's, as the pool's key
+	u16 w, h, texW, texH;
+	GPU_TEXCOLOR tex;
+	u32 bytes, stamp;
+	u8* px;
+} TexRamSlot;
+
+static TexRamSlot s_ram[TEX_RAM_MAX];
+static int  s_ramN;
+static u32  s_ramBytes, s_ramClock, s_ramHits, s_ramMisses;
+static bool s_ramOn;
+
+static void ramDrop(int i) {
+	free(s_ram[i].px);
+	s_ramBytes -= s_ram[i].bytes;
+	s_ram[i] = s_ram[--s_ramN];
+}
+
+void texcache_ram_enable(bool on) {
+	s_ramOn = on;
+}
+
+void texcache_ram_drop(void) {
+	while (s_ramN > 0)
+		ramDrop(s_ramN - 1);
+}
+
+void texcache_ram_stats(int* count, u32* bytes, u32* hits, u32* misses) {
+	if (count) *count = s_ramN;
+	if (bytes) *bytes = s_ramBytes;
+	if (hits) *hits = s_ramHits;
+	if (misses) *misses = s_ramMisses;
+}
+
+static TexRamSlot* ramFind(const TexPackEntry* e) {
+	for (int i = 0; i < s_ramN; i++) {
+		TexRamSlot* r = &s_ram[i];
+		if (r->hash == e->hash && r->w == e->width && r->h == e->height &&
+				r->fmt == (u32)e->format && r->len == e->pixelLen)
+			return r;
+	}
+	return NULL;
+}
+
+// Room for `bytes` more, the least recently used out first. NULL = none.
+static TexRamSlot* ramNew(const TexPackEntry* e, u32 bytes) {
+	if (bytes > TEX_RAM_BYTES / 2)
+		return NULL;
+	while (s_ramN > 0 && (s_ramN >= TEX_RAM_MAX || s_ramBytes + bytes > TEX_RAM_BYTES)) {
+		int old = 0;
+		for (int i = 1; i < s_ramN; i++)
+			if (s_ram[i].stamp < s_ram[old].stamp)
+				old = i;
+		ramDrop(old);
+	}
+	if (heap_malloc_free() < TEX_RAM_FLOOR + bytes)
+		return NULL;
+	u8* px = (u8*)malloc(bytes);
+	if (!px)
+		return NULL;
+	TexRamSlot* r = &s_ram[s_ramN++];
+	r->hash = e->hash;
+	r->fmt = (u32)e->format;
+	r->len = e->pixelLen;
+	r->w = e->width;
+	r->h = e->height;
+	r->bytes = bytes;
+	r->px = px;
+	r->stamp = ++s_ramClock;
+	s_ramBytes += bytes;
+	return r;
+}
+
+// A texture just uploaded, its bytes still the CPU's.
+static void ramKeep(const TexPackEntry* e, const C3D_Tex* tex) {
+	if (!s_ramOn || ramFind(e))
+		return;
+	TexRamSlot* r = ramNew(e, tex->size);
+	if (!r)
+		return;
+	r->texW = tex->width;
+	r->texH = tex->height;
+	r->tex = tex->fmt;
+	memcpy(r->px, tex->data, tex->size);
+}
+
+static bool ramUpload(const TexPackEntry* e, C3D_Tex* tex, Tex3DS_SubTexture* subtex) {
+	TexRamSlot* r = s_ramOn ? ramFind(e) : NULL;
+	if (!r || !tex_init_anywhere(tex, r->texW, r->texH, r->tex))
+		return false;
+	memcpy(tex->data, r->px, r->bytes);
+	C3D_TexSetFilter(tex, GPU_LINEAR, GPU_LINEAR);
+	C3D_TexSetWrap(tex, GPU_CLAMP_TO_EDGE, GPU_CLAMP_TO_EDGE);
+	C3D_TexFlush(tex);
+	subtex_for(subtex, r->w, r->h, r->texW, r->texH);
+	r->stamp = ++s_ramClock;
+	return true;
+}
+
+bool texcache_ram_warm(const TexPack* pack, u32 hash) {
+	const TexPackEntry* e = texpack_find(pack, hash);
+	if (!e)
+		return false;
+	if (!s_ramOn || ramFind(e))
+		return true;
+	u8* rgba = decode_entry_rgba(e);
+	if (!rgba)
+		return false;
+	const int texW = next_pow2(e->width), texH = next_pow2(e->height);
+	const bool rgb8 = rgba_is_rgb8(rgba, e->width, e->height, texW, texH);
+	const int bpp = rgb8 ? 3 : 4;
+	TexRamSlot* r = ramNew(e, (u32)texW * (u32)texH * (u32)bpp);
+	if (r) {
+		r->texW = (u16)texW;
+		r->texH = (u16)texH;
+		r->tex = rgb8 ? GPU_RGB8 : GPU_RGBA8;
+		memset(r->px, 0, r->bytes);
+		swizzle_rgba(rgba, e->width, e->height, texW, bpp, r->px);
+	}
+	free(rgba);
 	return true;
 }
 
@@ -1143,15 +1297,21 @@ C2D_Image texcache_get(TexCache* c, const TexPack* pack, u32 hash) {
 		return slot->image;
 	}
 
-	u8* rgba = decode_entry_rgba(e);
-	if (!rgba)
-		return zero;
+	if (ramUpload(e, &slot->tex, &slot->subtex)) {
+		s_ramHits++;
+	} else {
+		u8* rgba = decode_entry_rgba(e);
+		if (!rgba)
+			return zero;
 
-	bool ok = upload_rgba_tiled(rgba, e->width, e->height, &slot->tex, &slot->subtex);
-	free(rgba);
-	if (!ok)
-		return zero;
-	s_poolMisses++;
+		bool ok = upload_rgba_tiled(rgba, e->width, e->height, &slot->tex, &slot->subtex);
+		free(rgba);
+		if (!ok)
+			return zero;
+		s_poolMisses++;
+		s_ramMisses++;
+		ramKeep(e, &slot->tex);
+	}
 
 	slot->key.w = e->width;
 	slot->key.h = e->height;

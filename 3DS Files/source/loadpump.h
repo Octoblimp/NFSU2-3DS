@@ -37,6 +37,12 @@ void loadpump_poll(void);
 // frame took, so the pump spaces its own frames from the load's other ones.
 void loadpump_mark(u64 frameTicks);
 
+// #565: the main thread's card reads and opens outside a load since the last
+// call -- what the frame lost to the SD card itself.
+void loadpump_take_card(u32* ops, u64* ticks);
+// modfs.c's fopen wrap adds its opens here.
+void loadpump_add_card(u64 ticks);
+
 // Frames drawn, the longest wait between two of them and the time spent
 // drawing them since the last call, for the load log.
 void loadpump_take_stats(int* frames, u32* longestMs, u32* drawMs);

@@ -1,8 +1,12 @@
 // modfs.c -- data mods laid over the game data (TASKS.md #320); see modfs.h.
 #include "modfs.h"
+#include "dbglog.h"
+#include "heapcfg.h"
+#include "loadpump.h"
 
 #include <ctype.h>
 #include <dirent.h>
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -307,16 +311,61 @@ static bool redirect(const char* path, char* out, size_t cap) {
 	return true;
 }
 
+// The files open now and the most there have been (#567).
+static volatile int s_open, s_openMost;
+
+static FILE* counted(FILE* f) {
+	if (f) {
+		const int n = __atomic_add_fetch(&s_open, 1, __ATOMIC_RELAXED);
+		if (n > s_openMost)
+			s_openMost = n;
+	}
+	return f;
+}
+
+int __real_fclose(FILE* f);
+int __wrap_fclose(FILE* f) {
+	if (f)
+		__atomic_sub_fetch(&s_open, 1, __ATOMIC_RELAXED);
+	return __real_fclose(f);
+}
+
+// A file that is there but will not open says why, a few times a run: the
+// callers cannot tell it from one that is missing.
+static void openFailed(const char* path) {
+	static volatile int said;
+	const int e = errno;
+	if (e != ENOENT && said < 40) {
+		said++;
+		char b[MODFS_PATH + 96];
+		snprintf(b, sizeof(b), "fopen: %s -- errno %d, %d file(s) open (most %d), heap %u KB free",
+			path, e, s_open, s_openMost, (unsigned)(heap_malloc_free() >> 10));
+		dbglog_line(NULL, b);
+	}
+	errno = e;
+}
+
+static FILE* openStock(const char* path, const char* mode) {
+	const bool pumped = !threadGetCurrent();
+	const u64 t0 = pumped ? svcGetSystemTick() : 0;
+	FILE* f = counted(__real_fopen(path, mode));
+	if (pumped)
+		loadpump_add_card(svcGetSystemTick() - t0);   // #565
+	if (!f)
+		openFailed(path);
+	return f;
+}
+
 FILE* __wrap_fopen(const char* path, const char* mode) {
 	if (s_table && mode && mode[0] == 'r' && !strchr(mode, '+')) {
 		char alt[MODFS_PATH];
 		if (redirect(path, alt, sizeof(alt))) {
-			FILE* f = __real_fopen(alt, mode);
+			FILE* f = counted(__real_fopen(alt, mode));
 			if (f)
 				return f;
 		}
 	}
-	return __real_fopen(path, mode);
+	return openStock(path, mode);
 }
 
 int __wrap_stat(const char* path, struct stat* st) {

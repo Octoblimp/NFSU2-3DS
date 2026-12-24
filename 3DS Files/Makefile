@@ -63,8 +63,10 @@ APP_VERSION_MINOR	:= 0
 # 1.0.5: the GPS rings in and after races (#559; the user: "you can bring
 #   back the GPS ring fix and make it v1.0.5 but nothing else"), then dspfirm.cdc
 #   at the SD root as well (#562; the user: "Put it back").
+# 1.0.6: the stutter fixes (#565), the race barriers (#566) and the career save
+#   (#567) (the user: "push out the new build to GH", "v1.0.6").
 # MINOR has 6 bits (0..63), MICRO 4 (0..15).
-APP_VERSION_MICRO	:= 5
+APP_VERSION_MICRO	:= 6
 
 # The HOME Menu banner (a spinning 3D logo, CGFX), its stereo sound and the
 # icon, made from the PC data by tools/make_banner.py (build_cia.ps1 runs it
@@ -104,11 +106,14 @@ ASFLAGS	:=	-g $(ARCH)
 # is the real fread. The C3D_FrameBegin / C3D_FrameEnd wraps pace the
 # world's frames on the present, not on a fresh vblank (source/framepace.h,
 # TASKS.md #349). The fopen / stat wraps lay the data mods in GameDir/mods
-# over the stock files (source/modfs.h, TASKS.md #320).
+# over the stock files (source/modfs.h, TASKS.md #320). The GSPGPU_FlushDataCache
+# wrap writes the cache back in the calling thread instead of asking GSP
+# (source/cacheflush.h, TASKS.md #565).
 LDFLAGS	=	-specs=3dsx.specs -g $(ARCH) -Wl,-Map,$(notdir $*.map) \
 		-Wl,--wrap=linearAlloc,--wrap=linearMemAlign,--wrap=linearFree,--wrap=fread \
 		-Wl,--wrap=C3D_FrameBegin,--wrap=C3D_FrameEnd \
-		-Wl,--wrap=fopen,--wrap=stat
+		-Wl,--wrap=fopen,--wrap=fclose,--wrap=stat \
+		-Wl,--wrap=GSPGPU_FlushDataCache
 
 LIBS	:= -lcitro2d -lcitro3d -lctru -lz -lm
 

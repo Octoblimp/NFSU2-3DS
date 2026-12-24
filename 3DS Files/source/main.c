@@ -12,6 +12,7 @@
 #include <sys/stat.h> // stat() -- checking that GameDir is really a folder on the card
 #include <time.h>     // the run's date in the log (which run a tester's log is from)
 #include "langbin.h"
+#include "cacheflush.h"
 #include "buildstamp.h"
 #include "vp6/vp6_display.h"
 #include "movie.h"
@@ -21,6 +22,7 @@
 #include "conduit_bcfnt.h"
 #include "helvetica_bcfnt.h"
 #include "profile_save.h"
+#include "savebg.h"
 #include "race.h"
 #include "racepass.h"
 #include "audio.h"
@@ -339,6 +341,116 @@ static int g_profHitches;
 // hitch nor sits in a window's means beside the frontend frames before it.
 static bool g_profDropFrame;
 
+// #565: the stutters a hitch line never showed. A driver sees a frame that
+// takes one or two vblanks more than its neighbours, not a mean, so each world
+// window logs how its frames were spread (prof pace:), and a frame well over
+// the running average is logged with only what grew in it (stutter:), the card
+// and the cache flushes on the main thread among it.
+#define STUTTER_MS      12.0   // over the average, most of a vblank
+#define STUTTER_WINDOW  4      // lines a window
+#define STUTTER_MAX     800    // lines a boot
+#define STUTTER_SEED    20     // frames the average needs first
+static const double kPaceMs[] = { 20.0, 37.0, 54.0, 70.0, 104.0 };
+#define PACE_BINS (sizeof(kPaceMs) / sizeof(kPaceMs[0]) + 1)
+static struct {
+	double avg[PROF_SLOTS], avgOther;
+	int    seen;
+	u32    bins[PACE_BINS];
+	double worst, sumJump;
+	int    jumps, lines, linesBoot;
+	double prevMs;
+	u32    flushes, cardOps;
+	double flushMs, flushWorst, cardMs;
+} g_pace;
+
+static void stutterFrame(const char* where, const double* ms, double other) {
+	const double toMs = 1000.0 / (double)SYSCLOCK_ARM11;
+	u32 flushes, cardOps;
+	u64 flushT, flushW, cardT;
+	cacheflush_take(&flushes, &flushT, &flushW);
+	loadpump_take_card(&cardOps, &cardT);
+	const double logMs = (double)dbglog_take_ticks() * toMs;
+	if (strcmp(where, "world") != 0) {
+		g_pace.seen = 0;
+		return;
+	}
+	const double total = ms[PROF_TOTAL];
+	const double cardMs = (double)cardT * toMs, flushMs = (double)flushT * toMs;
+	size_t bin = 0;
+	while (bin < PACE_BINS - 1 && total > kPaceMs[bin])
+		bin++;
+	g_pace.bins[bin]++;
+	if (total > g_pace.worst)
+		g_pace.worst = total;
+	if (g_pace.seen) {
+		const double d = total > g_pace.prevMs ? total - g_pace.prevMs : g_pace.prevMs - total;
+		g_pace.sumJump += d;
+		if (d > STUTTER_MS)
+			g_pace.jumps++;
+	}
+	g_pace.prevMs = total;
+	g_pace.flushes += flushes;
+	g_pace.flushMs += flushMs;
+	if ((double)flushW * toMs > g_pace.flushWorst)
+		g_pace.flushWorst = (double)flushW * toMs;
+	g_pace.cardOps += cardOps;
+	g_pace.cardMs += cardMs;
+
+	const double usual = g_pace.avg[PROF_TOTAL];
+	if (g_pace.seen >= STUTTER_SEED && total > usual + STUTTER_MS &&
+			g_pace.lines < STUTTER_WINDOW && g_pace.linesBoot < STUTTER_MAX) {
+		g_pace.lines++;
+		g_pace.linesBoot++;
+		char b[360];
+		int n = snprintf(b, sizeof(b), "stutter: frame %lu %.1f ms (usual %.1f):",
+			(unsigned long)g_profFrameNo, total, usual);
+		for (int i = 0; i < PROF_SLOTS && n < (int)sizeof(b); i++)
+			if (i != PROF_TOTAL && ms[i] - g_pace.avg[i] >= 1.5)
+				n += snprintf(b + n, sizeof(b) - n, " %s +%.1f", kProfNames[i],
+					ms[i] - g_pace.avg[i]);
+		if (n < (int)sizeof(b) && other - g_pace.avgOther >= 1.5)
+			n += snprintf(b + n, sizeof(b) - n, " untracked +%.1f", other - g_pace.avgOther);
+		if (n < (int)sizeof(b) && cardOps)
+			n += snprintf(b + n, sizeof(b) - n, "; card %.1f ms in %lu", cardMs,
+				(unsigned long)cardOps);
+		if (n < (int)sizeof(b) && logMs >= 0.5)
+			n += snprintf(b + n, sizeof(b) - n, "; log %.1f ms", logMs);
+		if (n < (int)sizeof(b) && flushes)
+			snprintf(b + n, sizeof(b) - n, "; %lu flush(es) %.2f ms, longest %.2f",
+				(unsigned long)flushes, flushMs, (double)flushW * toMs);
+		dlog(b);
+	}
+	// A long frame counts as twice the average at most, so one stall does not
+	// hide the ones behind it.
+	const double k = g_pace.seen < STUTTER_SEED ? 1.0 / (double)(g_pace.seen + 1) : 0.06;
+	const double cap = g_pace.seen ? usual * 2.0 : total;
+	const double scale = total > cap && total > 0.0 ? cap / total : 1.0;
+	for (int i = 0; i < PROF_SLOTS; i++)
+		g_pace.avg[i] += (ms[i] * scale - g_pace.avg[i]) * k;
+	g_pace.avgOther += (other * scale - g_pace.avgOther) * k;
+	if (g_pace.seen < STUTTER_SEED)
+		g_pace.seen++;
+}
+
+static void paceFlush(int frames) {
+	char b[360];
+	const u32* c = g_pace.bins;
+	snprintf(b, sizeof(b), "prof pace: 60 fps %lu, 30 fps %lu, 20 fps %lu, 15 fps %lu, to 104 ms "
+		"%lu, over %lu; worst %.1f ms, %d jump(s), %.1f ms a frame; card %.1f ms in %lu; "
+		"%lu flush(es) %.1f ms, longest %.2f, %lu refused",
+		(unsigned long)c[0], (unsigned long)c[1], (unsigned long)c[2], (unsigned long)c[3],
+		(unsigned long)c[4], (unsigned long)c[5], g_pace.worst, g_pace.jumps,
+		frames ? g_pace.sumJump / (double)frames : 0.0, g_pace.cardMs,
+		(unsigned long)g_pace.cardOps, (unsigned long)g_pace.flushes, g_pace.flushMs,
+		g_pace.flushWorst, (unsigned long)cacheflush_refused());
+	dlog(b);
+	memset(g_pace.bins, 0, sizeof(g_pace.bins));
+	g_pace.worst = g_pace.sumJump = 0.0;
+	g_pace.jumps = g_pace.lines = 0;
+	g_pace.flushes = g_pace.cardOps = 0;
+	g_pace.flushMs = g_pace.flushWorst = g_pace.cardMs = 0.0;
+}
+
 static void profHitchCheck(const char* where) {
 	const double toMs = 1000.0 / (double)SYSCLOCK_ARM11;
 	double ms[PROF_SLOTS];
@@ -347,17 +459,18 @@ static void profHitchCheck(const char* where) {
 		g_profPrev[i] = g_profAcc[i];
 	}
 	g_profFrameNo++;
-	// The world only: a frontend screen change is a load, and load: lines time it.
-	if (strcmp(where, "world") != 0 || ms[PROF_TOTAL] < PROF_HITCH_MS ||
-	    g_profHitches >= PROF_HITCH_MAX)
-		return;
-	g_profHitches++;
 	// The spans that do not nest inside another: what is left of the total.
 	static const ProfSlot kTop[] = { PROF_SCENE_TOP, PROF_SCENE_BOT, PROF_MENU2D,
 		PROF_WORLD3D, PROF_SIM, PROF_HUD, PROF_PRESENT, PROF_VSYNC };
 	double covered = 0.0;
 	for (size_t i = 0; i < sizeof(kTop) / sizeof(kTop[0]); i++)
 		covered += ms[kTop[i]];
+	stutterFrame(where, ms, ms[PROF_TOTAL] - covered);
+	// The world only: a frontend screen change is a load, and load: lines time it.
+	if (strcmp(where, "world") != 0 || ms[PROF_TOTAL] < PROF_HITCH_MS ||
+	    g_profHitches >= PROF_HITCH_MAX)
+		return;
+	g_profHitches++;
 	char b[360];
 	int n = snprintf(b, sizeof(b), "prof hitch: %s frame %lu at %.1f s -- total %.1f ms:",
 		where, (unsigned long)g_profFrameNo,
@@ -381,6 +494,13 @@ static void profFlush(const char* where) {
 	if (g_profDropFrame) {
 		g_profDropFrame = false;
 		g_profFrameNo++;
+		cacheflush_take(NULL, NULL, NULL);   // the load's, not a frame's
+		{
+			u32 ops;
+			u64 ticks;
+			loadpump_take_card(&ops, &ticks);
+		}
+		g_pace.seen = 0;
 		memset(g_profAcc, 0, sizeof(g_profAcc));
 		memset(g_profPrev, 0, sizeof(g_profPrev));
 		g_profSimAhead = 0;
@@ -423,6 +543,8 @@ static void profFlush(const char* where) {
 		g_perfTot.kick0 += g_profKick0;
 		g_perfTot.kick0N += g_profKick0N;
 	}
+	if (!strcmp(where, "world"))
+		paceFlush(g_profFrames);
 	cpuSplitFlush(where);
 	memset(g_profAcc, 0, sizeof(g_profAcc));
 	memset(g_profPrev, 0, sizeof(g_profPrev));
@@ -607,6 +729,9 @@ static void loadTimeEnd(const char* step) {
 //   DbgGspFlush      1 flushes the heap at a kick through GSP (clean and
 //                    invalidate), as before #352; 0 cleans it through the
 //                    kernel (svcStoreProcessDataCache).
+//                    Since #565 it covers every other flush too.
+//   DbgUiKeep        0 drops #565's in-memory copies of the in-world
+//                    screens: each opening reads and decodes them again.
 //   DbgHeaderPhase   s: the frontend header's name / cash cycle held at
 //                    this many seconds (0..5.75), for shots of its fade
 //                    (#452); -1 = off.
@@ -1001,6 +1126,9 @@ static bool g_earlyKick = true;
 // GPU wait, because it frees and moves memory the lists in flight still read.
 // DbgSimAhead=0 (and the look sweep's "simold" step) puts the sim back.
 static bool g_simAheadOn = true;
+// #565: the in-world screens' package bytes, strings and textures stay in
+// memory while a world is open (uiKeep()).
+static bool g_uiKeepOn = true;
 static bool g_simAhead;        // the next frame's sim has run already
 static bool g_simNoPager;      // worldInput() without its world_update()
 static bool g_simLatePad;      // worldInput() steers by g_simCp
@@ -1521,6 +1649,8 @@ static bool loadConfig(int argc, char** argv, Config* out) {
 			g_earlyKick = atoi(val) != 0;   // #349's A/B: 0 kicks first at world_draw()
 		} else if (strcmp(key, "DbgLeanDepth") == 0) {
 			g_leanDepth = atoi(val) != 0;   // #553's A/B: 0 is the D24S8 top depth
+		} else if (strcmp(key, "DbgUiKeep") == 0) {
+			g_uiKeepOn = atoi(val) != 0;    // #565's A/B: 0 reads the card at every in-world screen
 		} else if (strcmp(key, "DbgSimAhead") == 0) {
 			g_simAheadOn = atoi(val) != 0;  // #521 round 4's A/B: 0 is the sim after the GPU wait
 		} else if (strcmp(key, "DbgVramTex") == 0) {
@@ -4225,10 +4355,12 @@ enum { MCMAIN_ASK, MCMAIN_NAME, MCMAIN_SAVE };
 // button 0x639, 0x3000000) -- the profile manager's (TASKS.md #259).
 enum { MCT_TITLE_ASK, MCT_TITLE_NAME, MCT_MESSAGE, MCT_YES, MCT_NO, MCT_FIELD, MCT_CAPTION,
 	MCT_ACCEPT, MCT_BACK, MCT_SAVE_ASK, MCT_MESSAGE_NAMED, MCT_LOAD_ASK, MCT_NO_PROFILES, MCT_OK,
+	MCT_OVERWRITE,   // PORT (#567): asked after the save confirm's Yes
 	MCMAIN_TEXTS };
 static const u32 MCMAIN_TEXT_ID[MCMAIN_TEXTS] = {
 	0xB19F8B41u, 0xF54CC524u, 0x02B641C0u, 0x0000F770u, 0x0000061Cu, 0x818F0385u, 0x3DE4EFF0u,
 	0x4F876B6Fu, 0x001335F0u, 0x2A9BA6F9u, 0xD36620FEu, 0x81B1D73Du, 0xAB1F0E92u, 0x00000639u,
+	0xD16D5D1Eu,
 };
 // English.bin's own text for each, used only when the table will not load.
 static const char* const MCMAIN_TEXT_ENGLISH[MCMAIN_TEXTS] = {
@@ -4240,6 +4372,7 @@ static const char* const MCMAIN_TEXT_ENGLISH[MCMAIN_TEXTS] = {
 	"Loading a profile will result in the loss of any unsaved changes to the current profile. "
 	"Are you sure you want to load a profile?",
 	"No profiles were found.", "OK",
+	"Overwrite the saved game data?",
 };
 // What MCMAIN_SAVE's prompt is: the save confirm, the profile manager's load
 // question, or its one-button "No profiles were found." (mcSaveKind).
@@ -5166,6 +5299,7 @@ typedef struct {
 	// (MCSAVE_*).
 	char mcSaveMsg[256];
 	int mcSaveKind;
+	bool mcOverwrite;     // the save confirm is on its second question
 	C2D_TextBuf mcBuf;
 	// The line pool's place for the message's wrapped lines (-1 before the
 	// first), see menuSetWidgetTextWrapped().
@@ -6696,6 +6830,13 @@ static float careerStarRating(const Config* cfg) {
 	if (!pdb || !buildGamePath(cfg, "GLOBAL/GLOBALB.BUN", bunPath, sizeof(bunPath)))
 		return 0.0f;
 	const unsigned int* parts = gProfile.careerParts[slot];
+	// #565: the same car with the same parts has the same stars, and working
+	// them out reads two databases off the card (~230 ms, mid-drive).
+	static unsigned int lastParts[PROFILE_CAR_SLOTS];
+	static float lastStars;
+	static bool lastOk;
+	if (lastOk && memcmp(lastParts, parts, sizeof(lastParts)) == 0)
+		return lastStars;
 	static CarPartDb partDb;
 	CarDb* db = (CarDb*)malloc(sizeof(CarDb));
 	static RideInfo ride;
@@ -6712,6 +6853,9 @@ static float careerStarRating(const Config* cfg) {
 					parts[0], s, parts[s + 1], NULL, CARPARTDB_ANY_LEVEL) : NULL);
 			rep = stargazer_rep(&ride, pdb);
 			stars = stargazer_stars_for_rep(rep);
+			memcpy(lastParts, parts, sizeof(lastParts));
+			lastStars = stars;
+			lastOk = true;
 			break;
 		}
 		carpartdb_free(&partDb);
@@ -7214,6 +7358,7 @@ static bool bootLoadProfile(const Config* cfg, NfsProfile* active,
 	char b[PROFILE_PATH_MAX + 96];
 	// Static: a Profile is tens of KB, too big for the main thread's stack.
 	static NfsProfile loaded;
+	savebg_wait();
 	if (!profile_load_file(entry->path, &loaded)) {
 		snprintf(b, sizeof(b), "profile: failed to load \"%s\" from %s -- keeping %s",
 			entry->name, entry->path, active->name);
@@ -7390,6 +7535,7 @@ static bool profileCreateWithName(const Config* cfg, const char* who, const char
 	dlog(b);
 	// UserProfile::Default's PlayerCareerState::Default (0x532830) starts the
 	// wallet at the cash codes' bonus (0x576090, #446).
+	savebg_wait();
 	if (!profile_save_create(nameUtf8, cheats_start_cash())) {
 		snprintf(b, sizeof(b), "%s: profile_save_create failed -- see prior log lines", who);
 		dlog(b);
@@ -7650,7 +7796,21 @@ static void mcMainSetSaveConfirm(MenuState* m, const char* name) {
 	else
 		snprintf(m->mcSaveMsg, sizeof(m->mcSaveMsg), "%s", fmt);
 	m->mcSaveKind = MCSAVE_SAVE;
+	m->mcOverwrite = false;
 	mcMainSetPhase(m, MCMAIN_SAVE);
+}
+
+// The save confirm's Yes: "Overwrite the saved game data?" on the same screen,
+// No current again. PORT, the user's (TASKS.md #567): the text is in the PC's
+// own table (0xD16D5D1E), but SPEED2.EXE never asks it -- its confirm's Yes
+// writes over the save. False when it has been asked already: that Yes saves.
+static bool mcMainAskOverwrite(MenuState* m) {
+	if (m->mcOverwrite)
+		return false;
+	snprintf(m->mcSaveMsg, sizeof(m->mcSaveMsg), "%s", m->mcText[MCT_OVERWRITE]);
+	m->mcOverwrite = true;
+	mcMainSetPhase(m, MCMAIN_SAVE);
+	return true;
 }
 
 // The profile manager's other two prompts in the save confirm's place (#259):
@@ -8314,9 +8474,64 @@ static bool findFngInContainerFile(FILE* f, long fsize, FngSource src, const cha
 // to be decompressed whole anyway (the frontend texture packs live in the same
 // block, and loadFngScreen keeps that buffer alive to warm them), so it keeps
 // its own path inside loadFngScreen below.
+//
+// #565: while a world is open the packages stay in memory once read (their
+// containers are 8 MB files, and an open, a seek and a read of one mid-drive
+// was up to a third of a screen's freeze). A caller gets its own copy, which
+// it frees as before.
+#define FNG_KEEP_MAX   40
+#define FNG_KEEP_BYTES (1024u << 10)
+static struct { FngSource src; char name[48]; u8* buf; u32 len; } g_fngKeep[FNG_KEEP_MAX];
+static int  g_fngKeepN;
+static u32  g_fngKeepBytes;
+static bool g_fngKeepOn;
+
+static void fngKeepDrop(void) {
+	for (int i = 0; i < g_fngKeepN; i++)
+		free(g_fngKeep[i].buf);
+	g_fngKeepN = 0;
+	g_fngKeepBytes = 0;
+}
+
+static u8* fngCopy(const u8* buf, u32 len) {
+	u8* c = (u8*)malloc(len ? len : 1);
+	if (c)
+		memcpy(c, buf, len);
+	return c;
+}
+
+// Lists every package of a container in one pass (g_fngLoc): a screen looked
+// for by name reads the container from its start again each time.
+static void fngListContainer(const Config* cfg, FngSource src) {
+	char path[600];
+	if (g_fngLocFull[src] || !buildGamePath(cfg, FNG_SOURCE_PATH[src], path, sizeof(path)))
+		return;
+	FILE* f = fopen(path, "rb");
+	if (!f)
+		return;
+	fseek(f, 0, SEEK_END);
+	const long fsize = ftell(f);
+	fseek(f, 0, SEEK_SET);
+	u8* buf = NULL;
+	u32 len = 0;
+	if (findFngInContainerFile(f, fsize, src, "no such package", &buf, &len))
+		free(buf);
+	fclose(f);
+}
+
 static bool loadFngFromBun(const Config* cfg, FngSource src, const char* screenName,
 	u8** outBuf, u32* outLen)
 {
+	for (int i = 0; g_fngKeepOn && i < g_fngKeepN; i++) {
+		if (g_fngKeep[i].src != src || strcasecmp(g_fngKeep[i].name, screenName) != 0)
+			continue;
+		u8* c = fngCopy(g_fngKeep[i].buf, g_fngKeep[i].len);
+		if (!c)
+			break;
+		*outBuf = c;
+		*outLen = g_fngKeep[i].len;
+		return true;
+	}
 	char path[600];
 	buildGamePath(cfg, FNG_SOURCE_PATH[src], path, sizeof(path));
 	FILE* f = fopen(path, "rb");
@@ -8333,6 +8548,18 @@ static bool loadFngFromBun(const Config* cfg, FngSource src, const char* screenN
 	// allocation this used to need and the screens it cost.
 	bool ok = findFngInContainerFile(f, fsize, src, screenName, outBuf, outLen);
 	fclose(f);
+	if (ok && g_fngKeepOn && g_fngKeepN < FNG_KEEP_MAX &&
+			g_fngKeepBytes + *outLen <= FNG_KEEP_BYTES &&
+			strlen(screenName) < sizeof(g_fngKeep[0].name)) {
+		u8* c = fngCopy(*outBuf, *outLen);
+		if (c) {
+			g_fngKeep[g_fngKeepN].src = src;
+			snprintf(g_fngKeep[g_fngKeepN].name, sizeof(g_fngKeep[0].name), "%s", screenName);
+			g_fngKeep[g_fngKeepN].buf = c;
+			g_fngKeep[g_fngKeepN++].len = *outLen;
+			g_fngKeepBytes += *outLen;
+		}
+	}
 	if (!ok) {
 		char b[192];
 		snprintf(b, sizeof(b), "fng screen: %s not found in %s", screenName,
@@ -9586,7 +9813,7 @@ static bool smsBoxResolve(const Config* cfg) {
 	char langPath[600];
 	buildGamePath(cfg, "LANGUAGES/English.bin", langPath, sizeof(langPath));
 	LangTable lang;
-	if (!langbin_load(langPath, &lang)) {
+	if (!langbin_load_kept(langPath, &lang)) {
 		dlog("sms: English.bin would not load -- no subjects to show");
 		return false;
 	}
@@ -9665,6 +9892,14 @@ static const char* smsBoxWantedScreen(void) {
 	return "UI_SMS_Mailbox.fng";
 }
 
+// PORT: the message flags go to the card by themselves only in the Autosave
+// mode. On Prompt they wait for the next save the player says Yes to: a save
+// here would also write a race the player had just answered No for (#567).
+static void smsSaveFlags(void) {
+	if (gProfile.isLoaded && gProfile.autosave && gProfile.autosaveNoPrompt)
+		careerSaveProfile();
+}
+
 // Opening the reader is what marks a message read, in retail as here: the
 // viewer's ctor calls SMSMessageQueue::NotifyReadMessage before it prints a
 // thing. That in turn tells the prologue (Stage0StateManager::NotifyReadMessage
@@ -9676,8 +9911,8 @@ static void smsReaderOpened(void) {
 	sms_mark_read(&gProfile, g_smsBox.readerSlot);
 	if (stage0HasControl())
 		stage0NotifyReadMessage();
-	if (wasUnread && gProfile.isLoaded && !careerSaveProfile())
-		dlog("sms: the read flag could not be written back to the save");
+	if (wasUnread)
+		smsSaveFlags();
 }
 
 // MarkAllReadMessagesSortable (0x8012C3F4) and the save behind it: the read
@@ -9687,8 +9922,8 @@ static void smsSortRead(const char* why) {
 	char b[112];
 	snprintf(b, sizeof(b), "sms: %s -- %d read message(s) sorted out of the Inbox", why, n);
 	dlog(b);
-	if (n > 0 && gProfile.isLoaded && !careerSaveProfile())
-		dlog("sms: the sorted flags could not be written back to the save");
+	if (n > 0)
+		smsSaveFlags();
 }
 
 // BackToExplore (0x800DC598): every way the SMS viewer goes back to driving
@@ -16870,6 +17105,7 @@ static bool loadFngScreenFresh(const Config* cfg, const char* screenName, bool f
 		foundScreen = findFngSubblock(outerBuf, outerLen, screenName, &fngBuf, &fngLen);
 	}
 	loadTimeMark("  fng: found in its container");
+	const u64 tFound = svcGetSystemTick();
 
 	if (!foundScreen) {
 		// loadFngFromBun() already logged the container it searched; only the
@@ -16998,7 +17234,7 @@ static bool loadFngScreenFresh(const Config* cfg, const char* screenName, bool f
 	char langPath[600];
 	buildGamePath(cfg, "LANGUAGES/English.bin", langPath, sizeof(langPath));
 	LangTable lang;
-	bool langLoaded = langbin_load(langPath, &lang);
+	bool langLoaded = langbin_load_kept(langPath, &lang);
 	if (!langLoaded)
 		dlog("fng screen: failed to load English.bin for widget text");
 	loadTimeMark("  fng: English.bin");
@@ -18675,6 +18911,7 @@ static bool loadFngScreenFresh(const Config* cfg, const char* screenName, bool f
 	if (langLoaded)
 		langbin_free(&lang);
 	loadTimeMark("  fng: text");
+	const u64 tText = svcGetSystemTick();
 
 	// Pre-warm the texture cache for every distinct resource hash the screen
 	// actually references, then free the ~8MB raw GLOBALB.BUN buffer --
@@ -19667,6 +19904,18 @@ static bool loadFngScreenFresh(const Config* cfg, const char* screenName, bool f
 	// -- it needs this screen's layoutScale and the template's own line box.
 	creditsBegin(cfg, screenName, out);
 
+	if (g_fngKeepOn) {
+		const u64 tEnd = svcGetSystemTick();
+		int n;
+		u32 kb, hits, misses;
+		texcache_ram_stats(&n, &kb, &hits, &misses);
+		snprintf(b, sizeof(b), "screen open: %s %.1f ms -- package %.1f, layout + text %.1f, textures "
+			"+ rest %.1f; kept: %d texture(s) %lu KB (%lu back, %lu decoded), %d package(s) %lu KB",
+			screenName, TKMS(tLoad0, tEnd), TKMS(tLoad0, tFound), TKMS(tFound, tText),
+			TKMS(tText, tEnd), n, (unsigned long)(kb >> 10), (unsigned long)hits,
+			(unsigned long)misses, g_fngKeepN, (unsigned long)(g_fngKeepBytes >> 10));
+		dlog(b);
+	}
 	out->scriptT0 = osGetTime();
 	out->loaded = true;
 	return true;
@@ -19911,7 +20160,7 @@ static bool qrChooseTransmission(const Config* cfg, MenuState* dlg) {
 	char text[96] = "Transmission:";
 	LangTable lang;
 	if (buildGamePath(cfg, "LANGUAGES/English.bin", langPath, sizeof(langPath)) &&
-		langbin_load(langPath, &lang)) {
+		langbin_load_kept(langPath, &lang)) {
 		const char* s = langbin_lookup(&lang, QRCS_TRANS_TEXT);
 		if (s)
 			snprintf(text, sizeof(text), "%s", s);
@@ -19956,7 +20205,7 @@ static void custLangText(const Config* cfg, u32 id, const char* dflt, char* out,
 	char langPath[600];
 	LangTable lang;
 	if (buildGamePath(cfg, "LANGUAGES/English.bin", langPath, sizeof(langPath)) &&
-			langbin_load(langPath, &lang)) {
+			langbin_load_kept(langPath, &lang)) {
 		const char* s = langbin_lookup(&lang, id);
 		if (s)
 			langTextToUtf8(s, out, cap);
@@ -20101,10 +20350,16 @@ static void custLeaveGarage(const Config* cfg) {
 
 // B on the car select: ExitToMain. The memory card's save (EnterMemcard 0x42)
 // when the session changed a car.
-// PORT: the save is taken without MC_Main's prompt, as the crib's CheckMemory's
-// is.
-static void custExitToMain(void) {
-	if (g_custModified) {
+// Off saves nothing, Autosave saves, Prompt asks: true, and the caller puts
+// the confirm up.
+static bool custExitToMain(void) {
+	bool ask = false;
+	if (g_custModified && !gProfile.autosave) {
+		dlog("customize: ExitToMain -- modified, save mode Off: kept for this session");
+	} else if (g_custModified && !gProfile.autosaveNoPrompt && gProfile.name[0]) {
+		dlog("customize: ExitToMain -- modified, Prompt: asking");
+		ask = true;
+	} else if (g_custModified) {
 		const bool ok = careerSaveProfile();
 		dlog(ok ? "customize: ExitToMain -- modified, profile saved"
 			: "customize: ExitToMain -- modified, the save FAILED");
@@ -20113,6 +20368,7 @@ static void custExitToMain(void) {
 	}
 	g_custModified = false;
 	g_feCtx = CARDB_CTX_QUICKRACE;
+	return ask;
 }
 
 // X on a tuned car: the delete question.
@@ -24484,7 +24740,7 @@ static void decalStartBrowsing(const Config* cfg, MenuState* m) {
 	char langPath[600];
 	LangTable lang;
 	const bool haveLang = buildGamePath(cfg, "LANGUAGES/English.bin", langPath, sizeof(langPath)) &&
-		langbin_load(langPath, &lang);
+		langbin_load_kept(langPath, &lang);
 	const u32 car = g_bodyShop.car;
 	u32 h = paintSetupPart(c->slot);
 	if (!h)
@@ -24511,7 +24767,7 @@ static void decalToggleColours(const Config* cfg, MenuState* m) {
 	char langPath[600];
 	LangTable lang;
 	const bool haveLang = buildGamePath(cfg, "LANGUAGES/English.bin", langPath, sizeof(langPath)) &&
-		langbin_load(langPath, &lang);
+		langbin_load_kept(langPath, &lang);
 	g_decal.white = !g_decal.white;
 	const int r = g_bodyShop.sel;
 	g_decal.keepBrand = r > 0 && r < c->count ? c->brand[r] : 0;
@@ -37170,11 +37426,12 @@ static void careerSpeechStoreBlock(void) {
 }
 
 // Every career save goes through here, so CareerSpeech is on the card as of
-// the save. A DbgPileProbe run's made-up CareerSpeech is never stored.
+// the save. A DbgPileProbe run's made-up CareerSpeech is never stored. The
+// card's part runs on savebg.c's thread; true once it has the profile.
 static bool careerSaveProfile(void) {
 	if (!g_pileProbing)
 		careerSpeechStoreBlock();
-	return profile_save_career(&gProfile);
+	return savebg_save(&gProfile);
 }
 
 // A new career's start: Default's empty pile and CareerSpeech
@@ -38281,8 +38538,7 @@ static bool smsBoxInput(const Config* cfg, MenuState* menu, u32 kDown) {
 		// DeleteCurrentSMSMessage (0x800DD294).
 		const int slot = v->idx[sel];
 		sms_mark_deleted(&gProfile, slot);
-		if (gProfile.isLoaded && !careerSaveProfile())
-			dlog("sms: the delete could not be written back to the save");
+		smsSaveFlags();
 		dlog("sms: message deleted");
 		refresh = true;
 	}
@@ -38765,7 +39021,7 @@ static void worldOpenStyle(const Config* cfg) {
 	char bunPath[560], langPath[600];
 	LangTable lang;
 	const bool haveLang = buildGamePath(cfg, "LANGUAGES/English.bin", langPath, sizeof(langPath)) &&
-		langbin_load(langPath, &lang);
+		langbin_load_kept(langPath, &lang);
 	if (buildGamePath(cfg, "GLOBAL/GLOBALB.BUN", bunPath, sizeof(bunPath)))
 		style_load(bunPath, haveLang ? &lang : NULL);
 	if (haveLang)
@@ -38949,7 +39205,7 @@ static void worldOpenHud(const Config* cfg) {
 	char langPath[600];
 	LangTable lang;
 	const bool haveLang = buildGamePath(cfg, "LANGUAGES/English.bin", langPath, sizeof(langPath)) &&
-		langbin_load(langPath, &lang);
+		langbin_load_kept(langPath, &lang);
 	if (haveLang) {
 		const char* s = langbin_lookup(&lang, kph ? HUD_UNIT_KPH_HASH : HUD_UNIT_MPH_HASH);
 		if (s)
@@ -39006,7 +39262,7 @@ static void raceOpenDragHud(const Config* cfg) {
 	char langPath[600];
 	LangTable lang;
 	const bool haveLang = buildGamePath(cfg, "LANGUAGES/English.bin", langPath, sizeof(langPath)) &&
-		langbin_load(langPath, &lang);
+		langbin_load_kept(langPath, &lang);
 	char nfsh[600];
 	if (buildGamePath(cfg, "GLOBAL/HUD.nfsh", nfsh, sizeof(nfsh)))
 		hud_drag_open(g_hud, nfsh, fng, fngLen, &eng, g_worldHudAngle[2], g_worldHudAngle[3],
@@ -39037,7 +39293,7 @@ static void raceOpenDriftHud(const Config* cfg) {
 	char langPath[600];
 	LangTable lang;
 	const bool haveLang = buildGamePath(cfg, "LANGUAGES/English.bin", langPath, sizeof(langPath)) &&
-		langbin_load(langPath, &lang);
+		langbin_load_kept(langPath, &lang);
 	char nfsh[600];
 	if (buildGamePath(cfg, "GLOBAL/HUD.nfsh", nfsh, sizeof(nfsh)))
 		hud_drift_open(g_hud, nfsh, fng, fngLen, turbo, haveLang ? &lang : NULL);
@@ -39104,7 +39360,7 @@ static void worldOpenMinimap(const Config* cfg) {
 		char langPath[600];
 		LangTable lang;
 		if (buildGamePath(cfg, "LANGUAGES/English.bin", langPath, sizeof(langPath)) &&
-				langbin_load(langPath, &lang)) {
+				langbin_load_kept(langPath, &lang)) {
 			const u32 key[4] = { MM_GPS_SEARCH_TEXT_HASH, MM_GPS_LOST_TEXT_HASH,
 				MM_GPS_NO_PATH_HASH, MM_BANK_REWARD_HASH };
 			char* const out[4] = { g_mmGpsSearch, g_mmGpsLost, g_mmGpsNoPath,
@@ -39876,6 +40132,106 @@ static void worldPickRegion(const Config* cfg) {
 	dlog(b);
 }
 
+// #565: the in-world screens ready before the drive: their packages, the
+// string table and their textures, read under the loading screen. Anything
+// that does not fit or is missing is read when its screen opens, as before.
+//
+// What is kept stays through the frontend (a garage or a shop), so only the
+// first world pays for reading it -- unless the ordinary heap runs short.
+#define UI_KEEP_FLOOR (8u << 20)
+
+static void uiKeep(bool on) {
+	on = on && g_uiKeepOn;
+	g_fngKeepOn = on;
+	texcache_ram_enable(on);
+	if (on)
+		langbin_keep(true);
+	else if (heap_malloc_free() < UI_KEEP_FLOOR) {
+		fngKeepDrop();
+		texcache_ram_drop();
+		langbin_keep(false);
+		dlog("ui keep: dropped, the heap is short");
+	}
+}
+
+static void uiKeepWarm(const Config* cfg) {
+	if (!g_fngKeepOn)
+		return;
+	static const char* const kScreens[] = {
+		"UI_pause.fng", "UI_SMS_Mailbox.fng", "UI_EngageRaceDialog.fng",
+		"UI_EngageMessageDialog.fng", "UI_EngageShopDialog.fng", "UI_EngageEventDialog.fng",
+		"UI_InGameDialog.fng", "UI_InGame_WorldMap.fng", "UI_PauseOptions.fng",
+		"UI_PauseOptionsMain.fng", "UI_Status_Master.fng", "UI_Status_Career.fng",
+		"UI_Status_Region.fng", "UI_Status_DVD.fng", "UI_PostRaceResults.fng", "UI_postrace.fng",
+	};
+	const u64 t0 = svcGetSystemTick();
+	static const FngSource kPacks[3] = { FNG_SRC_INGAME_COMMON, FNG_SRC_INGAME_FREEROAM,
+		FNG_SRC_GLOBALB };
+	TexPack packs[3];
+	bool have[3];
+	char path[600];
+	for (int p = 0; p < 3; p++)
+		have[p] = buildGamePath(cfg, FNG_SOURCE_PATH[kPacks[p]], path, sizeof(path)) &&
+			texpack_load_shared(path, &packs[p]);
+	const u64 t1 = svcGetSystemTick();
+	fngListContainer(cfg, FNG_SRC_INGAME_COMMON);
+	fngListContainer(cfg, FNG_SRC_GLOBALB);
+	const u64 t2 = svcGetSystemTick();
+	FngScreen* scr = (FngScreen*)malloc(sizeof(*scr));
+	int nScr = 0;
+	u64 pkgT = 0;
+	for (size_t s = 0; scr && s < sizeof(kScreens) / sizeof(kScreens[0]); s++) {
+		u8* buf = NULL;
+		u32 len = 0;
+		const u64 p0 = svcGetSystemTick();
+		const bool got = loadFngFromBun(cfg, fngSourceFor(kScreens[s], true), kScreens[s], &buf,
+			&len);
+		pkgT += svcGetSystemTick() - p0;
+		if (!got)
+			continue;
+		if (fng_parse(buf, len, scr)) {
+			nScr++;
+			for (int i = 0; i < scr->widgetCount; i++) {
+				if (!scr->widgets[i].hasResourceRef)
+					continue;
+				for (int p = 0; p < 3; p++)
+					if (have[p] && texcache_ram_warm(&packs[p], scr->widgets[i].resourceHash))
+						break;
+			}
+		}
+		free(buf);
+		// The carousel's icons, which no widget names.
+		const MenuScreenDef* def = findMenuScreenDef(kScreens[s]);
+		for (int i = 0; def && i < def->itemCount; i++)
+			for (int p = 2; p >= 0; p--)   // GLOBALB first, as the screen looks
+				if (have[p] && texcache_ram_warm(&packs[p], def->items[i].iconHash))
+					break;
+		loadpump_poll();
+	}
+	free(scr);
+	const u64 t3 = svcGetSystemTick();
+	for (int p = 0; p < 3; p++)
+		if (have[p])
+			texpack_release(&packs[p]);
+	LangTable lang;
+	if (buildGamePath(cfg, "LANGUAGES/English.bin", path, sizeof(path)) &&
+			langbin_load_kept(path, &lang))
+		langbin_free(&lang);
+	careerStarRating(cfg);   // the status page's, kept with its car
+	int n;
+	u32 bytes;
+	texcache_ram_stats(&n, &bytes, NULL, NULL);
+	char b[300];
+	snprintf(b, sizeof(b), "ui keep: %d in-world screen(s) ready in %.0f ms (packs %.0f, listing "
+		"%.0f, packages %.0f, textures %.0f, strings + stars %.0f) -- packages %lu KB, "
+		"%d texture(s) %lu KB, heap %lu KB free", nScr, TKMS(t0, svcGetSystemTick()),
+		TKMS(t0, t1), TKMS(t1, t2), TKMS(0, pkgT), TKMS(t2, t3) - TKMS(0, pkgT),
+		TKMS(t3, svcGetSystemTick()),
+		(unsigned long)(g_fngKeepBytes >> 10), n, (unsigned long)(bytes >> 10),
+		(unsigned long)(heap_malloc_free() >> 10));
+	dlog(b);
+}
+
 static bool worldEnter(const Config* cfg, void (*tick)(void*), void* tickUd) {
 	if (g_world)
 		return true;
@@ -39929,6 +40285,7 @@ static bool worldEnter(const Config* cfg, void (*tick)(void*), void* tickUd) {
 	// then or the pager budgets memory it does not have.
 	// #113: the frontend's parked textures go first, for the same reason.
 	texcache_pool_enable(false);
+	uiKeep(true);
 	worldOpenMinimap(cfg);
 	worldEnterStep("minimap", tick, tickUd);
 	world_set_log(dlog);
@@ -40425,6 +40782,7 @@ static bool worldEnter(const Config* cfg, void (*tick)(void*), void* tickUd) {
 		smear_world_buffer(false);   // #352
 		trails_release();
 		texcache_pool_enable(true);
+		uiKeep(false);
 		model3d_set_car_light_query(NULL, NULL);
 		model3d_set_car_env(NULL, NULL, NULL, NULL);
 		lightdb_close(g_lightDb);
@@ -40558,6 +40916,8 @@ static bool worldEnter(const Config* cfg, void (*tick)(void*), void* tickUd) {
 	worldEnterStep("sky + shadow", tick, tickUd);
 	worldOpenTraffic(cfg);
 	worldEnterStep("traffic", tick, tickUd);
+	uiKeepWarm(cfg);
+	worldEnterStep("in-world screens", tick, tickUd);
 
 	// Armed once, here, because the LUT is built against the projection's own
 	// near and far planes and worldCamera() never changes those. It stays off
@@ -40621,6 +40981,7 @@ static void worldExit(void) {
 	trails_release();
 	wxStep("world");
 	texcache_pool_enable(true); // #113: the frontend may park again
+	uiKeep(false);
 	model3d_set_car_light_query(NULL, NULL);
 	model3d_set_car_env(NULL, NULL, NULL, NULL);
 	lightdb_close(g_lightDb);
@@ -44955,6 +45316,8 @@ static bool postRaceSaveInput(MenuState* dlg, u32 kDown, const char** leaveTo) {
 	if (!(kDown & KEY_A))
 		return false;
 	const bool yes = dlg->mcCurrent == 0;
+	if (yes && mcMainAskOverwrite(dlg))
+		return false;
 	const int what = pr->saveAsk;
 	pr->saveAsk = PRSAVE_NONE;
 	freeMenu(dlg);
@@ -51439,7 +51802,7 @@ static void worldInput(u32 kHeld, u32 kDown, float dt) {
 		static float telAcc = 0.0f;
 		static int telLines = 0;
 		telAcc += dt;
-		if (telLines < 600 && telAcc >= 1.0f) {
+		if (telLines < 600 && telAcc >= 1.0f && dbglog_on()) {
 			telAcc = 0.0f;
 			telLines++;
 			char b[256];
@@ -55648,7 +56011,10 @@ static void probeBurstTick(const Config* cfg, u32 frame) {
 
 static void presentProbeTick(const Config* cfg, u32 kDown, u32 kHeld, float dt) {
 	static u32 frames;
-	const bool asked = (kDown & KEY_SELECT) && (kHeld & (KEY_L | KEY_R)) == (KEY_L | KEY_R);
+	// Only with DbgBrightShots: L + R + SELECT is also handbrake, nitrous and
+	// look back, and a drive hit it while taking a Luma screenshot (#565).
+	const bool asked = cfg->dbgBrightShots && (kDown & KEY_SELECT) &&
+		(kHeld & (KEY_L | KEY_R)) == (KEY_L | KEY_R);
 	if (g_probeNoteS > 0.0f)
 		g_probeNoteS -= dt;
 	++frames;
@@ -55656,7 +56022,11 @@ static void presentProbeTick(const Config* cfg, u32 kDown, u32 kHeld, float dt) 
 		probeBrightTick(frames);
 	if (g_probeBurst.left > 0)
 		probeBurstTick(cfg, frames);
-	if (!asked && frames % 600 != 120)
+	// The line used to come every 600 frames too, for everyone. Its mean G
+	// reads the shown framebuffer pixel by pixel, a whole vblank's worth, so
+	// the drive dropped a frame every 20 s for it (#565). Once now, two
+	// seconds in, and on the probe's own buttons.
+	if (!asked && !(frames == 120 && dbglog_on()))
 		return;
 	// A press reads the capture first: that waits for the GPU and a VBlank,
 	// so the shown buffers below are this frame's too.
@@ -59861,6 +60231,7 @@ int main(int argc, char* argv[])
 	// Set even when the config fails a later check (a bad GameDir), so the log
 	// can say why; with no config at all it stays off.
 	dbglog_start(cfg.debugLogging);
+	cacheflush_use_gsp(haveConfig && cfg.dbgGspFlush);
 	g_dbgExitDirty = haveConfig && cfg.dbgExitDirty;
 	g_cfgMain = haveConfig ? &cfg : NULL;
 	// The local wireless link's soak (#321a, wirelesstest.h), in place of the
@@ -59956,6 +60327,7 @@ int main(int argc, char* argv[])
 		char saveRoot[300];
 		if (buildGamePath(&cfg, "SAVE/NFS Underground 2", saveRoot, sizeof(saveRoot)))
 			profile_set_save_root(saveRoot);
+		savebg_init(dlog);
 	}
 
 	profile_default_player1(&gProfile);
@@ -59976,7 +60348,7 @@ int main(int argc, char* argv[])
 		LangTable lang;
 		const char* s = NULL;
 		if (haveConfig && buildGamePath(&cfg, "LANGUAGES/English.bin", langPath, sizeof(langPath)) &&
-				langbin_load(langPath, &lang)) {
+				langbin_load_kept(langPath, &lang)) {
 			s = langbin_lookup(&lang, PROFILE_UNNAMED_STRING);
 			if (s)
 				langTextToUtf8(s, gProfile.name, sizeof(gProfile.name));
@@ -60262,7 +60634,7 @@ int main(int argc, char* argv[])
 			char langPath[600];
 			LangTable lang;
 			if (buildGamePath(&cfg, "LANGUAGES/English.bin", langPath, sizeof(langPath)) &&
-					langbin_load(langPath, &lang)) {
+					langbin_load_kept(langPath, &lang)) {
 				const char* s = langbin_lookup(&lang, PROFILE_UNNAMED_STRING);
 				if (s)
 					langTextToUtf8(s, gProfile.name, sizeof(gProfile.name));
@@ -61300,6 +61672,8 @@ int main(int argc, char* argv[])
 						dlog("menu: back navigation failed to load -- holding on black");
 						bootState = BOOT_DONE;
 					}
+				} else if ((kDown & KEY_A) && menu.mcCurrent == 0 && mcMainAskOverwrite(&menu)) {
+					// The second question is up.
 				} else if (kDown & KEY_A) {
 					if (menu.mcCurrent == 0) {
 						dlog("mc main: save confirm -> Yes -- DoSaveFlow(6), the save");
@@ -61376,6 +61750,7 @@ int main(int argc, char* argv[])
 					feSoundForKeys(KEY_A, &menu);
 					char b[200];
 					if (g_pmList == PMLIST_DELETE) {
+						savebg_wait();
 						const bool ok = profile_delete(&g_profileEntries[sel]);
 						snprintf(b, sizeof(b), "profile manager: Delete \"%s\" -- %s%s",
 							g_profileEntries[sel].name, ok ? "deleted" : "delete failed",
@@ -62831,13 +63206,14 @@ int main(int argc, char* argv[])
 						g_optionsPage = OPTPAGE_DISPLAY;
 					// The main menu's Customize: the garage hands its car back,
 					// and the car select's B is ExitToMain (#379).
+					bool custAsk = false;
 					if (customizeFromMenu() &&
 							strcasecmp(menu.screenName, "UI_ChooseCustomizeCategory.fng") == 0)
 						custLeaveGarage(haveConfig ? &cfg : NULL);
 					else if (g_feCtx == CARDB_CTX_CUSTOMIZE &&
 							strcasecmp(menu.screenName, "UI_QRCarSelect.fng") == 0)
-						custExitToMain();
-					const OptionsExit optExit =
+						custAsk = custExitToMain();
+					const OptionsExit optExit = custAsk ? OPTEXIT_ASK :
 						strcasecmp(menu.screenName, "UI_OptionsMain.fng") == 0
 						? optionsExit() : OPTEXIT_BACK;
 					if (optExit == OPTEXIT_SAVE)
@@ -65961,6 +66337,7 @@ int main(int argc, char* argv[])
 	eatraxExit();
 	audioExit();
 
+	savebg_wait();
 	gpuwatch_stop();
 	C2D_Fini();
 	C3D_Fini();

@@ -375,7 +375,6 @@ static u32 pe_lod(const PartModels* pm, const u8* e, int mi, int l) {
 
 typedef struct {
 	char name[NFSM_KITNAME];
-	FILE* f;
 	bool tried;
 	u32 version;
 	u32 batchSize;       // NFSK_BATCH, or NFSK_BATCH_V2 before v3
@@ -386,14 +385,53 @@ typedef struct {
 	u8* tab;             // file bytes [header, vertOff)
 	u32 oSlot, oPart, oBatch, oMarker;
 	u32 vertOff, idxOff;
-	bool cached;         // a copy of s_kc's: its file and table are the cache's
+	bool cached;         // a copy of s_kc's: its table is the cache's
 } Kit;
 
+// The kits' files. A tuned car takes parts from a dozen kits, and each one's
+// file used to stay open until the load ended: with two such opponents every
+// fopen() after them failed on hardware (their skins, the traffic, and once
+// the career save, #567). A few are open at a time now, and none once a car
+// is assembled.
+#define KIT_FILES 6
+
+static struct {
+	char root[256];
+	struct { char name[NFSM_KITNAME]; FILE* f; u32 used; } file[KIT_FILES];
+	u32 clock;
+} s_kf;
+
+static FILE* kit_file(const Kit* k) {
+	int at = 0;
+	for (int i = 0; i < KIT_FILES; i++) {
+		if (s_kf.file[i].f && strcmp(s_kf.file[i].name, k->name) == 0) {
+			s_kf.file[i].used = ++s_kf.clock;
+			return s_kf.file[i].f;
+		}
+		if (s_kf.file[i].used < s_kf.file[at].used)
+			at = i;
+	}
+	if (s_kf.file[at].f)
+		fclose(s_kf.file[at].f);
+	char path[320];
+	snprintf(path, sizeof(path), "%s/CARS/%s.nfsk", s_kf.root, k->name);
+	s_kf.file[at].f = fopen(path, "rb");
+	s_kf.file[at].used = s_kf.file[at].f ? ++s_kf.clock : 0;
+	snprintf(s_kf.file[at].name, sizeof(s_kf.file[at].name), "%s", k->name);
+	return s_kf.file[at].f;
+}
+
+static void kit_files_close(void) {
+	for (int i = 0; i < KIT_FILES; i++) {
+		if (s_kf.file[i].f)
+			fclose(s_kf.file[i].f);
+		s_kf.file[i].f = NULL;
+		s_kf.file[i].used = 0;
+	}
+}
+
 static void kit_close(Kit* k) {
-	if (k->f)
-		fclose(k->f);
 	free(k->tab);
-	k->f = NULL;
 	k->tab = NULL;
 }
 
@@ -416,7 +454,7 @@ static struct {
 	bool load;              // carkit_cache_hold_load(): PARTMODELS and the kits only
 	char root[320];
 	PartModels pm;          // pm.buf NULL until a build loads it
-	Kit kits[MAX_KITS];     // opened (or tried and missing) kits, f NULL for missing
+	Kit kits[MAX_KITS];     // opened (or tried and missing) kits, tab NULL for missing
 	int nKits;
 	KcRun* run;
 	int nRun, capRun;
@@ -467,7 +505,7 @@ static void kc_root(const char* root) {
 	}
 }
 
-// `name`'s kit out of the cache into `k`, which then shares its file and
+// `name`'s kit out of the cache into `k`, which then shares its
 // table. False when it was never opened while held.
 static bool kc_take(Kit* k, const char* name) {
 	if (!s_kc.hold)
@@ -486,7 +524,6 @@ static bool kc_put(Kit* k) {
 	if (!s_kc.hold || k->cached || s_kc.nKits >= MAX_KITS)
 		return false;
 	s_kc.kits[s_kc.nKits++] = *k;
-	k->f = NULL;
 	k->tab = NULL;
 	return true;
 }
@@ -536,7 +573,8 @@ static void kc_store(const Kit* k, u32 off, const void* src, u32 size) {
 static bool kit_read(const Kit* k, u32 off, void* dst, u32 size) {
 	if (!size || kc_lookup(k, off, dst, size))
 		return true;
-	if (!k->f || fseek(k->f, (long)off, SEEK_SET) != 0 || fread(dst, 1, size, k->f) != size)
+	FILE* f = kit_file(k);
+	if (!f || fseek(f, (long)off, SEEK_SET) != 0 || fread(dst, 1, size, f) != size)
 		return false;
 	s_kc.misses++;
 	kc_store(k, off, dst, size);
@@ -584,6 +622,7 @@ static bool kit_read_batch(KRead* rs, int n) {
 	bool ok = true;
 	for (int i = 0; i < m && ok;) {
 		const Kit* k = rs[i].k;
+		FILE* f = kit_file(k);
 		const u32 lo = rs[i].off;
 		u32 hi = rs[i].off + rs[i].size;
 		int j = i + 1;
@@ -597,8 +636,8 @@ static bool kit_read_batch(KRead* rs, int n) {
 		}
 		if (j == i + 1) {
 			// A lone run reads straight into its destination.
-			ok = k->f && fseek(k->f, (long)lo, SEEK_SET) == 0
-				&& fread(rs[i].dst, 1, rs[i].size, k->f) == rs[i].size;
+			ok = f && fseek(f, (long)lo, SEEK_SET) == 0
+				&& fread(rs[i].dst, 1, rs[i].size, f) == rs[i].size;
 			if (ok) {
 				s_kc.misses++;
 				kc_store(k, lo, rs[i].dst, rs[i].size);
@@ -618,7 +657,7 @@ static bool kit_read_batch(KRead* rs, int n) {
 				ok = kit_read(rs[i].k, rs[i].off, rs[i].dst, rs[i].size);
 			continue;
 		}
-		ok = k->f && fseek(k->f, (long)lo, SEEK_SET) == 0 && fread(tmp, 1, span, k->f) == span;
+		ok = f && fseek(f, (long)lo, SEEK_SET) == 0 && fread(tmp, 1, span, f) == span;
 		if (ok) {
 			s_kc.misses++;
 			for (const int i0 = i; i < j; i++) {
@@ -634,13 +673,11 @@ static bool kit_read_batch(KRead* rs, int n) {
 	return ok;
 }
 
-static bool kit_open(Kit* k, const char* root, void (*log)(const char*)) {
+static bool kit_open(Kit* k, void (*log)(const char*)) {
 	k->tried = true;
-	char path[320];
-	snprintf(path, sizeof(path), "%s/CARS/%s.nfsk", root, k->name);
-	k->f = fopen(path, "rb");
+	FILE* f = kit_file(k);
 	char b[200];
-	if (!k->f) {
+	if (!f) {
 		if (log) {
 			snprintf(b, sizeof(b), "carkit: no CARS/%s.nfsk", k->name);
 			log(b);
@@ -648,10 +685,10 @@ static bool kit_open(Kit* k, const char* root, void (*log)(const char*)) {
 		return false;
 	}
 	u8 h[NFSK_HDR];
-	fseek(k->f, 0, SEEK_END);
-	const long size = ftell(k->f);
-	fseek(k->f, 0, SEEK_SET);
-	bool ok = size >= NFSK_HDR_V1 && fread(h, 1, NFSK_HDR_V1, k->f) == NFSK_HDR_V1 &&
+	fseek(f, 0, SEEK_END);
+	const long size = ftell(f);
+	fseek(f, 0, SEEK_SET);
+	bool ok = size >= NFSK_HDR_V1 && fread(h, 1, NFSK_HDR_V1, f) == NFSK_HDR_V1 &&
 	          rd32(h) == NFSK_MAGIC;
 	k->version = ok ? rd32(h + 4) : 0;
 	ok = ok && k->version >= 1 && k->version <= NFSK_VERSION;
@@ -662,7 +699,7 @@ static bool kit_open(Kit* k, const char* root, void (*log)(const char*)) {
 	const u32 hdr = k->version >= 2 ? NFSK_HDR : NFSK_HDR_V1;
 	if (ok && hdr > NFSK_HDR_V1)
 		ok = size >= (long)hdr &&
-		     fread(h + NFSK_HDR_V1, 1, hdr - NFSK_HDR_V1, k->f) == hdr - NFSK_HDR_V1;
+		     fread(h + NFSK_HDR_V1, 1, hdr - NFSK_HDR_V1, f) == hdr - NFSK_HDR_V1;
 	if (ok) {
 		k->nTex = rd32(h + 0x08);   k->nParts = rd32(h + 0x0c);
 		k->nBatch = rd32(h + 0x10); k->nVert = rd32(h + 0x14);
@@ -686,7 +723,7 @@ static bool kit_open(Kit* k, const char* root, void (*log)(const char*)) {
 		     (u64)k->texOff + k->texSize <= (u64)size;
 		if (ok) {
 			k->tab = (u8*)malloc(tabSize ? tabSize : 1);
-			ok = k->tab && fread(k->tab, 1, tabSize, k->f) == tabSize;
+			ok = k->tab && fread(k->tab, 1, tabSize, f) == tabSize;
 		}
 	}
 	if (!ok) {
@@ -835,15 +872,15 @@ static void alog(const Asm* a, const char* fmt, ...) {
 static Kit* get_kit_named(Asm* a, const char* name) {
 	for (int i = 0; i < a->nKits; i++)
 		if (strcmp(a->kits[i].name, name) == 0)
-			return a->kits[i].f ? &a->kits[i] : NULL;
+			return a->kits[i].tab ? &a->kits[i] : NULL;
 	if (a->nKits >= MAX_KITS)
 		return NULL;
 	Kit* k = &a->kits[a->nKits++];
 	memset(k, 0, sizeof(*k));
 	snprintf(k->name, sizeof(k->name), "%s", name);
 	if (kc_take(k, k->name))
-		return k->f ? k : NULL;
-	return kit_open(k, a->root, a->log) ? k : NULL;
+		return k->tab ? k : NULL;
+	return kit_open(k, a->log) ? k : NULL;
 }
 
 static Kit* get_kit(Asm* a, u8 index) {
@@ -2295,6 +2332,8 @@ static Asm* asm_begin(const char* dataRoot, const char* car, const unsigned int*
 	a->numSlots = numSlots;
 	a->log = log;
 	enable_slots(a);
+	kit_files_close();
+	snprintf(s_kf.root, sizeof(s_kf.root), "%s", dataRoot);
 	a->carKit = get_kit_named(a, car);
 	return a;
 }
@@ -2303,9 +2342,10 @@ static void asm_end(Asm* a, PartModels* pm) {
 	for (int i = 0; i < a->nKits; i++) {
 		Kit* k = &a->kits[i];
 		if (k->cached || kc_put(k))
-			continue;   // the cache's file and table, or now handed to it
+			continue;   // the cache's table, or now handed to it
 		kit_close(k);
 	}
+	kit_files_close();
 	free(a->batchMat);
 	free(a->glassBatch);
 	free(a->glassWin);

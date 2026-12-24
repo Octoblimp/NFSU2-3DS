@@ -120,6 +120,7 @@ static bool langbin_to_utf8(LangTable* t, const u16* remap) {
 bool langbin_load(const char* path, LangTable* out) {
 	out->data = NULL;
 	out->utf8 = NULL;
+	out->kept = false;
 
 	FILE* f = fopen(path, "rb");
 	if (!f) return false;
@@ -180,8 +181,32 @@ const char* langbin_lookup(const LangTable* t, u32 hash) {
 }
 
 void langbin_free(LangTable* t) {
+	if (t->kept) {
+		memset(t, 0, sizeof(*t));
+		return;
+	}
 	if (t->data) free(t->data);
 	t->data = NULL;
 	if (t->utf8) free(t->utf8);
 	t->utf8 = NULL;
+}
+
+static LangTable s_kept;
+static bool s_keep;
+
+void langbin_keep(bool on) {
+	s_keep = on;
+	if (!on)
+		langbin_free(&s_kept);
+}
+
+bool langbin_load_kept(const char* path, LangTable* out) {
+	if (!s_keep)
+		return langbin_load(path, out);
+	// The game has one language file, so the first one in is the one.
+	if (!s_kept.data && !langbin_load(path, &s_kept))
+		return langbin_load(path, out);
+	*out = s_kept;
+	out->kept = true;
+	return true;
 }
