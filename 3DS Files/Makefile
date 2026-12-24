@@ -60,8 +60,9 @@ APP_VERSION_MINOR	:= 0
 #   arrival animation (#552) (the user: "This can be version 1.0.3").
 # 1.0.4: cover stars on the world map (#556) and PR #6 without its touch
 #   screen (#557) (the user: "mark the release v1.0.4").
-# 1.0.5: the GPS rings in and after races (#559), nothing else (the user: "you
-#   can bring back the GPS ring fix and make it v1.0.5 but nothing else").
+# 1.0.5: the GPS rings in and after races (#559; the user: "you can bring
+#   back the GPS ring fix and make it v1.0.5 but nothing else"), then dspfirm.cdc
+#   at the SD root as well (#562; the user: "Put it back").
 # MINOR has 6 bits (0..63), MICRO 4 (0..15).
 APP_VERSION_MICRO	:= 5
 

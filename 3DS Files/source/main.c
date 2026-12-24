@@ -55149,7 +55149,7 @@ static bool buildSetupMessage(const Config* cfg, bool haveAudioHw, char* out, si
 		break;
 	}
 	if (!haveAudioHw)
-		SETUP_APPEND("No DSP firmware (sdmc:/3ds/dspfirm.cdc). The game cannot start without "
+		SETUP_APPEND("No DSP firmware (sdmc:/3ds/dspfirm.cdc or sdmc:/dspfirm.cdc). The game cannot start without "
 			"it. Dump it from the Rosalina menu (L + Down + Select): Miscellaneous "
 			"options > Dump DSP firmware.\n");
 #undef SETUP_APPEND
@@ -60051,7 +60051,7 @@ int main(int argc, char* argv[])
 
 	// libctru's ndspInit() loads a DSP "component" onto the ARM11's DSP
 	// coprocessor, which requires Nintendo's DSP firmware to be present at
-	// sdmc:/3ds/dspfirm.cdc (dumped by the user via Luma3DS's Rosalina menu
+	// sdmc:/3ds/dspfirm.cdc or the SD root (dumped by the user via Luma3DS's Rosalina menu
 	// -> "Miscellaneous options..." -> "Dump DSP firmware" -- it can't be
 	// bundled with this project since it's Nintendo's copyrighted firmware).
 	// Confirmed via real-hardware testing (session 22, 2026-08-30): when this
@@ -60068,7 +60068,7 @@ int main(int argc, char* argv[])
 	// starts at 0.7). A no-op when audio is down.
 	applyAudioOptions(&gProfile.options);
 	if (!haveAudioHw) {
-		dlog("NDSP unavailable (dump sdmc:/3ds/dspfirm.cdc via Luma3DS Rosalina menu > "
+		dlog("NDSP unavailable (dump dspfirm.cdc via Luma3DS Rosalina menu > "
 			"Miscellaneous options... > Dump DSP firmware) -- running silent");
 		bootState = BOOT_DONE; // no audio available -- skip straight through
 	} else if (!haveConfig) {
