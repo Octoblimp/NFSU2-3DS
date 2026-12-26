@@ -1,16 +1,18 @@
-// lanlobby -- the LAN lobby over local wireless (TASKS #321b). See
-// lanlobby.h for the design and docs/formats/lan-lobby-pc-re.md for the
-// PC's flow it follows.
+// The LAN lobby over local wireless: servers, games, joining, readying up and starting.
+// See lanlobby.h for the design and docs/formats/lan-lobby-pc-re.md for the PC flow it
+// follows.
 #include "lanlobby.h"
 
 #include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
 
+// What a hosting console advertises, so a scan can tell our servers apart and name them.
 #define APPDATA_TAG     'L'
 #define APPDATA_VERSION 1
 #define APPDATA_SIZE    (2 + LAN_NAME_MAX)   // tag, version, the server's name
 
+// Message sizes on the wire: NAMES, one game in GAMES, and GO.
 #define NAMES_SIZE (1 + LAN_CONSOLES * LAN_NAME_MAX)
 #define GAME_WIRE  (6 + LAN_SETTINGS_WIRE)
 #define GO_SIZE    (1 + 4 + 1 + LAN_CONSOLES + LAN_SETTINGS_WIRE)
@@ -28,6 +30,7 @@ static void logf_(LanLobby *L, const char *fmt, ...)
     L->log(b);
 }
 
+// Copies a typed name into a 16-byte slot, truncated and zero-padded.
 static void copy_name(char *dst, const char *src)
 {
     size_t n = src ? strlen(src) : 0;
@@ -50,6 +53,7 @@ static void copy_password(char *dst, const char *src)
         memcpy(dst, src, n);
 }
 
+// Queues an event for the UI; when the queue is full the oldest is dropped.
 static void push_event(LanLobby *L, LanEventKind kind, uint8_t game, LanResult r)
 {
     LanEvent *e;
@@ -77,6 +81,7 @@ int lanlobby_event(LanLobby *L, LanEvent *out)
 
 // ------------------------------------------------------------ settings
 
+// Settings to and from their LAN_SETTINGS_WIRE bytes. Byte 12 is spare.
 static void put_settings(uint8_t *p, const LanSettings *s)
 {
     p[0]  = s->maxPlayers;
@@ -137,8 +142,8 @@ void lanlobby_default_settings(LanSettings *s, uint8_t mode, uint16_t track,
     s->collision  = 1;
 }
 
-// Clamped as UI_QRModeOptions' rows would leave them: a client's settings
-// are the server's to trust no further than that.
+// Clamps settings from a client to what the PC's options screen (UI_QRModeOptions) would
+// allow, since the server can't trust them.
 static void clamp_settings(LanSettings *s)
 {
     int lo, hi;
@@ -178,6 +183,7 @@ static LanGame *find_game(LanLobby *L, uint8_t id)
     return NULL;
 }
 
+// The game with this id, or NULL. Only valid until the next lanlobby_frame().
 const LanGame *lanlobby_game(const LanLobby *L, uint8_t id)
 {
     return find_game((LanLobby *)L, id);
@@ -197,6 +203,7 @@ static int count_bits(uint8_t m)
     return n;
 }
 
+// The game this console is in, or NULL.
 static LanGame *game_of(LanLobby *L, int console)
 {
     int i;
@@ -207,6 +214,7 @@ static LanGame *game_of(LanLobby *L, int console)
     return NULL;
 }
 
+// Drops a game from the list, keeping its password and countdown rows in step.
 static void remove_game(LanLobby *L, LanGame *g)
 {
     int k = (int)(g - L->games);
@@ -224,6 +232,7 @@ static void remove_game(LanLobby *L, LanGame *g)
 
 // ------------------------------------------------------------ sending
 
+// Sends one lobby message to a console (the server when called on a client).
 static void send_to(LanLobby *L, int console, uint8_t type, const void *d,
                     size_t n)
 {
@@ -244,7 +253,7 @@ static void send_to(LanLobby *L, int console, uint8_t type, const void *d,
 
 static void apply_result(LanLobby *L, uint8_t op, LanResult code, uint8_t game);
 
-// A request's answer: the server's own straight to its events.
+// Answers a console's request. The server's own answers go straight to its event queue.
 static void reply(LanLobby *L, int console, uint8_t op, LanResult code,
                   uint8_t game)
 {
@@ -260,6 +269,7 @@ static void reply(LanLobby *L, int console, uint8_t op, LanResult code,
     send_to(L, console, LAN_MSG_RESULT, b, sizeof b);
 }
 
+// Writes the game list as a GAMES message; returns its size.
 static size_t pack_games(const LanLobby *L, uint8_t *b)
 {
     int     i;
@@ -279,6 +289,7 @@ static size_t pack_games(const LanLobby *L, uint8_t *b)
     return (size_t)(p - b);
 }
 
+// Sends the names and games to every console and tells the server's own UI.
 static void broadcast_lists(LanLobby *L)
 {
     uint8_t names[NAMES_SIZE], games[1 + LAN_MAX_GAMES * GAME_WIRE];
@@ -299,7 +310,8 @@ static void broadcast_lists(LanLobby *L)
 
 // ------------------------------------------------------------ the server
 
-// Out of its game: a creator's game closes and its racers are told.
+// Takes a console out of its game. If it was the creator the game closes and the other
+// racers are told. `why` other than LAN_OK is also reported to the console itself.
 static void server_leave_game(LanLobby *L, int console, LanResult why)
 {
     LanGame *g = game_of(L, console);
@@ -324,6 +336,7 @@ static void server_leave_game(LanLobby *L, int console, LanResult why)
     L->dirty = 1;
 }
 
+// Forgets a console whose link dropped, or whose place was taken by a new one.
 static void server_console_gone(LanLobby *L, int console)
 {
     if (!(L->present & (1u << console)))
@@ -336,6 +349,7 @@ static void server_console_gone(LanLobby *L, int console)
     L->dirty = 1;
 }
 
+// Starts the race: fixes the seed and grid order and sends GO to every racer.
 static void go(LanLobby *L, LanGame *g)
 {
     uint8_t b[GO_SIZE];
@@ -375,8 +389,8 @@ static void go(LanLobby *L, LanGame *g)
     L->dirty = 1;
 }
 
-// FUN_004bb6e0 at the countdown's end, or at once with a racer not
-// ready: the unready are dropped, and two must be left.
+// Runs when the countdown ends, or at once if the creator starts with a racer not ready.
+// Drops the unready racers, then starts if at least two are left (retail FUN_004bb6e0).
 static void start_now(LanLobby *L, LanGame *g, int asker)
 {
     uint8_t unready = (uint8_t)(g->members & ~g->ready);
@@ -400,6 +414,7 @@ static void start_now(LanLobby *L, LanGame *g, int asker)
     go(L, g);
 }
 
+// Handles one request from a console; `from` is 0 for the server's own.
 static void server_handle(LanLobby *L, int from, uint8_t type,
                           const uint8_t *d, size_t n)
 {
@@ -553,6 +568,8 @@ static void server_handle(LanLobby *L, int from, uint8_t type,
     }
 }
 
+// One server frame: read every console's messages, run the countdowns, and send the lists
+// if anything changed.
 static void server_frame(LanLobby *L)
 {
     WlMsg m;
@@ -595,6 +612,7 @@ static void server_frame(LanLobby *L)
 
 // ------------------------------------------------------------ a client
 
+// Turns a request's answer into this console's own state and UI event.
 static void apply_result(LanLobby *L, uint8_t op, LanResult code, uint8_t game)
 {
     switch (op) {
@@ -620,6 +638,7 @@ static void apply_result(LanLobby *L, uint8_t op, LanResult code, uint8_t game)
     }
 }
 
+// Handles one message from the server.
 static void client_handle(LanLobby *L, uint8_t type, const uint8_t *d, size_t n)
 {
     int i;
@@ -684,6 +703,7 @@ static void client_handle(LanLobby *L, uint8_t type, const uint8_t *d, size_t n)
     }
 }
 
+// One client frame: notice a lost server, then read its messages.
 static void client_frame(LanLobby *L)
 {
     WlMsg m;
@@ -706,6 +726,7 @@ static void client_frame(LanLobby *L)
 
 // ------------------------------------------------------------ requests
 
+// Issues a request: handled directly on the server, sent to it from a client.
 static void request(LanLobby *L, uint8_t type, const void *d, size_t n)
 {
     if (!L->on)
@@ -790,6 +811,7 @@ void lanlobby_set_racing(LanLobby *L, int racing)
     L->racing = racing;
 }
 
+// Clears everything that belongs to one server session.
 static void reset_lists(LanLobby *L)
 {
     memset(L->name, 0, sizeof L->name);

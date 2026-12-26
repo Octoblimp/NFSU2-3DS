@@ -1,4 +1,4 @@
-// The shared in-world shader blob (TASKS.md #352); see shaders.h.
+// The shared in-world shader blob; see shaders.h.
 #include "shaders.h"
 #include "worldsh_shbin.h"
 

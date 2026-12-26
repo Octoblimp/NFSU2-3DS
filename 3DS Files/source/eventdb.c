@@ -1,16 +1,17 @@
+// Reads the career tables out of GLOBALB.BUN and answers lookups on them. See
+// eventdb.h for what each table and field is.
 #include "eventdb.h"
 #include "bunidx.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-// See eventdb.h for where the table lives and how the engine indexes it.
+// The container, and the event table in it.
 #define EVENTDB_CONTAINER_TYPE 0x80034A10u
 #define EVENTDB_CHUNK_TYPE 0x00034A11u
 #define EVENTDB_RECORD_SIZE 0x88 // the stride SPEED2.EXE:0x512C00 divides by
 
-// The sibling shop table; see eventdb.h for how its two field offsets were
-// pinned down against the shipped data.
+// The shop table, see ShopRec.
 #define SHOPDB_CHUNK_TYPE 0x00034A12u
 #define SHOPDB_RECORD_SIZE 0xA0 // the stride Speed.elf 0x80121F54 walks by
 #define SH_OFF_NAME 0x00
@@ -18,20 +19,15 @@
 #define SH_OFF_HANDLE 0x3C
 #define SH_OFF_PLATFORM 0x40
 #define SH_OFF_KIND 0x50
-// What IsShopEnterable (Speed.elf 0x801243B8) and IsShopUnlocked (0x80122044)
-// read; see ShopRec in eventdb.h.
+// When the shop is open; see ShopRec in eventdb.h.
 #define SH_OFF_NEEDS_EVENT 0x51
 #define SH_OFF_UNLOCK_ARG  0x74
 #define SH_OFF_UNLOCK_KIND 0x9C
 #define SH_OFF_STAGE       0x9D
 #define SH_OFF_MOVIE       0x20
 
-// The career string blob, sub-chunk 0x34A1D of the same container. Event names
-// are not stored inline: each record holds a u16 offset into this blob, which
-// GetCareerStringAtOffset__FUs (Speed.elf 0x801215B0) adds to the blob base --
-// the whole of that function is `return base + offset`. LoaderMostWantedCareer-
-// Chunk (0x80123520) is what parks the blob's address there, and the same
-// switch is where every sub-chunk id in eventdb.h was read from.
+// The career string blob. Names are not stored inline: a record holds a u16 offset into
+// this blob (retail GetCareerStringAtOffset, Speed.elf 0x801215B0).
 #define STRDB_CHUNK_TYPE 0x00034A1Du
 
 // The per-stage data, sub-chunk 0x34A18, stride 0x50 -- see StageRec.
@@ -104,9 +100,7 @@
 #define SP_OFF_BONUS 0x0C
 #define SP_OFF_MIN_AVG 0x0E
 
-// The SMS message table, sub-chunk 0x34A17 of the same container --
-// LoaderMostWantedCareerChunk's own arm for it (Speed.elf 0x801236A4) hands
-// the payload and its size to CreateSMSMessageDataTable. See SmsRec.
+// The SMS message table, see SmsRec.
 #define SMSDB_CHUNK_TYPE 0x00034A17u
 #define SMSDB_RECORD_SIZE 0x14 // the stride CreateSMSMessageDataTable divides by
 #define SM_OFF_NAME 0x00
@@ -120,7 +114,7 @@
 #define SM_OFF_ARG1 0x0C
 #define SM_OFF_FROM 0x10
 
-// Record field offsets, all confirmed against the shipped PC GLOBALB.BUN.
+// Event record field offsets, see EventRec.
 #define EV_OFF_NAME 0x00
 #define EV_OFF_PRE_MOVIE 0x02
 #define EV_OFF_POST_MOVIE 0x04
@@ -139,13 +133,7 @@
 #define EV_OFF_STAGE 0x37
 #define EV_OFF_TRACKCOUNT 0x7E
 #define EV_OFF_HIDDEN 0x7F
-// +0x40 is the first CareerEventOpponentData, whose own +0x00 is a u16 offset
-// into the same career string blob: GetName__23CareerEventOpponentData
-// (Speed.elf 0x80121AA0) is an lhz followed by GetCareerStringAtOffset and
-// nothing else. The stride is 0x0C -- AddCareerEventAIOpponents (0x8011A22C)
-// walks the array with `iVar14 = iVar14 + 0xc` -- and five of them reach
-// +0x40 + 5*0x0C = +0x7C, which is the count itself. See EventOpponent in
-// eventdb.h for the field-by-field decode.
+// The opponent array, EV_OPPONENT_SIZE bytes an entry; see EventOpponent.
 #define EV_OFF_OPP0_NAME 0x40
 #define EV_OPPONENT_SIZE 0x0C
 #define EV_OPP_OFF_NAME 0x00
@@ -164,11 +152,8 @@ static s16 rd16le(const u8* p) {
 	return (s16)(u16)((u32)p[0] | ((u32)p[1] << 8));
 }
 
-// One string out of the career blob, by the u16 offset a record holds. An
-// offset that runs past the blob -- or a file with no blob at all -- leaves the
-// string empty rather than failing the load: these are the names the log and
-// the engage dialog print, and every field the game actually drives is read
-// straight out of the record.
+// Copies the career blob string at offset `off` into `out`. A bad offset, or a file with
+// no blob, gives an empty string rather than failing the load.
 static void readBlobString(const u8* str, u32 strSize, u32 off, char* out,
 		size_t outSize) {
 	out[0] = '\0';
@@ -179,19 +164,15 @@ static void readBlobString(const u8* str, u32 strSize, u32 off, char* out,
 	memcpy(out, str + off, want);
 	if (want < outSize)
 		out[want] = '\0';
-	// A blob string that fills the buffer with no terminator of its own still
-	// ends here; the longest shipped event name is 18 characters.
+	// A string too long for the buffer is cut short.
 	out[outSize - 1] = '\0';
 }
 
 bool eventdb_load(const char* bunPath, EventDb* out) {
 	memset(out, 0, sizeof(*out));
 
-	// The container is the first top-level 0x80034A10 -- 0x512C00's one-shot
-	// guard means the engine stops at the first one too, see eventdb.h -- and
-	// it is read whole, 71 KB in one go. This used to be an 8-byte read per
-	// top-level chunk to find it (it is chunk 208, 7.7 MB in) and then a read
-	// per record and per string: 685 ms of every world entry (TASKS.md #270).
+	// Only the first container counts (see eventdb.h). It is read whole, 71 KB in one
+	// go: a read per record and string is far too slow on the SD card.
 	long hdrOff = 0;
 	u32 size = 0;
 	if (!bunidx_find(bunPath, EVENTDB_CONTAINER_TYPE, &hdrOff, &size) || size < 8)
@@ -209,10 +190,8 @@ bool eventdb_load(const char* bunPath, EventDb* out) {
 		return false;
 	}
 
-	// The container's body is the same flat {u32 type, u32 size} list. The
-	// walk runs it to its end rather than stopping at the first hit, because it
-	// is looking for four chunks; 0x512C00 walks the whole sub-chunk list for
-	// the same reason.
+	// The body is a flat list of {u32 type, u32 size, payload}. Find each table's
+	// chunk first, then decode them in any order below.
 	const u8* ev = NULL;
 	u32 evSize = 0;
 	const u8* shop = NULL;
@@ -275,9 +254,8 @@ bool eventdb_load(const char* bunPath, EventDb* out) {
 		sub += 8 + ss;
 	}
 
-	// The shop table first, so that a container carrying only 0x34A12 still
-	// fills it -- the two sub-chunks are independent, and the caller is told
-	// about each by its own count.
+	// The shop table. It and the others below load even when the event table is
+	// missing.
 	if (shop) {
 		int shops = (int)(shopSize / SHOPDB_RECORD_SIZE);
 		if (shops > EVENTDB_MAX_SHOPS)
@@ -302,8 +280,7 @@ bool eventdb_load(const char* bunPath, EventDb* out) {
 		out->shopCount = shops;
 	}
 
-	// The stage data, on the same terms as the shop table: independent of the
-	// event table, and reported by its own count.
+	// The stage data.
 	if (stage) {
 		int stages = (int)(stageSize / STAGEDB_RECORD_SIZE);
 		if (stages > EVENTDB_MAX_STAGES)
@@ -337,7 +314,7 @@ bool eventdb_load(const char* bunPath, EventDb* out) {
 		out->stageCount = stages;
 	}
 
-	// The bank pickups (#293), LoadBankTriggers' records as they are.
+	// The bank pickups.
 	if (bank) {
 		int n = (int)(bankSize / BANKDB_RECORD_SIZE);
 		if (n > EVENTDB_MAX_BANK_TRIGGERS)
@@ -354,7 +331,7 @@ bool eventdb_load(const char* bunPath, EventDb* out) {
 		out->bankCount = n;
 	}
 
-	// The car unlocks, independent like the rest.
+	// The car unlocks.
 	if (unl) {
 		int n = (int)(unlSize / UNLOCKDB_RECORD_SIZE);
 		if (n > EVENTDB_MAX_CAR_UNLOCKS)
@@ -369,7 +346,7 @@ bool eventdb_load(const char* bunPath, EventDb* out) {
 		out->carUnlockCount = n;
 	}
 
-	// The showcases, the same again.
+	// The showcases.
 	if (sc) {
 		int n = (int)(scSize / SHOWCASEDB_RECORD_SIZE);
 		if (n > EVENTDB_MAX_SHOWCASES)
@@ -397,10 +374,9 @@ bool eventdb_load(const char* bunPath, EventDb* out) {
 		out->showcaseCount = n;
 	}
 
-	// The world challenges. Both names are blob offsets, resolved here and
-	// hashed once with plain bStringHash: FindWorldChallengeByTriggerZone
-	// hashes the start trigger's name on every record it walks, and the
-	// career keeps the challenge's state record under the hash of its name.
+	// The world challenges. Both names are hashed once here: a start zone is matched
+	// by the hash of its trigger's name, and the save keys the challenge's state by
+	// the hash of its own.
 	if (wc) {
 		int n = (int)(wcSize / CHALLENGEDB_RECORD_SIZE);
 		if (n > EVENTDB_MAX_CHALLENGES)
@@ -434,18 +410,9 @@ bool eventdb_load(const char* bunPath, EventDb* out) {
 		out->challengeCount = n;
 	}
 
-	// The SMS messages, on the same terms again. The name has to be resolved
-	// here rather than kept as an offset because the save refers to a message
-	// by the hash of its name, which is what the engine's own loader does:
-	// GetSMSMessageDataByNameHash hashes GetMessageName(rec) on every record it
-	// walks. Hashing once at load makes a mailbox open a scan over u32s.
-	//
-	// Both the lookup (0x8012B77C) and SMSMessageQueue::SaveToBuffer
-	// (0x8012CAD8) use plain bStringHash, with no case fold. The fold
-	// eventdb_feng_hash() does is FEngHashString's and makes no difference
-	// here, every shipped name being upper-case already; the same helper
-	// builds the <NAME>_SUBJECT and <NAME>_BODY label hashes in sms.c, where
-	// the fold does matter, so one function serves both.
+	// The SMS messages. The name is hashed once here because the save refers to a
+	// message by it. Retail uses plain bStringHash (0x8012B77C); eventdb_feng_hash()
+	// gives the same value, as every shipped name is upper-case already.
 	if (sms) {
 		int n = (int)(smsSize / SMSDB_RECORD_SIZE);
 		if (n > EVENTDB_MAX_SMS)
@@ -469,9 +436,7 @@ bool eventdb_load(const char* bunPath, EventDb* out) {
 		out->smsCount = n;
 	}
 
-	// The sponsors, likewise independent. The name is the one string the
-	// record carries, and its hash is computed once here because both the
-	// stage table and the save refer to a sponsor by it.
+	// The sponsors, with the name's hash the stage table and the save refer to them by.
 	if (spon) {
 		int n = (int)(sponSize / SPONSORDB_RECORD_SIZE);
 		if (n > EVENTDB_MAX_SPONSORS)
@@ -495,6 +460,7 @@ bool eventdb_load(const char* bunPath, EventDb* out) {
 		out->sponsorCount = n;
 	}
 
+	// The events last: only their absence fails the load.
 	if (!ev) {
 		free(body);
 		return false;
@@ -535,9 +501,7 @@ bool eventdb_load(const char* bunPath, EventDb* out) {
 		readBlobString(str, strSize, (u32)(u16)rd16le(rec + EV_OFF_POST_MOVIE),
 			e->postMovie, sizeof(e->postMovie));
 
-		// The roster. Entries past opponentCount are left zeroed rather than
-		// read: the engine's own loop stops at the count, and the bytes beyond
-		// it in a 3-opponent record are another event's business.
+		// The roster. Entries past opponentCount are left zeroed.
 		memset(e->opponents, 0, sizeof(e->opponents));
 		if (e->opponentCount > EVENTDB_MAX_OPPONENTS)
 			e->opponentCount = EVENTDB_MAX_OPPONENTS;
@@ -573,11 +537,9 @@ bool eventdb_load(const char* bunPath, EventDb* out) {
 	return count > 0;
 }
 
-// SPEED2.EXE:0x514340 -- does this one event unlock the track? The engine takes
-// the record pointer the iterator handed it; here it is an index, which is the
-// same record. Note the `break`: only the *first* matching entry's flag counts,
-// and a non-2 flag falls through to the progress table rather than trying the
-// event's other entries.
+// Whether this one event unlocks the track (retail SPEED2.EXE:0x514340). Only the
+// *first* matching entry's flag counts; without the flag it falls through to the
+// progress table rather than trying the event's other entries.
 static bool eventdb_event_passes(const EventRec* e, u16 trackId,
 		const EventProgress* prog, int progCount) {
 	for (int i = 0; i < e->trackCount; i++) {
@@ -587,8 +549,7 @@ static bool eventdb_event_passes(const EventRec* e, u16 trackId,
 			break;
 		}
 	}
-	// 0x514340's second loop keys on the event id alone; the type byte at +4
-	// that 0x501150 tests is not consulted here, so this does not either.
+	// Keyed on the event id alone, as in retail.
 	for (int i = 0; i < progCount; i++) {
 		if (prog[i].eventId == e->eventId)
 			return prog[i].state == 1;
@@ -602,11 +563,7 @@ bool eventdb_track_unlocked(const EventDb* db, u16 trackId,
 		return false;
 	if (!prog)
 		progCount = 0;
-	// SPEED2.EXE:0x5143C0 drives SPEED2.EXE:0x4FFCF0, a cursor iterator over
-	// the record array that yields every record whose track list mentions the
-	// id and skips records with a track count below 1. Walking the array by
-	// index yields the same records in the same order, so the cursor is dropped
-	// and the "does this record mention the track" test is inlined here.
+	// Try every event that mentions the track.
 	for (int i = 0; i < db->count; i++) {
 		const EventRec* e = &db->recs[i];
 		if (e->trackCount < 1)
@@ -626,10 +583,6 @@ bool eventdb_track_unlocked(const EventDb* db, u16 trackId,
 	return false;
 }
 
-// FindShopDataDescByTriggerZone (Speed.elf 0x80121F54). The engine walks the
-// record array by its 0xA0 stride comparing +0x3C against the handle and
-// returns the first match, or null; stepping the parsed array by index visits
-// the same records in the same order.
 const ShopRec* eventdb_shop_by_trigger(const EventDb* db, u32 triggerHandle) {
 	if (!db)
 		return NULL;
@@ -640,7 +593,6 @@ const ShopRec* eventdb_shop_by_trigger(const EventDb* db, u32 triggerHandle) {
 	return NULL;
 }
 
-// FindShopDataDescByHandle (Speed.elf 0x80121F14): the same walk against +0x38.
 const BankTriggerRec* eventdb_bank_by_zone(const EventDb* db, u32 zoneHash) {
 	for (int i = 0; i < db->bankCount; i++)
 		if (db->banks[i].zoneHash == zoneHash)
@@ -658,9 +610,6 @@ const ShopRec* eventdb_shop_by_handle(const EventDb* db, u32 handle) {
 	return NULL;
 }
 
-// FindShowcaseDataByHandle (Speed.elf 0x801224D4) and
-// FindShowcaseDataByTriggerZone (0x80122514): the same linear walk, against
-// +0x20 and +0x2C.
 const ShowcaseRec* eventdb_showcase_by_handle(const EventDb* db, u32 handle) {
 	if (!db)
 		return NULL;
@@ -681,8 +630,7 @@ const ShowcaseRec* eventdb_showcase_by_trigger(const EventDb* db, u32 handle) {
 	return NULL;
 }
 
-// FindWorldChallengeByTriggerZone (Speed.elf 0x80122E1C) hashes
-// GetStartAtTriggerName on every record; the hash is taken once at load here.
+// Compares the hash taken at load; retail rehashes every record's name.
 const WorldChallengeRec* eventdb_challenge_by_trigger(const EventDb* db,
 		u32 handle) {
 	if (!db)
@@ -695,9 +643,8 @@ const WorldChallengeRec* eventdb_challenge_by_trigger(const EventDb* db,
 }
 
 int eventdb_shop_minimap_element(const ShopRec* shop) {
-	// The first switch reads ShopDataDesc+0x50 and answers a trigger zone type
-	// (crib 14, paint 9, parts 10, performance 12, car lot 13, ICE 11, and 10
-	// for anything else); the minimap's map sends 9..13 to 7..11 and 14 to 6.
+	// Retail goes through a trigger zone type (0x80114E88 maps it to the marker); the
+	// two switches are folded into one here.
 	switch (shop ? shop->kind : -1) {
 	case 0: return 6;
 	case 1: return 7;
@@ -709,7 +656,8 @@ int eventdb_shop_minimap_element(const ShopRec* shop) {
 	}
 }
 
-// FindCareerEventDataByHandle: a walk of the table for the id.
+// Walks the container for the event chunk and stops at the matching record, without
+// loading anything else.
 u32 eventdb_event_preset_car(const char* bunPath, u32 eventId) {
 	long hdrOff = 0;
 	u32 size = 0;
@@ -751,10 +699,7 @@ const EventRec* eventdb_event_by_id(const EventDb* db, u32 eventId) {
 	return NULL;
 }
 
-// _get_career_event_indicator_type (Speed.elf 0x80111C1C). The engine runs the
-// type switch first and keeps its answer in a register, then lets the two tests
-// below override it; written here in order of effect, which is the same thing.
-// Out-of-range types answer 5, as the engine's own fall-through does.
+// URL and SUV win over the race type; out-of-range types answer 5, as in retail.
 int eventdb_event_indicator_type(const EventRec* ev) {
 	if (!ev)
 		return 0;
@@ -778,10 +723,7 @@ int eventdb_event_indicator_type(const EventRec* ev) {
 	}
 }
 
-// get_event_trigger_zone_type (0x80123770) composed with the minimap's own
-// _map_trigger_zone_type_to_element_type (0x80114E88). Nothing else in this
-// port needs the intermediate career trigger-zone type, and both halves are
-// small pure switches, so they are written as one.
+// `zt` is retail's career trigger-zone type; the minimap's map is the last line.
 int eventdb_event_minimap_element(const EventRec* ev) {
 	if (!ev)
 		return 0;
@@ -820,26 +762,18 @@ int eventdb_event_minimap_element(const EventRec* ev) {
 // The engage race dialog's text
 // ---------------------------------------------------------------------------
 
-// Setup's defaults: it loads these two before the table runs and lets a later
-// arm overwrite them, so a circuit race and a DDAY record both keep them. Both
-// resolve in English.bin to "Circuit".
+// The titles unless something below overrides them: "Circuit" for both.
 #define ENGAGE_SUBJ_DEFAULT 0x9B39C122u
 #define ENGAGE_TYPE_DEFAULT 0x268D063Cu
 
-// Setup's own test for the first table, written out:
-// `(cls == REGULAR && !IsSUVRace(ev)) || ev->isSUV == 1`, where IsSUVRace
-// (0x803036D4) is `isSUV == 1` and Setup negates it inline (subfic/adde at
-// 0x800E879C). Between them the two halves take every ordinary race and every
-// SUV race, leaving the URL and sponsor classes to the second table.
+// Whether an event takes its titles from the ordinary race table: every regular race and
+// every SUV race. URL and sponsored events have their own.
 static bool engageUsesPlainTable(const EventRec* ev) {
 	return (ev->cls == EVENT_CLASS_REGULAR && ev->isSUV != 1) || ev->isSUV == 1;
 }
 
-// Setup's table, in one pass because that is how it is written: two registers
-// seeded with the defaults, then at most one arm writing them. Several arms
-// write only the first -- sponsored circuit is the clearest -- so the second
-// keeps "Circuit" there, and that asymmetry is the reason this is one function
-// with two outputs rather than two independent switches.
+// Picks both title ids, as retail Setup does. Some arms set only the subject, so the
+// type line keeps the default "Circuit" there; that is why both come from one function.
 static void engageTitleIds(const EventRec* ev, u32* subject, u32* type) {
 	*subject = ENGAGE_SUBJ_DEFAULT;
 	*type = ENGAGE_TYPE_DEFAULT;
@@ -929,11 +863,7 @@ u32 eventdb_url_purse(const EventDb* db, int stage) {
 	return 0;
 }
 
-// Uppercase-folded bStringHash, the key the body label is looked up by
-// (SPEED2.EXE:0x50B9C0): seed 0xFFFFFFFF, h = c + h * 0x21. The labels built
-// below are an uppercase literal plus a decimal, and the shipped event names
-// are uppercase too, so the fold has nothing to do here -- it is kept because
-// FEngHashString's own does it.
+// The body label's hash. Same as eventdb_feng_hash() (retail SPEED2.EXE:0x50B9C0).
 static u32 engageLabelHash(const char* str) {
 	u32 h = 0xFFFFFFFFu;
 	for (const unsigned char* p = (const unsigned char*)str; *p; p++) {
@@ -945,9 +875,8 @@ static u32 engageLabelHash(const char* str) {
 	return h;
 }
 
-// The body family and how many written variants it has, both out of
-// GetEngageDialogBody (0x80121B88): it loads a format string and a count into
-// two registers and ends on FEngHashString(fmt, bRandom(count) + 1).
+// The label format for an event's body text, and how many variants of it are written
+// (retail GetEngageDialogBody, 0x80121B88). NULL when it has none.
 static const char* engageBodyFamily(const EventRec* ev, int* variants) {
 	*variants = 0;
 	if (ev->isSUV == 1) {
@@ -974,10 +903,8 @@ static const char* engageBodyFamily(const EventRec* ev, int* variants) {
 	case EVENT_TYPE_STREET:  *variants = 14; return "ENGAGE_STREET_RANDOM_%d";
 	case EVENT_TYPE_DRAG:    *variants = 12; return "ENGAGE_DRAG_RANDOM_%d";
 	case EVENT_TYPE_DRIFT:   *variants = 13; return "ENGAGE_DRIFT_RANDOM_%d";
-	// Type 3 (DDAY) is retail's latent bug: the engine sets a count of 10 here
-	// and leaves the format register at the 0 it was initialised with, so the
-	// call would hash a NULL. Unreachable in practice -- both DDAY records
-	// carry class 0, which never reaches this arm. Left empty, not repaired.
+	// DDAY has no family. Retail would hash a NULL format here, but its two DDAY
+	// records never get this far.
 	default:                 return NULL;
 	}
 }
@@ -1024,10 +951,6 @@ u32 eventdb_engage_body_label(const EventRec* ev, int variant,
 	return engageLabelHash(label);
 }
 
-// FEngHashString (Speed.elf 0x8014B6C4): the same djb2 bStringHash every
-// other name in this port goes through, over the upper-cased string. The
-// fold is the engine's, not an accommodation -- it is why the mailbox's
-// authored `Body_Text_1` and `BODY_TEXT_1` name the same widget.
 u32 eventdb_feng_hash(const char* s) {
 	u32 h = 0xFFFFFFFFu;
 	for (const unsigned char* p = (const unsigned char*)s; *p; p++) {

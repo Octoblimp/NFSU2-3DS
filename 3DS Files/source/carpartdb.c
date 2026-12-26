@@ -4,8 +4,8 @@
 #include <stdlib.h>
 #include <string.h>
 
-// See carpartdb.h for the layout. Every rule here is tools/stockparts_pack.py's
-// Db, which was checked against the stock parts the PC game fits.
+// Visual car parts database reader. See carpartdb.h for the layout. The lookup rules
+// match tools/stockparts_pack.py's Db.
 
 #define CH_SLOT_TYPES 0x00034607u
 #define CH_CONTAINER  0x80034602u
@@ -19,8 +19,8 @@
 #define HDR_NUM_ATTRS 8   // u32 index into the header
 #define HDR_NUM_PARTS 14
 
-// CarPartSlotMap (Speed.elf 0x803713EC): CAR_SLOT_ID -> the part id a record
-// carries in its byte +4. The identity up to 27.
+// CAR_SLOT_ID -> the part id a record carries in its byte +4 (retail CarPartSlotMap,
+// Speed.elf 0x803713EC). Several slots can share one id.
 static const u8 kSlotMap[CARPARTDB_SLOTS] = {
 	0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16,
 	17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 27, 28, 28, 29, 30, 31,
@@ -34,8 +34,9 @@ static const u8 kSlotMap[CARPARTDB_SLOTS] = {
 	53, 54, 54, 54, 54, 55, 56, 57, 58, 59, 64, 65, 65, 65, 66, 67, 68,
 };
 
-// IsUG1 / IsUG2 / IsSUV (0x80243914 / 0x80243A40 / 0x80243B44): the car-type
-// hashes GetCarPartDirect checks a part's EXCLUDE_* attributes against.
+// The car-type hashes of the Underground 1 cars, Underground 2 cars and SUVs. Parts
+// can be barred from a whole group by its EXCLUDE_* attribute (retail IsUG1 / IsUG2 /
+// IsSUV, 0x80243914 / 0x80243A40 / 0x80243B44).
 static const u32 kUG1[] = {
 	0x0000DB7Cu, 0x0000DC00u, 0x000AC6D1u, 0x00163087u, 0x0150FB80u, 0x0290C04Du,
 	0x02CA04DFu, 0x03455D6Bu, 0x03B8C48Au, 0x04FD0522u, 0x545AEC60u, 0x72B2E513u,
@@ -75,6 +76,7 @@ u32 carpartdb_string_hash(const char* s) {
 	return carpartdb_string_hash_from(s, 0xFFFFFFFFu);
 }
 
+// Reads a whole chunk's payload into a malloc'd buffer, NULL on any failure.
 static u8* readChunk(const char* path, u32 type, u32* size) {
 	long hdrOff = 0;
 	*size = 0;
@@ -97,6 +99,7 @@ static u8* readChunk(const char* path, u32 type, u32* size) {
 
 bool carpartdb_load(const char* bunPath, CarPartDb* db) {
 	memset(db, 0, sizeof(*db));
+	// The slot table: a fixed part, then the per-car overrides.
 	u32 tsize = 0;
 	u8* types = readChunk(bunPath, CH_SLOT_TYPES, &tsize);
 	if (!types)
@@ -118,6 +121,7 @@ bool carpartdb_load(const char* bunPath, CarPartDb* db) {
 	}
 	free(types);
 
+	// The database container: note where each child chunk's body lies.
 	u32 size = 0;
 	if (ok)
 		db->buf = readChunk(bunPath, CH_CONTAINER, &size);
@@ -146,18 +150,18 @@ bool carpartdb_load(const char* bunPath, CarPartDb* db) {
 		db->numAttrs = rd32(header + HDR_NUM_ATTRS * 4);
 		db->numParts = rd32(header + HDR_NUM_PARTS * 4);
 		db->numCarTypes = typeBytes / 4;
-		// The parts chunk is padded to four: 12167 records are 170338 bytes
-		// of its 170340.
+		// "<=" because the parts chunk is padded to a multiple of four.
 		ok = db->numParts * CARPARTDB_PART_SIZE <= partBytes &&
 			db->numAttrs * 8 <= attrBytes && db->numCarTypes <= 256;
 	}
 	if (ok) {
+		// Index the first record of each car type.
 		for (int t = 0; t < 256; t++)
 			db->firstOfType[t] = db->numParts;
 		u32 prev = 0;
 		for (u32 i = 0; ok && i < db->numParts; i++) {
 			const u32 t = db->parts[i * CARPARTDB_PART_SIZE + CARPARTDB_PART_TYPE];
-			// The lookup leans on the sort, as retail's binary search does.
+			// The lookup relies on the records being sorted by type.
 			ok = t >= prev;
 			prev = t;
 			if (db->firstOfType[t] == db->numParts)
@@ -213,12 +217,14 @@ u32 carpartdb_attr(const CarPartDb* db, CarPart p, u32 key, u32 def) {
 	return def;
 }
 
+// The car-type name hash a part is filed under.
 static u32 typeHash(const CarPartDb* db, CarPart p) {
 	const u32 t = p[CARPARTDB_PART_TYPE];
 	return t < db->numCarTypes ? rd32(db->carTypes + t * 4) : 0;
 }
 
-// GetTypesFromSlot (0x80243C9C): an override for this car first.
+// The two car types to look for a slot's parts under, for this car. An override
+// for the car wins over the slot's own pair (retail GetTypesFromSlot, 0x80243C9C).
 static void typesFromSlot(const CarPartDb* db, int slot, u32 carHash, u32 out[2]) {
 	for (int i = 0; i < db->numOverrides; i++) {
 		if (db->overrides[i][0] == carHash && (int)db->overrides[i][1] == slot) {
@@ -233,7 +239,8 @@ static void typesFromSlot(const CarPartDb* db, int slot, u32 carHash, u32 out[2]
 	}
 }
 
-// GetCarPartDirect (0x80243BEC).
+// The next matching part filed under one car type; carpartdb_get's search, once per
+// type (retail GetCarPartDirect, 0x80243BEC).
 static CarPart getDirect(const CarPartDb* db, u32 type, u32 pid, u32 partHash,
 		CarPart prev, int level) {
 	u32 idx = 0;
@@ -269,6 +276,7 @@ CarPart carpartdb_get(const CarPartDb* db, u32 carHash, int slot, u32 partHash,
 		return NULL;
 	u32 types[2];
 	typesFromSlot(db, slot, carHash, types);
+	// Carry on in the type `prev` came from.
 	int first = 0;
 	if (prev) {
 		while (first < 2 && typeHash(db, prev) != types[first])

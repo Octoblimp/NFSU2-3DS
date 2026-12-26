@@ -1,4 +1,5 @@
-// The race replay's recording and playback -- see replay.h (TASKS.md #498).
+// The race replay: records every car as the race runs and plays the recording back into
+// the live cars. See replay.h for how it differs from retail's.
 #include "replay.h"
 
 #include <math.h>
@@ -8,38 +9,42 @@
 
 #include "heapcfg.h"
 
-#define REPLAY_HZ          15.0f
-#define REPLAY_BLOCK       (64u * 1024u)
-#define REPLAY_BUDGET      (3u * 1024u * 1024u)
+#define REPLAY_HZ          15.0f                  // frames recorded a second, at first
+#define REPLAY_BLOCK       (64u * 1024u)          // the recording grows a block at a time
+#define REPLAY_BUDGET      (3u * 1024u * 1024u)   // most it may take in all
 #define REPLAY_MAX_BLOCKS  (REPLAY_BUDGET / REPLAY_BLOCK)
-#define REPLAY_HEAP_FLOOR  (8u * 1024u * 1024u)
+#define REPLAY_HEAP_FLOOR  (8u * 1024u * 1024u)   // heap always left free for the rest
 
-// MaybeTakeInstantReplaySnapshot: every 300 world frames (60 Hz), two kept.
+// Instant replay marks: every 300 world frames at 60 Hz, two kept (retail
+// MaybeTakeInstantReplaySnapshot).
 #define REPLAY_INSTANT_SEC 5.0f
 #define REPLAY_INSTANT_N   2
-// MaybeTakeLapSnapshot: DAT_8032e8c0 15 s, +0xB0 five.
+// Lap marks: one every 15 s to start with (DAT_8032e8c0), five kept (retail
+// MaybeTakeLapSnapshot).
 #define REPLAY_LAP_SEC     15.0f
 #define REPLAY_LAP_N       5
-// ReplayMenu's ctor: a lap snapshot this close to the end is left out.
+// A lap mark this close to the end is left out of the list (retail ReplayMenu's ctor).
 #define REPLAY_LAP_TAIL    20.0f
 
 #define PI_F 3.14159265f
 
 // ---------------------------------------------------------------------------
-// The frame records, read and written with memcpy into aligned locals (the
-// blocks pack them end to end, so a record in one need not be aligned).
+// The frame records. A frame is a FrameHdr, a FullRec per bound car, then a TrafRec per bit
+// set in trMask. They are packed end to end in the blocks, so a record may be unaligned:
+// always memcpy them to and from locals.
 
 typedef struct {
 	u8  nFull;
-	u8  events;      // bit 0 the backfire
-	s8  bottomOut;   // -1 none
+	u8  events;      // bit 0: the player's backfire
+	s8  bottomOut;   // the player's bottom-out strength 0..127, -1 none
 	u8  throttle;    // the player's, x255
 	s8  lap;
 	u8  pad;
-	u16 trMask;      // the traffic slots that follow
+	u16 trMask;      // the traffic slots that follow, a bit each
 	s32 lapTicks;
 } FrameHdr;
 
+// A racing car: the player's or an opponent's.
 typedef struct {
 	float rbPos[3];
 	float clock;
@@ -68,6 +73,7 @@ typedef struct {
 	s8  slip1[4];
 } FullRec;
 
+// A traffic car. It needs much less than a racer.
 typedef struct {
 	float rbPos[3];
 	s16 rot[6];
@@ -82,42 +88,44 @@ typedef struct {
 	u32 tex;           // the skin's texture array
 } TrafRec;
 
+// Where a recorded frame is, and its time.
 typedef struct {
-	float t;
+	float t;         // seconds of race
 	u16 block;
 	u16 size;
-	u32 off;
+	u32 off;         // bytes into the block
 } FrameIdx;
 
 static struct {
-	ReplayCarRef full[REPLAY_FULL_MAX];
+	ReplayCarRef full[REPLAY_FULL_MAX];   // the cars recorded, the player first
 	int nFull;
 	Traffic* tr;
-	bool bound;
+	bool bound;           // replay_bind() gave it cars to record
 
 	u8* block[REPLAY_MAX_BLOCKS];
 	int nBlocks;
-	int wBlock;
+	int wBlock;           // the block and offset the next frame goes to
 	u32 wOff;
 	u32 bytes;
-	FrameIdx* idx;
+	FrameIdx* idx;        // every frame, oldest first
 	int nIdx, capIdx;
 
 	float clock;       // seconds of race recorded
 	float interval;    // seconds a frame
-	float sinceRec;
-	bool  evBackfire;
+	float sinceRec;       // seconds since the last frame recorded
+	bool  evBackfire;     // events since that frame, for the next one
 	int   evBottom;
-	int   thins;
+	int   thins;          // times the recording was thinned
 
-	float lap[REPLAY_LAP_N];
+	float lap[REPLAY_LAP_N];         // the lap marks' times, and their interval
 	int   nLap;
 	float lapIv;
-	float inst[REPLAY_INSTANT_N];
+	float inst[REPLAY_INSTANT_N];    // the instant replay marks' times
 	int   nInst;
 	float nextInst;
 
-	// THE_PRESENT
+	// The live cars as they were when playback began, to put back after it
+	// (retail's THE_PRESENT snapshot).
 	CarSim* presentSim;
 	TrafficCar* presentTr;
 	struct { bool simReady, inactive; float blinkSec, lastThr; } presentX[REPLAY_FULL_MAX];
@@ -125,7 +133,7 @@ static struct {
 } R;
 
 // ---------------------------------------------------------------------------
-// Packing
+// Packing: scale, clamp and round into a small integer.
 
 static s16 packS16(float v, float scale) {
 	float x = v * scale;
@@ -156,6 +164,7 @@ static s16 packAngle(float a) {
 static float unpackAngle(s16 v) {
 	return (float)v * (PI_F / 32767.0f);
 }
+// Only the first two rows are kept; the third is their cross product.
 static void packRot(const float rot[3][3], s16 out[6]) {
 	for (int r = 0; r < 2; r++)
 		for (int c = 0; c < 3; c++)
@@ -247,6 +256,7 @@ void replay_bind(const ReplayCarRef* full, int nFull, Traffic* traffic) {
 
 bool replay_bound(void) { return R.bound; }
 
+// A bit per traffic slot that is on the road now.
 static u16 trafficMask(void) {
 	u16 m = 0;
 	if (!R.tr || !R.tr->open)
@@ -263,8 +273,8 @@ static int popcount16(u16 m) {
 	return n;
 }
 
-// MaybeTakeLapSnapshot's thinning, on the frames: every other one goes
-// (the last stays, so the end is where it was) and the rate halves.
+// Makes room by dropping every other frame and halving the rate (as retail thins its lap
+// snapshots). The last frame stays, so the end does not move.
 static void thin(void (*log)(const char*)) {
 	int n = 0, wb = 0;
 	u32 wo = 0;
@@ -300,8 +310,8 @@ static void thin(void (*log)(const char*)) {
 	}
 }
 
-// Room for `size` bytes at the write cursor: the next block, a new one, or
-// the frames thinned.
+// Makes room for `size` bytes at the write cursor: moves to the next block, allocates one
+// if the budget and heap allow, or thins the recording. False when none of that works.
 static bool makeRoom(u32 size, void (*log)(const char*)) {
 	for (int tries = 0; tries < 3; tries++) {
 		if (R.wBlock >= 0 && R.wOff + size <= REPLAY_BLOCK)
@@ -327,9 +337,10 @@ static bool makeRoom(u32 size, void (*log)(const char*)) {
 	return R.wBlock >= 0 && R.wOff + size <= REPLAY_BLOCK;
 }
 
+// Adds the timeline marks that are due at the current time.
 static void marks(void) {
-	// The lap snapshots: one when the interval times the count is up, and
-	// when they are full, the interval doubled and every other one gone.
+	// Lap marks: one each time the interval is up. When they are full the interval
+	// doubles and every other one goes.
 	if (R.lapIv * (float)R.nLap <= R.clock) {
 		if (R.nLap == REPLAY_LAP_N) {
 			R.lapIv *= 2.0f;
@@ -341,7 +352,7 @@ static void marks(void) {
 		if (R.nLap < REPLAY_LAP_N && R.lapIv * (float)R.nLap <= R.clock)
 			R.lap[R.nLap++] = R.clock;
 	}
-	// The instant replays: one every 300 frames, the oldest out past two.
+	// Instant replays: when there are already two, the oldest goes.
 	if (R.clock >= R.nextInst) {
 		R.nextInst = R.clock + REPLAY_INSTANT_SEC;
 		if (R.nInst == REPLAY_INSTANT_N) {
@@ -442,10 +453,10 @@ int replay_marks(float* out, int max) {
 	for (int i = 0; i < R.nLap && n < max; i++)
 		if (n == 0 || end - R.lap[i] >= REPLAY_LAP_TAIL)
 			out[n++] = R.lap[i];
-	// FindSnapshot("INSTANT_REPLAY", 0): the older of the two.
+	// The older of the two instant replays (retail FindSnapshot("INSTANT_REPLAY", 0)).
 	if (R.nInst > 0 && n < max)
 		out[n++] = R.inst[0];
-	// By time (an insertion sort: ten at most).
+	// Sort by time.
 	for (int i = 1; i < n; i++) {
 		const float v = out[i];
 		int j = i - 1;
@@ -511,7 +522,7 @@ void replay_restore_present(void) {
 	R.present = false;
 }
 
-// The frame at or before t (0 when t is before the first).
+// The frame at or before t (the first when t is earlier), -1 with nothing recorded.
 static int frameAt(float t) {
 	int lo = 0, hi = R.nIdx - 1;
 	if (hi < 0)
@@ -530,6 +541,7 @@ static int frameAt(float t) {
 	return lo;
 }
 
+// Reads frame i's header; returns where its records start.
 static const u8* frameData(int i, FrameHdr* h) {
 	const u8* p = R.block[R.idx[i].block] + R.idx[i].off;
 	memcpy(h, p, sizeof(*h));
@@ -542,8 +554,8 @@ static void unpackRot(const s16 in[6], float rot[3][3]) {
 			rot[r][c] = (float)in[r * 3 + c] * (1.0f / 32767.0f);
 }
 
-// Rows 0 and 1 blended, made orthonormal, row 2 their cross: forward, left,
-// up.
+// Blends two packed rotations by u and makes the result orthonormal. Rows are forward,
+// left, up.
 static void blendRot(const s16 a[6], const s16 b[6], float u, float rot[3][3]) {
 	float ra[3][3], rb[3][3];
 	unpackRot(a, ra);
@@ -570,8 +582,8 @@ static void blendRot(const s16 a[6], const s16 b[6], float u, float rot[3][3]) {
 	rot[2][2] = f[0] * l[1] - f[1] * l[0];
 }
 
-// The position on the cubic through both frames with their velocities as
-// its slopes -- a pose between two frames 1/15 s or more apart.
+// Interpolates a position along the cubic through both frames, using their velocities as
+// slopes; frames are 1/15 s or more apart, too far for a straight line.
 static void hermite(const float pa[3], const float pb[3], const float va[3], const float vb[3],
 		float dt, float u, float out[3]) {
 	const float u2 = u * u, u3 = u2 * u;
@@ -583,8 +595,8 @@ static void hermite(const float pa[3], const float pb[3], const float va[3], con
 
 static float lerpf(float a, float b, float u) { return a + (b - a) * u; }
 
-// A jump between the frames -- a reset, a teleported traffic car -- is not
-// swept through.
+// Whether the car moved further than its speed explains: a reset or a teleported traffic
+// car. Playback cuts across such a jump rather than sweeping through it.
 static bool jumped(const float pa[3], const float pb[3], const float va[3], float dt) {
 	const float dx = pb[0] - pa[0], dy = pb[1] - pa[1], dz = pb[2] - pa[2];
 	const float v = sqrtf(va[0] * va[0] + va[1] * va[1] + va[2] * va[2]);
@@ -592,6 +604,7 @@ static bool jumped(const float pa[3], const float pb[3], const float va[3], floa
 	return dx * dx + dy * dy + dz * dz > lim * lim;
 }
 
+// Poses a live car between two records, `u` of the way from a to b, which are dt apart.
 static void applyFull(const ReplayCarRef* ref, const FullRec* a, const FullRec* b, float u, float dt) {
 	CarSim* s = ref->sim;
 	float va[3], vb[3];
@@ -608,6 +621,7 @@ static void applyFull(const ReplayCarRef* ref, const FullRec* a, const FullRec* 
 		u = 0.0f;
 		dt = 0.0f;
 	}
+	// Whatever can't be blended comes from the nearer frame.
 	const FullRec* n = u < 0.5f ? a : b;
 	if (dt > 0.0f)
 		hermite(a->rbPos, b->rbPos, va, vb, dt, u, s->rbPos);
@@ -621,9 +635,8 @@ static void applyFull(const ReplayCarRef* ref, const FullRec* a, const FullRec* 
 	for (int i = 0; i < CARPHYS_WHEELS; i++) {
 		CarSimWheel* w = &s->wheel[i];
 		const float wa = (float)a->wW[i] / 64.0f, wb = (float)b->wW[i] / 64.0f;
-		// The spin carried on from the frame before at its own rate: a
-		// wheel turns more than half a turn a frame at speed, which no
-		// blend of two angles can show.
+		// Spin the wheel on from frame a at its own rate. At speed it turns more than
+		// half a turn between frames, so blending the two angles would be wrong.
 		w->angle = wrapPi(unpackAngle(a->wAng[i]) + wa * since);
 		w->w = lerpf(wa, wb, u);
 		s->susp[i].x = lerpf((float)a->suspX[i], (float)b->suspX[i], u) / 10000.0f;
@@ -658,6 +671,7 @@ static void applyFull(const ReplayCarRef* ref, const FullRec* a, const FullRec* 
 	if (ref->lastThr) *ref->lastThr = s->thr;
 }
 
+// The same for a traffic car, which also cuts when the slot became another car.
 static void applyTraf(TrafficCar* c, const TrafRec* a, const TrafRec* b, float u, float dt) {
 	CarSim* s = &c->sim;
 	float va[3], vb[3];
@@ -733,6 +747,7 @@ void replay_apply(float t) {
 		if (inA) memcpy(&a, ta0 + (ka++) * sizeof(TrafRec), sizeof(a));
 		if (inB) memcpy(&b, tb0 + (kb++) * sizeof(TrafRec), sizeof(b));
 		TrafficCar* c = &R.tr->car[i];
+		// Only in one of the frames: it is there for that frame's half of the gap.
 		if (inA && inB)
 			applyTraf(c, &a, &b, u, dt);
 		else if (inA && u < 0.5f)
@@ -788,5 +803,5 @@ s32 replay_lap_ticks_at(float t) {
 	float since = t - R.idx[i].t;
 	if (since < 0.0f)
 		since = 0.0f;
-	return h.lapTicks + (s32)(since * 4000.0f);
+	return h.lapTicks + (s32)(since * 4000.0f);   // the race clock runs at 4000 ticks/s
 }

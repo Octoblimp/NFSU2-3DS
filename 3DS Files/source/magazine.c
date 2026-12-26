@@ -1,3 +1,5 @@
+// Loads the magazine databases and their textures. The file layouts are in
+// magazine.h.
 #include "magazine.h"
 #include "jdlz.h"
 #include "texpack.h"
@@ -5,6 +7,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+// MAGAZINES_SHOWCASE.BIN: offsets into the chunk's payload, and entry sizes.
 #define MAGDB_CHUNK      0x00030231u
 #define MAGDB_PAYLOAD    0x138Cu
 #define MAGDB_CAR_OFF    0x00Cu
@@ -124,6 +127,7 @@ void magdb_cycle_car_setups(const MagSetup* m, MagSelection* sel) {
 		sel->car = m->car[sel->carIdx];
 }
 
+// MAGAZINES_FRONTEND.BIN, the same.
 #define FEMAG_CHUNK       0x00030230u
 #define FEMAG_PAYLOAD     0x1E0Cu
 #define FEMAG_CAR_OFF     0x00Cu
@@ -172,6 +176,7 @@ bool femag_load(FeMagDb* db, const char* path) {
 		memcpy(db->render[i].envmap, p + 8, 16);
 		db->render[i].envmap[16] = '\0';
 	}
+	// A count over what the arrays hold means the file is not the one expected.
 	bool fits = true;
 	for (u32 i = 0; i < nMag; i++) {
 		const u8* p = buf + FEMAG_MAG_OFF + i * FEMAG_MAG_SIZE;
@@ -227,7 +232,8 @@ const FeRenderSetup* femag_find_render(const FeMagDb* db, u32 hash) {
 	return NULL;
 }
 
-// One pick from a list of `n`: bRandom(n) when `always` or n >= 2, else 0.
+// One pick from a list of `n`: random when `always` or there are two or more, else
+// the first slot.
 static u32 femagPick(const u32* list, u32 n, bool always, u32 (*rnd)(u32 n)) {
 	const u32 i = (always ? n != 0 : n >= 2) ? rnd(n) : 0;
 	return list[i];
@@ -248,7 +254,8 @@ void magtex_free(MagTex* t) {
 	memset(t, 0, sizeof(*t));
 }
 
-// The leaf `id` inside the chunk run [p, end), containers (bit 31) entered.
+// Finds the chunk `id` in [p, end), looking inside containers (bit 31) too. Returns
+// its body, NULL when absent; one that runs past the end is cut short.
 static const u8* find_chunk(const u8* p, const u8* end, u32 id, u32* outLen) {
 	while (p + 8 <= end) {
 		const u32 cid = rd32(p), len = rd32(p + 4);
@@ -268,6 +275,8 @@ static const u8* find_chunk(const u8* p, const u8* end, u32 id, u32* outLen) {
 	return NULL;
 }
 
+// The streaming pack: how much of its start to read for the index, a texture's info
+// block and an index entry.
 #define MAGTEX_HEAD_BYTES 0x2000
 #define MAGTEX_INFO_SIZE  156
 #define MAGTEX_ENTRY_SIZE 24
@@ -279,9 +288,8 @@ bool magtex_load(MagTex* t, const char* path, u32 hash, int maxDim) {
 	FILE* f = fopen(path, "rb");
 	if (!f)
 		return false;
-	// The index is in the pack's first container, inside its first 8 KB: LOW's
-	// ends at 0x45C (28 entries, the 14 magazines' two mastheads), HIGH's at
-	// 0x105C (124 entries).
+	// The index is in the pack's first container and fits in its first 8 KB, in
+	// both the LOW pack (28 entries) and the HIGH one (124).
 	static u8 head[MAGTEX_HEAD_BYTES];
 	const size_t got = fread(head, 1, sizeof(head), f);
 	u32 len = 0;
@@ -309,6 +317,7 @@ bool magtex_load(MagTex* t, const char* path, u32 hash, int maxDim) {
 		free(data);
 		return false;
 	}
+	// The texture's info is the last thing in its block.
 	const u8* info = data + dataLen - MAGTEX_INFO_SIZE;
 	TexPackEntry e;
 	memset(&e, 0, sizeof(e));

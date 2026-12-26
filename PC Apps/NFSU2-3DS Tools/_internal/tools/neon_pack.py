@@ -121,6 +121,7 @@ def load_neonblur(pc_root, verbose=False):
 
 
 def pack_neon(table, tex):
+    """The NEON.nfsn bytes, from neon_table()'s table and load_neonblur()'s texture."""
     body = bytearray()
     for h in sorted(table):
         _n, c1, c2 = table[h]

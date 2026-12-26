@@ -1,58 +1,41 @@
-; Baked-lighting vertex shader for the retail frontend rooms packed by
-; tools/scene_pack.py (FRONTEND/PLATFORMS/<scene>.BIN -> .nfsc).
+; Baked-lighting vertex shader for the world's sections and the retail frontend
+; rooms (tools/track_pack.py, tools/scene_pack.py).
 ;
-; Scenery has no normals at all: its 24-byte FVF is { pos[3], D3DCOLOR, uv[2] },
-; and the colour's RGB is a real 0..255 gradient -- the lighting the artists
-; baked in, which is why Showroom reads as a night alley with hot spots under
-; the street lamps and pools of dark asphalt between them. scene_pack.py
-; unpacks that RGB into the vertex's second float3 slot, the same slot a car
-; puts its normal in, so both models share one attribute layout, one loader and
-; one buffer setup; only this shader differs from car.v.pica.
+; Scenery has no normals: its vertex is { pos[3], D3DCOLOR, uv[2] }, and the
+; colour's RGB is the lighting the artists baked in. The packers unpack that RGB
+; into the vertex's second float3, the slot a car puts its normal in, so both
+; kinds of model share one attribute layout, loader and buffer setup.
 ;
-; There is therefore nothing to light here. The baked colour is scaled and
-; lifted, clamped, and handed to the fragment stage as the primary colour for
-; the texture to modulate.
+; So nothing is lit here: the baked colour goes through an exposure curve and on
+; to the fragment stage as the primary colour for the texture to modulate:
+;
+;   colour = min(1, baked^(1/gamma) * gain + ambient)
 ;
 ; CPU side precomputes:
 ;   mvp    - projection * view, one combined 4x4 (scene vertices are already in
 ;            world space -- scene_pack.py folded each part's translation in)
 ;   shade  - x = ambient lift, y = gain, z = 1/gamma, w = 1 when the colour
-;            slot carries the vertex alpha (a room's disc shadow, #105), else 0
+;            slot carries the vertex alpha (a room's disc shadow), else 0
+;   uvoff  - added to the texcoord: a scrolling texture's offset this frame,
+;            zero for everything else
 ;
-; The frontend rooms no longer use them: SPEED2.EXE's FE effect hands the baked
-; colour through as it is and its pixel shader doubles texture times colour,
-; which model3d.c's combiner does for model3d_draw_scene_turned(). They pass
-; ambient 0, gain 1 and 1/gamma 1. The world still does. What this applies is
-;
-;   colour = min(1, baked^(1/gamma) * gain + ambient)
-;
-;   uvoff  - added to the texcoord: a scrolling texture's offset this frame
-;            (TASKS.md #269, model3d.c), zero for everything else
-;
-; Pass 1/gamma = 1 for a plain lift-and-gain. The world wants a real gamma
-; instead. Measured over 38023 baked
-; vertices in 40 L4RA sections, its old 0.40 lift with 0.95 gain left a 2.19:1
-; range with 11.5% of the frame clipped to white and nothing below 0.45 -- an
-; evenly grey night, whatever the artists baked. baked^(1/1.8) at unit gain
-; gives 3.89:1 with 2.2% clipped, and being a power it maps 0 to 0, so the
-; unlit corners stay black instead of sitting on a floor.
-; See model3d.c for the values and the reasoning behind them.
+; 1/gamma = 1 is a plain lift-and-gain. The frontend rooms pass ambient 0, gain
+; 1 and 1/gamma 1: SPEED2.EXE's FE effect uses the baked colour as it is and
+; doubles texture times colour in the pixel shader (model3d.c's combiner here).
+; The world wants a real gamma: a flat ambient lift greys the night evenly and
+; clips the highlights, while a power maps 0 to 0 and keeps unlit corners black.
 
 .fvec mvp[4]
 .fvec shade
 .fvec uvoff
 ; posoff - a whole-metre point near the camera, subtracted from the position
-;            before the matrix (TASKS.md #376-#378, #382, #387), which has it
-;            folded in on the CPU; zero for everything but the world's
-;            sections. The PICA200's shader floats have a 16-bit mantissa, and
-;            a section's vertices sit a kilometre out in world space: dp4 over
-;            those cancels its big terms to about a centimetre of depth, and the
-;            rounding moves with the camera, so surfaces a few centimetres
-;            apart -- a decal on the ground, a door over its interior -- took
-;            turns in front frame to frame on the 3DS (the emulator's floats
-;            are 32-bit and never showed it). Whole metres are exact in those
-;            floats, so the subtraction is exact and the dp4 works on small
-;            numbers.
+;          before the matrix, which has it folded in on the CPU; zero for
+;          everything but the world's sections. The PICA200's shader floats have
+;          a 16-bit mantissa and a section's vertices sit a kilometre out, so a
+;          plain dp4 is only good to about a centimetre of depth, and surfaces
+;          that close (a decal on the ground) flicker as the camera moves. Whole
+;          metres subtract exactly, leaving small numbers for the dp4. Hardware
+;          only: the emulator's floats are 32-bit.
 .fvec posoff
 
 .constf myconst(0.0, 1.0, -1.0, 0.5)
@@ -106,7 +89,7 @@
 
 	mov outclr.xyz, r5
 	; alpha = 1 + shade.w * (slot.x - 1): 1 for everything, the slot's own
-	; value for a batch scene_pack.py tagged BATCH_FE_VALPHA (#105).
+	; value for a batch scene_pack.py tagged BATCH_FE_VALPHA.
 	add r7, -ones, inclr
 	mad outclr.w, r7.xxxx, r6.wwww, ones
 	; The uniform is src1, the input src2, for the reason given above.
@@ -115,6 +98,6 @@
 	end
 .end
 
-; #352: one of the shared worldsh blob's programs (shaders.h); its
-; main has the file's name so the blob can hold them all.
+; One of the programs in the shared worldsh blob (shaders.h); main has the
+; file's name so the blob can hold them all.
 .entry main_scene

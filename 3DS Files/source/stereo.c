@@ -1,42 +1,26 @@
-// Stereoscopic 3D on the top screen (TASKS.md #326). See stereo.h.
+// Stereoscopic 3D on the top screen, and its 800x240 wide mode. See stereo.h.
 //
-// The right eye shares the left's depth buffer: the left eye's 3D is done
-// with it before the right eye's starts, and the 2D after both writes no
-// depth (the overlay has none). That saves 375 KB of VRAM; the cost is one
-// memory fill of the depth between the eyes, queued with the right eye's
-// colour clear.
+// Depth: the right eye shares the left's depth buffer, which saves 375 KB of VRAM. The left
+// eye is done with it before the right eye starts, and the 2D writes none. The cost is a
+// fill between the eyes, queued with the right eye's colour clear. By then world_draw() may
+// have started the GPU on this frame (world.c's "GPU kicks"), and a running queue starts
+// each entry as soon as it is queued. So everything the left eye drew since the last kick
+// must be out of the CPU's cache first, and its command list goes with GX_CMDLIST_FLUSH.
 //
-// The fill goes in mid-frame, after world_draw() may have started the GPU on
-// the frame (world.c's "GPU kicks"). A running queue starts each entry the
-// moment it is queued, so what the left eye drew since the last kick has to
-// be out of the CPU's cache first -- citro2d's vertices for the tint, above
-// all -- and the list it is in goes with GX_CMDLIST_FLUSH.
+// Overlay: the 2D is drawn once into a 256x400 buffer that doubles as a texture (a power of
+// two wide), read as 256x512 with only the first 400 rows touched. It is cleared to
+// transparent and blended so that it ends up premultiplied; laid over each eye as
+// overlay + eye * (1 - overlay alpha), it looks the same as drawing the 2D straight on. So
+// no 2D drawn while the overlay is open may set a blend of its own.
 //
-// The overlay is 256x400, a power of two across so its colour buffer is also
-// a texture (fe_post.c's scene buffer is the same), read as 256x512 with only
-// the first 400 rows ever touched. citro2d draws into it through the top
-// screen's projection and a 240x400 viewport. Cleared to transparent black,
-// with citro2d's colour blend and an alpha blend of one over one minus the
-// source's alpha, it ends up holding the 2D premultiplied, which is what the
-// composite lays over each eye: out = overlay + eye * (1 - overlay alpha), the
-// same as drawing the 2D straight onto the eye. No 2D draw in the overlay's
-// span sets a blend of its own: the tint's goes to each eye, before it opens,
-// and the minimap's to the bottom screen.
+// Orientation, as in fe_post.c: clip-space +y is the buffer's first row, which a texture
+// reads as t = 1, and the screen's left edge. A shift of p pixels right is -2p/400 in clip y.
 //
-// Orientation, as fe_post.c has it: clip-space +y is the buffer's first row,
-// which a texture reads as t = 1, and the screen's left edge. A shift of p
-// pixels to the right is -2p/400 in clip y.
-//
-// The 800-wide top screen (Display > Resolution > Auto, display.h): the
-// hardware has no stereo in its 800-wide mode, so the two never draw in the
-// same frame, and the wide picture lives in the stereo pair's own VRAM. The
-// top target's colour is one 240x800 buffer, the left eye its first 400 rows
-// and the right eye its last; its depth is a 240x800 buffer as well, the
-// eyes' shared 240x400 depth its first 400 rows and the overlay's colour
-// right after. Wide, the top target is simply 800 rows tall: the world draws
-// once into all of it, and the 2D straight onto it through the top screen's
-// 400x240 projection, each logical pixel two of the panel's across. No VRAM
-// beyond what the stereo pair took before.
+// Wide mode (Display > Resolution > Auto): the hardware has no stereo at 800 pixels, so the
+// two never draw in the same frame and can share memory. The top target's colour is one
+// 240x800 buffer, the left eye its first 400 rows and the right eye its last. Its depth is
+// 240x800 too: the eyes' shared 240x400 depth, then the overlay's colour. In wide mode the
+// top target is simply 800 rows tall, with the 2D still laid out as 400x240.
 
 #include "stereo.h"
 
@@ -70,14 +54,14 @@ static struct {
 	C3D_RenderTarget* right;
 	C3D_RenderTarget* overlay;
 	C3D_Tex overlayTex;     // a view of overlay's colour buffer; owns nothing
-	DVLE_s* dvle;   // the shared blob's (shaders.h, #352)
+	DVLE_s* dvle;           // the shader blob's, shared (shaders.h); not ours to free
 	shaderProgram_s prog;
 	int uMap;
 	PostVert* quad;         // two quads, the left eye's then the right's
 	int quadShift;          // the shift the quads hold, -1 not yet written
 	bool mode3d;            // what gfxSet3D() was last given
 	bool on;                // this frame's world goes down twice
-	bool overlayOn;
+	bool overlayOn;         // the top screen's 2D goes to the overlay
 	float slider;           // this frame's, 0..1
 	float pxInf;            // the far distance's separation, pixels
 	float screen;           // the screen plane's distance, metres
@@ -117,9 +101,8 @@ static void say(void (*log)(const char*), const char* what) {
 	log(b);
 }
 
-// A target over `bytes` the caller owns: a texture's view of them, which
-// citro3d's C3D_RenderTargetCreateFromTex() takes without owning (as the
-// overlay's texture view below owns nothing).
+// A render target over memory the caller owns. C3D_RenderTargetCreateFromTex() does not
+// take ownership, so deleting the target leaves the memory alone.
 static C3D_RenderTarget* targetOver(void* bytes, int w, int h) {
 	C3D_Tex view;
 	memset(&view, 0, sizeof(view));
@@ -132,6 +115,7 @@ static C3D_RenderTarget* targetOver(void* bytes, int w, int h) {
 	return C3D_RenderTargetCreateFromTex(&view, GPU_TEXFACE_2D, 0, -1);
 }
 
+// VRAM from the bank asked for, or from either when that one is full.
 static void* vramIn(u32 bytes, vramAllocPos bank) {
 	void* p = vramAllocAt(bytes, bank);
 	return p ? p : vramAlloc(bytes);
@@ -158,11 +142,9 @@ C3D_RenderTarget* stereo_top_create(u32 transferFlags) {
 	return t;
 }
 
-// #553: every top-screen depth buffer is sized for D24S8 (4 bytes a pixel),
-// so D24 (3) fits the same memory and the format can change between frames.
-// Each frame clears the depth first (C3D_RenderTargetClear() fills by the
-// frame buffer's format) and nothing keeps a depth across frames, so the
-// next frame starts as any other.
+// Every top-screen depth buffer is sized for D24S8 (4 bytes a pixel), so D24 (3) fits the
+// same memory. Switching between frames is safe: each frame clears the depth first, and
+// nothing keeps it across frames.
 void stereo_set_depth_fmt(GPU_DEPTHBUF fmt) {
 	if (s.top && s.top->frameBuf.depthBuf)
 		C3D_FrameBufDepth(&s.top->frameBuf, s.top->frameBuf.depthBuf, fmt);
@@ -238,12 +220,11 @@ bool stereo_init(void (*log)(const char*), C3D_RenderTarget* left, u32 transferF
 	return true;
 }
 
-// DbgStereo's check, as the screenshots show the left eye only: how far the
-// right eye's image of a few parts of the panel sits from the left's, found
-// by the shift that matches them best. A frame's both images are complete in
-// the framebuffers this frame draws into (two frames back, double-buffered)
-// once the frames since were in stereo too. Positive is the right eye's image
-// further right: behind the screen.
+// DbgStereo's check. Screenshots only show the left eye, so this measures how far the right
+// eye's image sits from the left's in a few parts of the screen, as the shift that matches
+// them best. Positive is further right in the right eye: behind the screen. It reads the
+// framebuffers this frame will draw into, which hold a finished picture from two frames
+// back, so it needs a few stereo frames in a row first.
 typedef struct { const char* name; int x0, x1, y0, y1; } CheckBand;
 
 static int lumaAt(const u8* fb, int x, int y) {
@@ -253,6 +234,8 @@ static int lumaAt(const u8* fb, int x, int y) {
 	return p[0] + 2 * p[1] + p[2];
 }
 
+// The shift, in pixels, that best lines the right eye's band up with the left's. `ratio`
+// is that match's error over the error with no shift (small = sure, 1 = no better).
 static int bestShift(const u8* l, const u8* r, const CheckBand* b, float* ratio) {
 	int best = 0;
 	float bestSad = 1e30f, sad0 = 0.0f;
@@ -337,6 +320,7 @@ void stereo_frame_start(void) {
 	}
 }
 
+// A settings step, limited to the range the menu offers.
 static float stepOf(u32 v) {
 	return (float)(v > DISPLAY_STEREO_STEPS ? DISPLAY_STEREO_STEPS : v);
 }
@@ -399,8 +383,7 @@ void stereo_right_begin(u32 clearColour) {
 	C2D_Flush();
 	GSPGPU_FlushDataCache((const void*)__ctru_linear_heap, __ctru_linear_heap_size);
 	C3D_FrameSplit(GX_CMDLIST_FLUSH);
-	// C2D_TargetClear()'s, colour and depth: C2D_Color32 is ABGR, the fill
-	// RGBA.
+	// The clear colour is C2D_Color32's ABGR; the fill wants RGBA.
 	C3D_RenderTargetClear(s.right, C3D_CLEAR_ALL, __builtin_bswap32(clearColour), 0);
 	C3D_RenderTargetClear(s.overlay, C3D_CLEAR_COLOR, 0, 0);
 	C3D_FrameDrawOn(s.right);
@@ -416,8 +399,7 @@ void stereo_overlay_begin(void) {
 
 bool stereo_scene_begin(C3D_RenderTarget* target) {
 	if (s.wide && target == s.left) {
-		// The 800 rows through the 400x240 projection: C2D_SceneBegin()'s
-		// viewport is the target's whole, its projection the size given.
+		// The 800 rows through a 400x240 projection: the viewport is the whole target.
 		C2D_SceneBegin(target);
 		C2D_SceneSize(PANEL_W, PANEL_H, true);
 		return true;
@@ -479,8 +461,7 @@ void stereo_composite(void) {
 	for (int i = 1; i < 6; i++)
 		C3D_TexEnvInit(C3D_GetTexEnv(i));
 	C3D_TexBind(0, &s.overlayTex);
-	// The 240x400 the 2D drew, at the texture's top rows (fe_post.c's
-	// sceneMap()).
+	// The 2D's 240x400 is at the texture's top rows.
 	const float ms = (float)PANEL_W / OV_W, mt = (float)PANEL_H / OV_TEX_H;
 	C3D_FVUnifSet(GPU_VERTEX_SHADER, s.uMap, ms, mt, 0.0f, 1.0f - mt);
 	for (int e = 0; e < 2; e++) {
@@ -488,13 +469,9 @@ void stereo_composite(void) {
 		C3D_DrawArrays(GPU_TRIANGLE_STRIP, e * 4, 4);
 	}
 
-	// C3D_Init's blend and citro2d's own state, then the 2D's depth test the
-	// overlay was opened under -- AFTER C2D_Prepare(), which sets citro2d's
-	// GEQUAL, exactly as main.c does before the world's 2D. The bottom screen
-	// comes next, and under GEQUAL the minimap's frame (z 0.05) failed against
-	// the map (0.1) and its mask (0.15) wherever they had written depth, so
-	// only its four flats outside the widget square survived -- a box, with 3D
-	// on only (TASKS.md #470).
+	// Put back C3D_Init's blend, citro2d's state, and the depth test the 2D was opened
+	// under. The depth test must come after C2D_Prepare(), which sets GEQUAL: the bottom
+	// screen is next, and under GEQUAL the minimap's frame fails against its map and mask.
 	C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_SRC_ALPHA,
 		GPU_ONE_MINUS_SRC_ALPHA, GPU_SRC_ALPHA, GPU_ONE_MINUS_SRC_ALPHA);
 	C2D_Prepare();
@@ -538,6 +515,7 @@ static const u8* physToVirt(u32 pa) {
 	return NULL;
 }
 
+// The mean green of a sampled grid of a framebuffer, as a cheap "is anything shown" test.
 static unsigned meanGreen(const u8* fb) {
 	if (!fb)
 		return 0;

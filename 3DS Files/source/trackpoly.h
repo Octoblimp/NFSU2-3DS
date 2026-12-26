@@ -1,6 +1,5 @@
-// One of retail's TrackPolygons (TASKS.md #223): a topology polygon as the
-// collision bodies see it, decoded the way TrackPolygon::TrackPolygon
-// (Speed.elf 0x801f0150) decodes the 32-byte record. topology.c decodes it,
+// One collision polygon of the world (retail's TrackPolygon): a topology polygon
+// as the collision bodies see it, decoded the way TrackPolygon::TrackPolygon
 // carsim.c collides the car's hull with it; it lives here so the physics
 // need not include the world's headers.
 #pragma once

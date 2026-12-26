@@ -1,3 +1,5 @@
+// Reads the per-area parameter maps and looks values up in them. See parammaps.h
+// for the file format.
 #include "parammaps.h"
 
 #include <math.h>
@@ -5,7 +7,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-// See parammaps.h for the format. Chunk ids as the PC BUN stores them.
+// Chunk ids as the PC BUN stores them.
 #define PM_GROUP_TYPE    0x8003B600u
 #define PM_LAYER_TYPE    0x8003B601u
 #define PM_HEADER_CHUNK  0x0003B602u
@@ -22,15 +24,17 @@
 // so a bad child index cannot spin the lookup forever.
 #define PM_MAX_DEPTH     24
 
+// One table: its bounds, its quadtree, and the rows the tree's leaves pick from.
+// The pointers are into ParamMaps.blob.
 struct ParamLayer {
 	u32 hash;
-	float x0, y0, x1, y1;
-	int nodes, sets, stride, fields;
-	u8 isInt[PM_MAX_FIELDS];
-	int offs[PM_MAX_FIELDS];
+	float x0, y0, x1, y1;        // world XY bounds
+	int nodes, sets, stride, fields;   // stride: bytes per row
+	u8 isInt[PM_MAX_FIELDS];     // the field is an s32, not a float
+	int offs[PM_MAX_FIELDS];     // the field's byte offset in a row
 	const u8* rows;
 	const u8* quad;   // NULL: no tree, every point is set 0
-	bool quad16;
+	bool quad16;      // u16 children in the tree, not u8
 };
 
 struct ParamMaps {
@@ -115,8 +119,7 @@ ParamMaps* parammaps_open(const char* path, void (*log)(const char* msg)) {
 
 	FILE* f = fopen(path, "rb");
 	if (!f) {
-		// world.c has already said the BUN is missing; this only names what
-		// that costs here.
+		// world.c has already said the BUN is missing; this says what it costs.
 		if (log) {
 			snprintf(line, sizeof(line), "parammaps: no %s -- per-area tint off", path);
 			log(line);
@@ -129,8 +132,7 @@ ParamMaps* parammaps_open(const char* path, void (*log)(const char* msg)) {
 	}
 	const long fileSize = ftell(f);
 
-	// The flat {u32 type, u32 size} walk trackpath_open() does, reading
-	// headers only until the group turns up; then just its payload.
+	// Walk the top-level chunk headers to the group, then read only its payload.
 	long payload = -1;
 	u32 payloadSize = 0;
 	for (long off = 0; off + 8 <= fileSize; ) {
@@ -204,6 +206,7 @@ int parammaps_field_count(const ParamLayer* l) {
 	return l ? l->fields : 0;
 }
 
+// The four children of quadtree node n.
 static void readNode(const ParamLayer* l, int n, u32 c[4]) {
 	if (l->quad16) {
 		const u8* p = l->quad + n * 8;
@@ -216,8 +219,8 @@ static void readNode(const ParamLayer* l, int n, u32 c[4]) {
 	}
 }
 
-// GetParameterSetIndexFromQuadData16 and its 8-bit twin (Speed.elf): the
-// bounds test is strict, the split takes the midpoint as the high half.
+// The bounds test is strict and a point on the midpoint goes to the high half, as in
+// retail's GetParameterSetIndexFromQuadData16 and its 8-bit twin (Speed.elf).
 int parammaps_set_at(const ParamLayer* l, float x, float y) {
 	if (!l || !l->quad || !(x > l->x0 && x < l->x1 && y > l->y0 && y < l->y1))
 		return 0;
@@ -264,8 +267,8 @@ void paramaccessor_capture(ParamAccessor* a, float x, float y, float blendDist) 
 		return;
 	const int set = parammaps_set_at(l, x, y);
 	const int nf = l->fields < PARAM_ACCESSOR_FIELDS ? l->fields : PARAM_ACCESSOR_FIELDS;
-	// BlendByDistance::CaptureData: t = 1 unless the point has a previous
-	// position and moved less than blendDist since it.
+	// How far to ease toward the set (retail BlendByDistance::CaptureData): all the
+	// way, unless there is a previous position less than blendDist away.
 	float t = 1.0f;
 	if (a->captured && blendDist != 0.0f) {
 		const float dx = x - a->lastX, dy = y - a->lastY;
@@ -273,7 +276,7 @@ void paramaccessor_capture(ParamAccessor* a, float x, float y, float blendDist) 
 		if (moved < blendDist)
 			t = moved / blendDist;
 	}
-	// Blend::CaptureData: the first capture copies the row.
+	// The first capture copies the row (retail Blend::CaptureData).
 	for (int f = 0; f < nf; f++) {
 		const float target = parammaps_field(l, set, f);
 		float v = a->captured ? target * t + a->values[f] * (1.0f - t) : target;

@@ -1,5 +1,5 @@
-// The car light materials (TASKS.md #166): what a car's surfaces are made of
-// as far as its lighting goes.
+// The car light materials: what a car's surfaces are made of as far as its
+// lighting goes.
 //
 // Every sub-mesh of a car names an eLightMaterial -- each paint colour
 // (REGPAINT*, METPAINT*, PEARL*, CUSTOMPAINT_*), CHROME, CARBONFIBER, the

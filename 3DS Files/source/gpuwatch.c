@@ -1,4 +1,4 @@
-// See gpuwatch.h.
+// The stall watchdog thread and the traced frame. See gpuwatch.h.
 #include "gpuwatch.h"
 
 #include <stdio.h>
@@ -20,15 +20,15 @@ static Thread s_thread;
 static volatile bool s_run;
 static volatile bool s_suspended;
 static aptHookCookie s_hook;
-static volatile u32 s_frames;
+static volatile u32 s_frames;   // gpuwatch_frame() calls so far; the watchdog looks for change
 static const char* volatile s_stage = "start";
 // The stage that queued each command list, by queue index, with the list's
 // address: an index the queue has reused since shows no stage.
 static const char* s_label[LABELS];
 static u32 s_labelAddr[LABELS];
-static u16 s_marked;
+static u16 s_marked;   // queue entries already labelled this frame
 
-// The trace (#308).
+// The trace of single frames (gpuwatch_trace_begin).
 static void (*s_kick)(void);
 static int  s_traceFrame;
 static bool s_tracing;
@@ -128,6 +128,7 @@ void gpuwatch_trace(const char* what) {
 	gpuwatch_trace_wait(what);
 }
 
+// What a GX queue command is, from its id byte.
 static const char* kindName(u32 id) {
 	switch (id) {
 	case 0: return "dma";
@@ -140,6 +141,8 @@ static const char* kindName(u32 id) {
 	return "?";
 }
 
+// Writes queue entry `i` into `b` for the stall report, with the stage that queued
+// it when it is a command list. Returns what snprintf does.
 static int describe(char* b, int cap, const gxCmdQueue_s* q, u16 i) {
 	const u32* d = q->entries[i].data;
 	const u32 id = d[0] & 0xFF;
@@ -158,9 +161,8 @@ static int describe(char* b, int cap, const gxCmdQueue_s* q, u16 i) {
 	return snprintf(b, (size_t)cap, " #%u %s %08lx", i, kindName(id), (unsigned long)d[0]);
 }
 
-// Reads memory and logs, nothing else. The #307 build also read the GPU's
-// registers through GSP and replayed the interrupt a stuck command waited
-// for; on the 3DS that run's hang took the music and the log writer with it.
+// The watchdog. It must only read memory and log: reading the GPU's registers
+// through GSP while the GPU is hung can take the rest of the console down with it.
 static void watchThread(void* arg) {
 	(void)arg;
 	u32 frames = s_frames;
@@ -188,8 +190,8 @@ static void watchThread(void* arg) {
 			gpuSaid = false;
 		} else if (msSince(qSince, now) >= GPU_STALL_MS &&
 				(!gpuSaid || msSince(saidTick, now) >= CPU_STALL_MS)) {
-			// Commands out, nothing back for a second: said then, and every
-			// five seconds while it lasts.
+			// Commands out and nothing back: reported now, then every CPU_STALL_MS
+			// while it lasts.
 			char b[600];
 			int k = snprintf(b, sizeof(b), "gpuwatch: GPU queue stuck %lu ms (frame %lu, "
 				"main thread at '%s'): %u of %u done, %u sent --",
@@ -233,6 +235,7 @@ static void watchThread(void* arg) {
 	}
 }
 
+// Keeps the watchdog quiet while the app is suspended or asleep.
 static void onApt(APT_HookType hook, void* param) {
 	(void)param;
 	if (hook == APTHOOK_ONSUSPEND || hook == APTHOOK_ONSLEEP)

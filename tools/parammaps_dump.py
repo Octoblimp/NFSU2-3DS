@@ -8,11 +8,13 @@ set's fields and a coarse map of which set covers which part of the layer's boun
 import struct
 import sys
 
+# Layers are stored by name hash only; these are the names known so far.
 NAMES = ["Night Normal Fog", "Normal Fog", "Night Screen Tint", "Sunrise Screen Tint", "Rain",
          "Wind", "Night Raining Fog", "Horizon Fog Visibility", "Volumes"]
 
 
 def shash(s):
+    """bStringHash, the game's string hash."""
     h = 0xFFFFFFFF
     for c in s:
         h = (h * 33 + ord(c)) & 0xFFFFFFFF
@@ -23,6 +25,7 @@ HN = {shash(n): n for n in NAMES}
 
 
 def chunks(d, o, end):
+    """Yields (id, data offset, size) for each chunk in d[o:end]."""
     while o + 8 <= end:
         i, n = struct.unpack_from("<II", d, o)
         if n > end - o - 8:
@@ -32,6 +35,8 @@ def chunks(d, o, end):
 
 
 def layers(path):
+    """Yields each layer as a dict: header fields, field types and offsets, the
+    sets' rows, and the quadtree as (bytes, whether its entries are 16-bit)."""
     d = open(path, "rb").read()
     for i, p, n in chunks(d, 0, len(d)):
         if i != 0x8003B600:
@@ -57,12 +62,15 @@ def layers(path):
 
 
 def field(L, s, f):
+    """Field `f` of set `s`; type 1 is an int, anything else a float."""
     off = L["offs"][f] if "offs" in L else f * 4
     t = L["types"][f] if "types" in L else 0
     return struct.unpack_from("<i" if t == 1 else "<f", L["rows"], s * L["stride"] + off)[0]
 
 
 def set_at(L, x, y):
+    """The set covering (x, y), or 0 outside the bounds. A quadtree node is four
+    entries: the children, or 0 and then the set index in a leaf."""
     if L["quad"] is None or not (L["x0"] <= x < L["x1"] and L["y0"] <= y < L["y1"]):
         return 0
     q, q16 = L["quad"]

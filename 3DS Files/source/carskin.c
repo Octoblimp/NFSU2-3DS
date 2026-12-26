@@ -1,8 +1,7 @@
-// CompositeSkin + CompositeSkin32 (SPEED2.EXE 0x61D790 / 0x611F10), and the
-// CompositeRim / CompositeSpinner it ends with (0x6343A0 / 0x61E040); see
-// carskin.h. tools/vinyl_pack.py's compose() and tools/rim_pack.py's
-// composite() are the same composites in numpy, the references these were
-// checked against.
+// Composites a car's body skin, rims and spinners on the CPU; see carskin.h. From retail's
+// CompositeSkin / CompositeSkin32 (SPEED2.EXE 0x61D790 / 0x611F10) and CompositeRim /
+// CompositeSpinner (0x6343A0 / 0x61E040). tools/vinyl_pack.py's compose() and
+// tools/rim_pack.py's composite() do the same in numpy, as references to check against.
 #include "carskin.h"
 
 #include <stdbool.h>
@@ -11,7 +10,7 @@
 #include <string.h>
 #include <zlib.h>
 
-// tools/vinyl_pack.py's layout.
+// CARS/<CAR>.nfsv's layout, written by tools/vinyl_pack.py.
 #define NFSV_MAGIC    0x5653464Eu  // 'NFSV' little-endian
 #define NFSV_VERSION  1
 #define NFSV_HDR      0x30
@@ -20,18 +19,20 @@
 #define SWATCH_MAX    16
 #define NFSV_SWATCH   (4 + 4 * SWATCH_MAX)
 
+// Texture kinds: 0xAARRGGBB texels, 256-colour palette + indices, one mask byte a texel.
 enum { KIND_ARGB = 0, KIND_P8 = 1, KIND_G8 = 2 };
 
+// Seed of a fresh bStringHash.
 #define NO_HASH 0xFFFFFFFFu
 
-// PORT: retail composites nothing for a car without BASE_PAINT. Such a car
-// here wears the promo blue model3d.c's CAR_PAINT_COLOR has always been.
+// PORT: retail composites nothing for a car without BASE_PAINT; here it gets the same
+// promo blue as model3d.c's CAR_PAINT_COLOR.
 #define FALLBACK_PAINT 0x001C4696u
-// The skin a card without the car's .nfsv gets: DUMMY_SKIN1's size.
+// Skin size when the car's .nfsv is missing (DUMMY_SKIN1's).
 #define FALLBACK_SIZE  512
 
-// An empty remap colour slot k is 0xFF in byte k of retail's R|G<<8|B<<16|A<<24
-// -- the image's own channel -- which is these once swapped to 0xAARRGGBB.
+// What an unset remap colour k stands for: the image's own channel k, so that channel
+// passes through unchanged (0xAARRGGBB).
 static const u32 kEmptyRemap[CARSKIN_REMAPS] = {
 	0x00FF0000u, 0x0000FF00u, 0x000000FFu, 0xFF000000u,
 };
@@ -39,8 +40,7 @@ static const u32 kEmptyRemap[CARSKIN_REMAPS] = {
 static u32 rd32(const u8* p) { u32 v; memcpy(&v, p, 4); return v; }
 static u16 rd16(const u8* p) { u16 v; memcpy(&v, p, 2); return v; }
 
-// bStringHash carried on from `h` (seed 0xFFFFFFFF for a plain hash). Every
-// name built here is already upper case.
+// Continues bStringHash `h` over `s` (start from NO_HASH). `s` must be upper case.
 static u32 ext(u32 h, const char* s) {
 	while (*s)
 		h = h * 33u + (u8)*s++;
@@ -49,6 +49,7 @@ static u32 ext(u32 h, const char* s) {
 
 // ------------------------------------------------------------------ file
 
+// An open pack: the file plus its header and tables. Used for .nfsv and .nfsr.
 typedef struct {
 	FILE* f;
 	u8* tab;    // the file's bytes [0, data offset)
@@ -91,7 +92,7 @@ static bool nfsv_open(Nfsv* v, const char* path) {
 	return ok;
 }
 
-// Both tables are sorted by their first u32.
+// Binary search of a table sorted by its entries' first u32, the hash.
 static const u8* find(const u8* tab, u32 n, u32 stride, u32 hash) {
 	u32 lo = 0, hi = n;
 	while (lo < hi) {
@@ -114,15 +115,14 @@ static const u8* part_find(const Nfsv* v, u32 hash) {
 }
 
 // ------------------------------------------------------------------ cache
-// #402: while held (carskin_cache_hold), the car's .nfsv stays open from one
-// composite to the next and every texture inflated out of it is kept, so a
-// vinyl previewed after another re-blends but reads and inflates only the new
-// vinyl's art.
+// While held (carskin_cache_hold), the car's .nfsv stays open between composites and its
+// inflated textures are kept, so previewing vinyls one after another only reads the new
+// one's art.
 
-#define SC_BUDGET (4u << 20)
+#define SC_BUDGET (4u << 20)   // most bytes of inflated textures to keep
 
 typedef struct {
-	u32 off, size;
+	u32 off, size;    // file offset (the key) and inflated size
 	u8* data;
 } ScRun;
 
@@ -150,7 +150,7 @@ void carskin_cache_hold(bool hold) {
 	s_sc.hold = hold;
 }
 
-// nfsv_open() through the cache: `v` shares the kept file when it is `path`.
+// nfsv_open() through the cache: `v` shares the kept file when `path` is the same.
 static bool skin_open(Nfsv* v, const char* path) {
 	if (s_sc.hold && s_sc.v.f && strcmp(s_sc.path, path) == 0) {
 		*v = s_sc.v;
@@ -166,7 +166,7 @@ static bool skin_open(Nfsv* v, const char* path) {
 	return true;
 }
 
-// And nfsv_close(): the kept file stays open.
+// nfsv_close() through the cache: the kept file stays open.
 static void skin_close(Nfsv* v) {
 	if (s_sc.v.f && v->f == s_sc.v.f)
 		memset(v, 0, sizeof(*v));
@@ -176,9 +176,8 @@ static void skin_close(Nfsv* v) {
 
 static bool inflate_raw(const Nfsv* v, const u8* e, void* dst, u32 size);
 
-// A texture entry's zlib stream inflated into `dst`, which must come out at
-// exactly `size` bytes; from RAM when the kept file's entry was inflated
-// before.
+// Inflates a texture into `dst`; it must come out at exactly `size` bytes. Served from the
+// cache when it can be.
 static bool inflate_to(const Nfsv* v, const u8* e, void* dst, u32 size) {
 	const bool kept = s_sc.hold && s_sc.v.f && v->f == s_sc.v.f;
 	const u32 off = rd32(e + 12);
@@ -215,10 +214,9 @@ static bool inflate_raw(const Nfsv* v, const u8* e, void* dst, u32 size) {
 
 // ----------------------------------------------------------------- blend
 
-// FUN_00611B00's products: an image channel c weights a remap colour's byte b
-// by w(c) = c * (float)(1/255), and the byte it adds is trunc(b * w(c)), both
-// products in single precision -- the x87 under D3D9's default FPU mode. A
-// weight counts only when it is above 1/255 itself, so c = 1 adds nothing.
+// s_T[c][b] is a remap colour's byte b weighted by an image channel c, in single precision
+// and truncated to match retail (FUN_00611B00). s_live marks the weights that count: a
+// weight must be above 1/255, so c = 1 adds nothing.
 static u8 s_T[256][256];
 static bool s_live[256];
 static bool s_tReady;
@@ -255,8 +253,8 @@ static u32 remap_texel(u32 px, const u32 rc[CARSKIN_REMAPS]) {
 	return out | (a << 24);
 }
 
-// A mask's green byte m under 0x80 lays the image over the skin at m/128,
-// every byte (alpha included) as two truncated halves.
+// Blends an image texel over the skin where the mask m is under 0x80: m/128 of the image,
+// each byte (alpha included) as two truncated halves.
 static u32 lerp_texel(u32 img, u32 skin, u32 m) {
 	u32 out = 0;
 	for (int shift = 0; shift < 32; shift += 8)
@@ -265,6 +263,7 @@ static u32 lerp_texel(u32 img, u32 skin, u32 m) {
 	return out;
 }
 
+// Working buffers for one composite.
 typedef struct {
 	u32* img;   // n texels
 	u8* mask;   // n
@@ -272,9 +271,9 @@ typedef struct {
 	u32 n;
 } Scratch;
 
-// One layer of CompositeSkin32: image `th` through `th`_MASK, remapped first
-// when `remap` is given. False (and the skin untouched) when either is missing
-// -- CompositeSkin drops such a layer.
+// Draws one layer onto the skin: texture `th` through its `_MASK`, its colours remapped
+// first when `remap` is given. False, with the skin untouched, if either texture is
+// missing or the wrong size.
 static bool layer(const Nfsv* v, u32 th, const u32* remap, u32* skin, Scratch* s) {
 	const u8* te = tex_find(v, th);
 	const u8* me = tex_find(v, ext(th, "_MASK"));
@@ -287,7 +286,7 @@ static bool layer(const Nfsv* v, u32 th, const u32* remap, u32* skin, Scratch* s
 	}
 	const u32 n = s->n;
 	if (te[8] == KIND_ARGB) {
-		// The D3D surface's own dwords, little-endian like this CPU.
+		// Already 0xAARRGGBB, little-endian.
 		if (!inflate_to(v, te, s->img, n * 4))
 			return false;
 	} else if (te[8] == KIND_P8) {
@@ -316,6 +315,7 @@ static bool layer(const Nfsv* v, u32 th, const u32* remap, u32* skin, Scratch* s
 
 // ------------------------------------------------------------------- api
 
+// A paint part's colour, or `fallback` if it has none.
 static u32 colour(const PaintTable* t, u32 part, u32 fallback) {
 	return t ? paint_lookup_argb(t, part, fallback) : fallback;
 }
@@ -330,8 +330,7 @@ u32* carskin_compose(const char* dataRoot, const char* car, const CarSkinDesc* d
 	const u64 t0 = osGetTime();
 	char b[224];
 
-	// CompositeSkin's colours: R | G<<8 | B<<16 | GLOSS<<24 off each part,
-	// swapped to 0xAARRGGBB (FUN_005BE040) -- paint_lookup_argb() as it is.
+	// Colours as 0xAARRGGBB, with the paint's gloss in alpha.
 	const u32 base = d->basePaint ? colour(paint, d->basePaint, FALLBACK_PAINT)
 	                              : FALLBACK_PAINT;
 	u32 region[CARSKIN_REGIONS];
@@ -376,9 +375,8 @@ u32* carskin_compose(const char* dataRoot, const char* car, const CarSkinDesc* d
 				continue;
 			const u8* pe = part_find(&v, part);
 			if (!pe || !rd16(pe + 8)) {
-				// PORT: a vinyl part with no NUMCOLOURS makes retail's
-				// CompositeSkin give up on the whole skin; this leaves out
-				// just that layer.
+				// PORT: retail gives up on the whole skin here; this leaves out just
+				// the layer.
 				snprintf(b, sizeof(b), "carskin: %s vinyl 0x%08lx has no NUMCOLOURS -- left off",
 					car, (unsigned long)part);
 				slog(log, b);
@@ -402,7 +400,7 @@ u32* carskin_compose(const char* dataRoot, const char* car, const CarSkinDesc* d
 		snprintf(name, sizeof(name), "%s_DOORLINE%s", car, d->doorline);
 		const bool door = layer(&v, ext(NO_HASH, name), NULL, skin, &s);
 
-		// The swatches last, each region's colour over its texels.
+		// The swatches last: each region's colour over the few texels its parts use.
 		int swatched = 0;
 		for (int i = 0; i < CARSKIN_REGIONS; i++) {
 			const u8* e = v.tab + v.oSwatch + i * NFSV_SWATCH;
@@ -429,16 +427,17 @@ u32* carskin_compose(const char* dataRoot, const char* car, const CarSkinDesc* d
 
 // ------------------------------------------------------------------ rims
 
-// tools/rim_pack.py's layout. Its texture table and data are the .nfsv ones,
-// so an Nfsv reads it once the header is in.
+// CARS/WHEELS.nfsr's layout, written by tools/rim_pack.py. Its texture table and data are
+// like the .nfsv's, so the same reader works past the header.
 #define NFSR_MAGIC    0x5253464Eu  // 'NFSR' little-endian
 #define NFSR_VERSION  1
 #define NFSR_HDR      0x30
 #define NFSR_PART     12
 
-enum { KIND_B8 = 2 };   // byte 0 of each mask texel, all FUN_00612EE0 reads
+// Mask kind in this file, one byte a texel.
+enum { KIND_B8 = 2 };
 
-// size[0] gets DUMMY_WHEEL1's width and height, size[1] DUMMY_SPINNER1's.
+// Opens the file. size[0] is the rim textures' width and height, size[1] the spinners'.
 static bool nfsr_open(Nfsv* v, const char* path, u32 size[2][2]) {
 	memset(v, 0, sizeof(*v));
 	v->f = fopen(path, "rb");
@@ -470,12 +469,9 @@ static bool nfsr_open(Nfsv* v, const char* path, u32 size[2][2]) {
 	return ok;
 }
 
-// FUN_00612EE0 over `img` in place. A mask byte m = 0 keeps the image's texel.
-// Otherwise the texel goes toward FUN_00611A30's modulate of it by `colour`
-// (each byte trunc(colour byte / 255 * image byte): s_T) by w1 = m / 255, the
-// image keeping w0 = 1 - w1, and FUN_00611B00 sums trunc(byte * w) over the
-// weights above 1/255, clamped at 255 -- both products in single precision,
-// as s_T's are. Alpha stays the image's.
+// Tints `img` in place where the mask allows. Mask m = 0 keeps the texel; otherwise it
+// goes m/255 of the way to itself times `colour`. Alpha is unchanged. Truncation, single
+// precision and the 1/255 weight cutoff match retail (FUN_00612EE0).
 static void rim_texels(u32* img, const u8* mask, u32 n, u32 colour) {
 	const float f = 1.0f / 255.0f;
 	for (u32 i = 0; i < n; i++) {
@@ -517,8 +513,7 @@ int carskin_wheels(const char* dataRoot, const CarSkinDesc* d, const PaintTable*
 		slog(log, "carskin: no CARS/WHEELS.nfsr -- the rims keep their own art");
 		return 0;
 	}
-	// A front wheel part with neither attribute -- every STOCK RIMS part --
-	// gives both composites a missing image, and they stop.
+	// Stock rims have neither texture, so there is nothing to paint.
 	const u8* pe = find(v.tab + v.oPart, v.nPart, NFSR_PART, d->frontWheel);
 	const u32 tn = pe ? rd32(pe + 4) : 0, sp = pe ? rd32(pe + 8) : 0;
 	if (!tn && !sp) {
@@ -543,8 +538,7 @@ int carskin_wheels(const char* dataRoot, const CarSkinDesc* d, const PaintTable*
 		const u64 t0 = osGetTime();
 		const u8* te = tex_find(&v, job[k].img);
 		const u8* me = tex_find(&v, job[k].mask);
-		// FUN_0061DE90 composites only when image, mask and the dummy agree
-		// in size; rim_pack.py packs no other pair.
+		// Image, mask and expected size must agree (FUN_0061DE90).
 		const u32 w = size[k][0], h = size[k][1], n = w * h;
 		if (!te || !me || te[8] != KIND_ARGB || me[8] != KIND_B8 || rd16(te + 4) != w ||
 		    rd16(te + 6) != h || rd16(me + 4) != w || rd16(me + 6) != h) {
@@ -561,8 +555,7 @@ int carskin_wheels(const char* dataRoot, const CarSkinDesc* d, const PaintTable*
 			free(mask);
 			continue;
 		}
-		// The colour off the paint part as CompositeSkin's are built, or
-		// 0xFFFFFFFF with the slot empty.
+		// The paint part's colour, white when the slot is empty.
 		const u32 c = job[k].paint ? colour(paint, job[k].paint, 0xFFFFFFFFu) : 0xFFFFFFFFu;
 		rim_texels(img, mask, n, c);
 		free(mask);

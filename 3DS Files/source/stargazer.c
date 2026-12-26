@@ -1,10 +1,10 @@
+// The visual rating: reputation per part, and stars from reputation. See
+// stargazer.h.
 #include "stargazer.h"
 
-// See stargazer.h.
-
-// MapCarSlotToUnlockable (SpeedPS.elf .bss 0x803DA574), as InitUnlockablesMap
-// (0x8012E544) fills it: the eUnlockablePartEntity each CAR_SLOT_ID's parts
-// map to unless MapCarPartToUnlockable says otherwise.
+// Which unlockable entity (eUnlockablePartEntity) each car part slot belongs to,
+// unless mapCarPartToUnlockable() says otherwise (retail MapCarSlotToUnlockable,
+// SpeedPS.elf .bss 0x803DA574, filled by InitUnlockablesMap 0x8012E544).
 static const u8 kSlotToUnlockable[CARPARTDB_SLOTS] = {
 	0x00, 0x12, 0x11, 0x13, 0x13, 0x00, 0x16, 0x14, 0x00, 0x0B, 0x00, 0x10, 0x0C, 0x00, 0x0F, 0x0E,  // 0x00
 	0x15, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0D, 0x0D, 0x21,  // 0x10
@@ -19,8 +19,8 @@ static const u8 kSlotToUnlockable[CARPARTDB_SLOTS] = {
 	0x23, 0x24, 0x1D, 0x17, 0x17, 0x17, 0x17, 0x00, 0x00, 0x00,                                      // 0xA0
 };
 
-// MapCarPartToUnlockable's vinyl arm (slots 0x40..0x43): the entity by the
-// vinyl's group, the part's kit bits. 0 past the table.
+// The same for vinyls (slots 0x40..0x43), by the vinyl's group, which is the part's kit
+// number.
 static const u8 kVinylGroupToUnlockable[] = {
 	0x29, 0x2A, 0x2B, 0x2C, 0x2D, 0x2E, 0x2F, 0x30, 0x31, 0x32, 0x33, 0x34, 0x35, 0x36,  // 0x00
 	0x38, 0x39, 0x3A, 0x3B, 0x41, 0x42, 0x43, 0x3C, 0x3D, 0x40, 0x3E, 0x37, 0x3F, 0x44,  // 0x0E
@@ -34,15 +34,15 @@ static const u8 kVinylGroupToUnlockable[] = {
 #define SLOT_SPOILER      0x0C
 #define SLOT_WING_MIRROR  0x20
 
-// GetAppliedAttributeUParam(0xEBB03E66): the part's base-name hash -- a
-// paint's finish ("METAL", "GLOSS"...), a rim's kind. GetAppliedAttributeIParam
-// (bStringHash("CARBONFIBRE")): the carbon hoods, roofs, spoilers and mirrors.
+// Part attributes, by name hash. BASE_NAME is itself a hash: a paint's finish ("METAL",
+// "GLOSS"...) or a rim's kind. CARBONFIBRE marks the carbon hoods, roofs, spoilers and
+// mirrors.
 #define KEY_BASE_NAME   0xEBB03E66u
 #define KEY_CARBONFIBRE 0x721AFF7Cu
 // bStringHash("SPINNER"), the spinner rims' base name.
 #define WHEEL_SPINNER   0xC8D1A75Eu
 
-// MapCarPartToUnlockable (0x8012E8BC).
+// The unlockable entity a part belongs to, 0 for none (retail 0x8012E8BC).
 static int mapCarPartToUnlockable(const CarPartDb* db, int slot, CarPart p) {
 	if (slot == RIDE_SLOT_BASE_PAINT) {
 		const u32 kind = carpartdb_attr(db, p, KEY_BASE_NAME, 0);
@@ -78,7 +78,7 @@ int stargazer_unlockable(const CarPartDb* db, int slot, CarPart p) {
 	return slot >= 0 && slot < CARPARTDB_SLOTS && p ? mapCarPartToUnlockable(db, slot, p) : 0;
 }
 
-// GetUnlockablePartRep (0x8012E294).
+// The reputation a part of this entity and upgrade level is worth (retail 0x8012E294).
 static int unlockablePartRep(const PerfDb* pdb, int entity, int level) {
 	if (level == 0)
 		return 0;
@@ -101,7 +101,8 @@ static int unlockablePartRep(const PerfDb* pdb, int entity, int level) {
 	}
 }
 
-// GetCarPartRep (0x80129548).
+// The reputation one fitted part adds; the car's own stock paint adds none (retail
+// 0x80129548).
 static int carPartRep(const RideInfo* r, const PerfDb* pdb, int slot, CarPart p) {
 	int rep = unlockablePartRep(pdb, mapCarPartToUnlockable(r->db, slot, p), carpartdb_level(p));
 	if (slot == RIDE_SLOT_BASE_PAINT && r->car && carpartdb_hash(p) == r->car->stockPaint)
@@ -116,8 +117,10 @@ int stargazer_rep(const RideInfo* r, const PerfDb* pdb) {
 	const bool wideBody = wide && carpartdb_level(wide) != 0;
 	int rep = 0;
 	for (int s = 0; s < CARPARTDB_SLOTS; s++) {
+		// The vinyl colours and the rear wheel do not count.
 		if ((unsigned)(s - 0x4E) <= 0x0E || s == RIDE_SLOT_REAR_WHEEL)
 			continue;
+		// A wide body kit replaces the bumpers and the skirt.
 		if (wideBody && (s == SLOT_FRONT_BUMPER || s == SLOT_REAR_BUMPER || s == SLOT_SKIRT))
 			continue;
 		if (r->part[s])
@@ -126,7 +129,7 @@ int stargazer_rep(const RideInfo* r, const PerfDb* pdb) {
 	return rep;
 }
 
-// StarValues (0x8035E83C): {stars, rep} rows, read linearly between them.
+// {stars, rep} rows, read linearly between them (retail StarValues, 0x8035E83C).
 static const int kStarValues[11][2] = {
 	{ 0, 0 }, { 1, 500 }, { 2, 1000 }, { 3, 1500 }, { 4, 2000 }, { 5, 2500 },
 	{ 6, 3000 }, { 7, 3500 }, { 8, 4000 }, { 9, 4500 }, { 10, 5000 },

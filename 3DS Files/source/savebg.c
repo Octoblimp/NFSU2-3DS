@@ -1,3 +1,5 @@
+// The save thread: one waiting snapshot of the profile, written until it succeeds. See
+// savebg.h.
 #include "savebg.h"
 
 #include <3ds.h>
@@ -5,22 +7,22 @@
 #include <stdlib.h>
 #include <string.h>
 
-// What one save needs of the heap: the whole file, and stdio's own buffers.
-// Held back so that a full heap cannot fail a save, which happened once on
-// hardware: every fopen() in the game was failing, this one with them.
+// Heap one save needs: the whole file, and stdio's own buffers. Kept allocated between
+// saves and freed just before one, so that a full heap cannot make it fail.
 #define SAVE_RESERVE  (PROFILE_FILE_SIZE + 24 * 1024)
-#define RETRY_MS      2000
-#define HURRY_TRIES   3
+#define RETRY_MS      2000     // wait between tries
+#define HURRY_TRIES   3        // tries left once savebg_wait() is waiting
 
-static NfsProfile    s_snap;
+static NfsProfile    s_snap;    // the profile to write
 static LightLock     s_lock;    // s_snap, and the save being written from it
 static LightEvent    s_wake;
 static Thread        s_thread;
-static void*         s_reserve;
+static void*         s_reserve; // SAVE_RESERVE bytes, see above
 static volatile bool s_want;    // s_snap is not on the card yet
 static volatile bool s_hurry;   // savebg_wait() is waiting
 static void        (*s_log)(const char*);
 
+// One try at writing s_snap, with the reserve given back to the heap for it.
 static bool writeOnce(void) {
 	free(s_reserve);
 	s_reserve = NULL;
@@ -29,6 +31,7 @@ static bool writeOnce(void) {
 	return ok;
 }
 
+// Sleeps until a save is queued, then tries every RETRY_MS until it is written.
 static void saveThread(void* arg) {
 	(void)arg;
 	for (;;) {
@@ -71,7 +74,8 @@ void savebg_init(void (*log)(const char*)) {
 	LightLock_Init(&s_lock);
 	LightEvent_Init(&s_wake, RESET_ONESHOT);
 	s_reserve = malloc(SAVE_RESERVE);
-	// One below the main thread, as the log's writer: it lives in the FS.
+	// One priority step below the main thread, like the log's writer: both spend
+	// their time waiting on the card.
 	s32 prio = 0x30;
 	svcGetThreadPriority(&prio, CUR_THREAD_HANDLE);
 	prio = prio + 1 > 0x3F ? 0x3F : prio + 1;
@@ -87,9 +91,9 @@ bool savebg_save(NfsProfile* p) {
 		return profile_save_career(p);
 	// Held only while an earlier save is on its way to the card.
 	LightLock_Lock(&s_lock);
-	// The slot resets go over with the copy, as profile_save_career() clears
-	// them once written: kept in `p` they would wipe what the next save has to
-	// say about the slot. Those of a save that never reached the card go again.
+	// The "this slot was reset" marks move to the copy: left set in `p` they would
+	// also apply to the next save. Those of a queued save that never reached the card
+	// are carried over.
 	unsigned char career[sizeof(p->careerCarWrite)], tuned[sizeof(p->tunedCarWrite)];
 	const bool unwritten = s_want && strcmp(s_snap.sourcePath, p->sourcePath) == 0;
 	memcpy(career, s_snap.careerCarWrite, sizeof(career));

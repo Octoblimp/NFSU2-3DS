@@ -1,29 +1,23 @@
-// Retail EA AEMS sound modules, run on the 3DS (TASKS.md #298).
+// Runs retail's EA AEMS sound modules on the 3DS.
 //
-// Every car and world sound in NFSU2 that is not music or speech -- engines,
-// nitrous, skids, shifts, turbo, wind, road noise, the frontend clicks -- is
-// an AEMS "module": a sound graph EA compiled into a module bank (PC
-// SOUND/*/*.abk). The game never plays a sample itself. It creates an instance
-// of a Csis class ("FX_NITROUS", "CAR", ...), feeds it member data every frame
-// (level, volume, azimuth, rpm, ...), and the bank's graph decides what plays,
-// at what pitch and volume, when to fade, and when it is done.
+// Every car and world sound in NFSU2 that is not music or speech (engines,
+// nitrous, skids, shifts, turbo, wind, road noise, frontend clicks) is an AEMS
+// "module": a sound graph compiled into a module bank (PC SOUND/*/*.abk). The
+// game never plays a sample itself. It creates an instance of a Csis class
+// ("FX_NITROUS", "CAR", ...) and feeds it member data every frame (level,
+// volume, azimuth, rpm, ...); the bank's graph decides what plays, at what
+// pitch and volume, and when it is done.
 //
 // tools/abk3ds.py converts a PC bank into a `.aem`: the module image byte for
 // byte, its relocations and Csis table, each graph's x86 update code lifted
-// into a small bytecode, and the samples as DSPADPCM. This file is the runtime
-// that the retail engine (SNDAEMSI_*, Csis::*, Speed.elf 0x802D7840-0x802DA3AC
-// and SPEED2.EXE 0x71FEEF-0x72101F) was:
-//   * the 40 graph nodes, ported from the PC exe's own node table (0x817FE0),
-//     so the state layouts are exactly the ones the PC banks were built for;
-//   * the bytecode VM that walks a module's graph every 20 ms tick;
-//   * a minimal Csis: class handles by name, instances, member data,
-//     destructor clients and the reference count the game watches;
-//   * the bank "player" node, which starts, steers and stops DSP voices
-//     through aemsVoice*() below (audio.c owns the channels).
+// into a small bytecode, and the samples as DSPADPCM. This module loads those,
+// runs the graphs every 20 ms, and starts, steers and stops DSP voices through
+// the aemsVoice*() calls below (audio.c owns the channels). It replaces retail's
+// SNDAEMSI_* and Csis::* (Speed.elf 0x802D7840-0x802DA3AC, SPEED2.EXE
+// 0x71FEEF-0x72101F).
 //
-// Everything the graphs store as a pointer is a 32-bit value. On the 3DS that
-// is the address itself; built for a PC host test (AEMS_HOST) it is an offset
-// into one arena, so the same file runs both places.
+// Everything the graphs store as a pointer is a 32-bit value: the address
+// itself on the 3DS, an offset into one arena in a PC host test (AEMS_HOST).
 #pragma once
 
 #include <stdbool.h>
@@ -41,27 +35,29 @@ AemsBank* aemsLoad(const char* path, int bus);
 // unsubscribes them and frees the bank.
 void aemsUnload(AemsBank* bank);
 
-// Csis::ClassHandle::Set. Returns the same handle for the same name every
-// time; a name no loaded bank answers to still gets a handle.
+// The handle for a class name, always the same one for the same name; a name no
+// loaded bank answers to still gets one (Csis::ClassHandle::Set).
 AemsClass aemsClass(const char* name);
-// Csis::Class::CreateInstance: every module subscribed to the class makes an
-// instance of its graph, then all of them get `params` (the member data, one
-// int per field, as many as the class has). NULL only when out of memory.
+// Starts a sound: every module subscribed to the class makes an instance of its
+// graph, then all of them get `params` (the member data, one int per field, as
+// many as the class has). NULL only when out of memory
+// (Csis::Class::CreateInstance).
 AemsInst aemsCreate(AemsClass cls, const int32_t* params);
-// Csis::Class::SetMemberData.
+// Sends new member data to a running sound (Csis::Class::SetMemberData).
 void aemsSetMemberData(AemsInst inst, const int32_t* params);
-// Csis::Class::Release: the game lets go. The graphs see their destructor
-// trigger and wind down on their own.
+// The game lets go of the sound. The graphs see their destructor trigger and
+// wind down on their own (Csis::Class::Release).
 void aemsRelease(AemsInst inst);
-// Csis::Class::GetRefCount. 1 = only the game holds it, every module instance
-// is gone; retail's CARSFX code releases the instance when it reads < 2.
+// References left. 1 = only the game holds it, every module instance is gone;
+// retail's CARSFX code releases the instance when it reads < 2
+// (Csis::Class::GetRefCount).
 int aemsRefCount(AemsInst inst);
 
-// Csis::Class::SubscribeConstructor and SubscribeMemberData from the game's
-// side, for a class a graph makes (a ControlClass node's, such as
-// CAR_SputOutput): `fn` hears of each instance as it is made (`made` true)
-// and of every member data sent to one after. `params` is the class's
-// fields; the instance is for comparing only, it may be freed after.
+// Lets the game listen to a class that a graph makes (a ControlClass node's,
+// such as CAR_SputOutput): `fn` hears of each instance as it is made (`made`
+// true) and of every member data sent to one after. `params` is the class's
+// fields; the instance is for comparing only, it may be freed after
+// (Csis::Class::SubscribeConstructor / SubscribeMemberData).
 typedef void (*AemsWatchFn)(AemsInst inst, const int32_t* params, bool made, void* user);
 void aemsWatch(AemsClass cls, AemsWatchFn fn, void* user);
 void aemsUnwatch(AemsClass cls, AemsWatchFn fn);
@@ -73,8 +69,8 @@ void aemsUpdate(float seconds);
 // Live module instances across every bank (debug).
 int aemsLiveInstances(void);
 
-// The voice handle of every playing player node of every live graph, up to
-// `max` (#351); how many.
+// Writes the voice handle of every playing player node of every live graph, up
+// to `max`; returns how many.
 int aemsPlayerHandles(int32_t* out, int max);
 
 // ---------------------------------------------------------------- voices
@@ -95,9 +91,10 @@ typedef struct {
 	bool            loop;      // loops the whole clip until stopped
 	const uint16_t* coefs;     // 16 DSPADPCM coefficients
 	uint16_t        ps;        // first frame's predictor/scale
-	int16_t         hist0, hist1;
+	int16_t         hist0, hist1;   // decoder history before the first frame
 } AemsClip;
 
+// Starts a voice; its handle, or -1 when it could not.
 int      aemsVoicePlay(const AemsClip* clip, int bus, float pitch, float gain,
                        float panLeft, float panRight);
 bool     aemsVoiceAlive(int voice);
@@ -106,19 +103,20 @@ void     aemsVoiceSetPitch(int voice, float pitch);
 void     aemsVoiceSetGain(int voice, float gain);
 void     aemsVoiceSetPan(int voice, float panLeft, float panRight);
 void     aemsVoicePause(int voice, bool paused);
-// Fades the voice out (a few ms, #310); its channel is free once the fade ends.
+// Fades the voice out over a few ms; its channel is free once the fade ends.
 void     aemsVoiceStop(int voice);
 // Ends every fade at once, before the samples they read are freed.
 void     aemsVoiceCutFades(void);
-// Ends every voice still on one of these clips, now (#330); how many.
+// Ends every voice still on one of these clips at once; returns how many.
 int      aemsVoiceDropClips(const AemsClip* clips, uint32_t count);
+// How far into the clip the voice is, in samples.
 uint32_t aemsVoiceSamplePos(int voice);
 // Voices sounding right now (debug).
 int      aemsVoicesPlaying(void);
-// #351: ends what nothing can stop any more -- an AEMS voice whose handle is
-// not in `held` (aemsPlayerHandles), and an effects channel sounding with no
-// voice on it and no fade running -- once it has been so for half a second,
-// and logs each. How many it ended.
+// Safety net for voices nothing can stop any more: an AEMS voice whose handle is
+// not in `held` (aemsPlayerHandles), or an effects channel sounding with no
+// voice on it and no fade running. Ends and logs each once it has been so for
+// half a second; returns how many.
 int      aemsVoiceReap(const int32_t* held, int n);
 
 // PC SND's pan law: an EA azimuth (0 ahead, clockwise, 0x10000 a turn) to

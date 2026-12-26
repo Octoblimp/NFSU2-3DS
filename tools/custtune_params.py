@@ -31,6 +31,7 @@ BUN = os.path.join(ROOT, 'PC Files', 'GLOBAL', 'GLOBALB.BUN')
 
 
 def tables(data):
+    """The bytes of every 0x34A1A table in the bundle."""
     out = []
     o = 0
     while o + 8 <= len(data):

@@ -5,22 +5,19 @@
 #include "langbin.h"
 #include "trackpath.h"
 
-// Style points, retail's (Speed.elf 0x8018D960..0x80191398): the moments a
-// player's driving earns (power slides, air, 360s, clean laps...), the
-// accumulator that banks them, MiscStyleManager's detectors, and what they
-// buy -- RacingCar::Update (0x80227770) puts the points into the nitrous
-// bottle through FillNitrous (carsim_nos_fill).
+// Style points: what a player's driving earns (power slides, air, 360s, clean laps...),
+// and what they buy, which is nitrous (retail Speed.elf 0x8018D960..0x80191398).
 //
-// The moments' tuning is the game's own: StyleMomentsInfo, chunk 0x34A07 in
-// GLOBAL/GLOBALB.BUN, 39 records of 0x30 bytes. Each record says which race
-// kinds it runs in; the accumulator only makes the moments the race's kind
-// has (InitStyle / StylePointsAccumulator's constructor).
+// Each kind of trick is a "moment". Detectors trigger them, a moment builds up points and
+// is banked when it finishes, and the newly banked points go into the nitrous bottle.
 //
-// The moments that are up each frame go to the HUD (FEUpdateStylePoints,
-// style_take_up and hud.c's CunningStuntSpread); this module also logs them
-// ("style:").
+// The tuning is the game's own: StyleMomentsInfo, chunk 0x34A07 of GLOBAL/GLOBALB.BUN, one
+// record per moment. A record also says which kinds of race the moment runs in.
+//
+// The HUD shows the moments that are up each frame (style_take_up). They are logged too,
+// under "style:".
 
-// eStyleMomentType, the record index.
+// eStyleMomentType, also the record's index.
 enum {
 	STYLE_DRIFT = 0,
 	STYLE_CHAINED_DRIFT,
@@ -53,13 +50,12 @@ enum {
 	STYLE_TYPE_COUNT
 };
 
-// LoaderStyleMomentsInfo: reads the records out of GLOBALB.BUN. `lang` (may
-// be NULL) names them for the log. False when the chunk is not there, and
-// then nothing earns points.
+// Reads the records out of GLOBALB.BUN. `lang` (may be NULL) gives them their names. False
+// when the chunk is missing, and then nothing earns points.
 bool style_load(const char* bunPath, const LangTable* lang);
 
-// InitStyle's race kinds, the mask a moment's record is read against.
-// Retail's 0x20 kind (DAT_803FCAA0) is not one the port can tell.
+// The kinds of race, as the bits of a record's mask. Retail has one more, 0x20, which the
+// port can't tell.
 enum {
 	STYLE_KIND_CIRCUIT = 0x01,   // and free roam
 	STYLE_KIND_DRAG    = 0x02,
@@ -69,56 +65,52 @@ enum {
 	STYLE_KIND_URL     = 0x40,
 };
 
-// RacingCar::Init for the player: a fresh accumulator and MiscStyleManager,
-// with the moments race kind `kind` runs. Listens to `player`'s collisions
-// until style_end.
+// Starts a race, or free roam: a fresh score for `player`, with the moments that race kind
+// `kind` (STYLE_KIND_*) runs. Listens to the car's collisions until style_end().
 void style_begin(const CarSim* player, u8 kind);
 void style_end(void);
 
-// What one frame of RacingCar::Update reads off the race and the car.
+// What one frame's update needs to know of the race and the car. +0x offsets are the retail
+// fields each stands for.
 typedef struct {
 	float dt;                  // WorldTimer's frame time
-	int   stage;               // *pCurrentRace; free roam runs at 4
+	int   stage;               // *pCurrentRace; 4 is racing, and free roam runs at 4
 	bool  finished;            // RacingCar::IsFinishedRacing
-	int   gameMode;            // TheRaceParameters +0x14: 0 free roam
-	int   totalCars;           // +0x24.. summed: the player and the field
+	int   gameMode;            // TheRaceParameters +0x14, 0 in free roam
+	int   totalCars;           // the player and the field
 	float raceSec;             // Race +0x14, seconds; below 0 in free roam
 	int   position;            // RacingCar +0x0A, 1 = leading; 0 none
-	// A drift (TheRaceParameters +0x44) and the car's place on DriftManager's
-	// leaderboard (GetLeaderBoardPos, 0 off it), which DetectCleanRun's
-	// LEADLAP reads in place of `position`.
+	// A drift race, and the car's place on its points leaderboard (0 off it), which the
+	// lead-lap test reads in place of `position`.
 	bool  drift;
 	int   boardPos;
 	bool  newLap, newProgress; // RacingCar +0x0D / +0x0E
-	s32   lastLap, bestLap;    // the lap just ended, the best: LapCounter's
-	bool  blinking;            // Car::IsBlinking, the player's
-	// The other cars, for the near misses (CollisionBodyWitness).
+	s32   lastLap, bestLap;    // the lap just ended and the best, in ticks
+	bool  blinking;            // the player's car is blinking (just been reset)
+	// The other racers, for the near misses.
 	const CarSim* const* others;
 	const bool* othersBlinking;
 	int   otherCount;
-	// PORT (#459): the traffic (driver type 3), witnesses for the near
-	// misses as well, and what RegisterCollisionImpulse's TRAFFIC_HIT knows
-	// a traffic car by.
+	// PORT: the traffic, for the near misses and to tell a traffic hit.
 	const CarSim* const* traffic;
 	int   trafficCount;
-	const CarSimWorld* world;  // GetElevation under the car
+	const CarSimWorld* world;  // for the ground height under the car
 	const TrackPaths* paths;   // the SHORTCUT zones
 } StyleFrame;
 
-// One frame: RacingCarStats::Update's burnout, MiscStyleManager::Update,
-// StylePointsAccumulator::Update, then the nitrous refill. Run it after the
-// car has moved and the race has been updated.
+// One frame: runs the detectors and the moments, then tops up the nitrous. Call it after
+// the car has moved and the race has been updated.
 void style_update(CarSim* player, const StyleFrame* f);
 
-// The nitrous press (RacingJoyHandler 0x8021B038): once StartNitrous has
-// opened the bottle, Car::IsBlowOff -- the throttle shut or under 5 mph --
-// gives SPRAYSHOW.
+// Call when the player opens the nitrous. Doing it off the throttle, or almost stopped,
+// earns SPRAYSHOW (retail RacingJoyHandler, 0x8021B038).
 void style_nitrous_pressed(const CarSim* player, float throttle);
 
-// GetRaceStylePoints(false): what has been banked.
+// The player's banked total (retail GetRaceStylePoints).
 float style_points(void);
 
-// eStyleMomentState.
+// eStyleMomentState, a moment's life: ACTIVATING while it builds up, ACTIVE once it counts,
+// then DONE (banked) or ABORTED (lost) for a frame, and back to INACTIVE.
 enum {
 	STYLE_STATE_ACTIVE = 0,
 	STYLE_STATE_ACTIVATING = 1,
@@ -127,9 +119,8 @@ enum {
 	STYLE_STATE_ABORTED = 4,
 };
 
-// One moment StylePointsAccumulator::Update (0x8018E634) puts on the list it
-// hands FEUpdateStylePoints: made, ACTIVE, DONE or ABORTED, and not flagged
-// (a moment Cancel flags goes on the frame after).
+// One moment that is up this frame, for the HUD: ACTIVE, DONE or ABORTED. +0x offsets are
+// StyleMoment's, unless said otherwise.
 typedef struct {
 	int   type;        // StyleMoment +0x0C, eStyleMomentType
 	int   state;       // +0x14
@@ -140,32 +131,24 @@ typedef struct {
 	bool  continuous;  // the record's +0x06
 } StyleUp;
 
-// The last style_update's list, in moment order, copied into `out` (at most
-// `cap`), and emptied: what the HUD takes once a frame. 0 when nothing was up
-// or the list has been taken.
+// Copies the last style_update()'s moments into `out`, at most `cap`, and empties the
+// list. The HUD takes them once a frame. Returns how many.
 int style_take_up(StyleUp* out, int cap);
 
-// ---- The AI racers' own accumulators (#268 E step 5). In a drift retail
-// gives every AI RacingCar a StylePointsAccumulator and MiscStyleManager of
-// its own (UpdateDriftScore under g_tweakAIDriftOpponents, 1 on the disc), so
-// each scores its own drift. style_ai_add makes one for `car` with the
-// moments style_begin's race kind runs, listening to its collisions; it
-// returns the car's slot (1..7), -1 when there is no room or no style_begin.
-// The slots last until style_end. style_ai_update steps that accumulator
-// (call it once a frame, before its DriftManager); style_select makes `slot`
-// (0 the player) the one the calls below read and drive, and returns the one
-// that was.
+// ---- The AI racers' own scores ----------------------------------------------
+// In a drift every AI racer scores its own drift too. style_ai_add() gives `car` a slot
+// (1..7) for the current race kind and listens to its collisions; -1 when there is no room
+// or no style_begin(). Slots last until style_end(). style_ai_update() steps one, once a
+// frame and before its DriftManager. style_select() picks the slot (0 the player) that the
+// calls below read and drive, and returns the one picked before.
 int  style_ai_add(const CarSim* car);
 void style_ai_update(int slot, float dt);
 int  style_select(int slot);
 
-// ---- What DriftManager (drift.c) reads and drives on the selected
-// accumulator, the player's unless style_select picked another. Run it after
-// style_update, as RacingCar::Update runs UpdateDriftScore after the
-// accumulator's Update; the times are that frame's.
+// ---- For DriftManager (drift.c), on the selected slot -----------------------
+// Run it after style_update(); the times are that frame's.
 
-// One moment's fields, by eStyleMomentType. False when the race kind has
-// not made it (StylePointsAccumulator's slot is empty).
+// One moment's fields. style_moment() is false when the race kind doesn't run it.
 typedef struct {
 	int   state;     // StyleMoment +0x14, STYLE_STATE_*
 	float mult;      // +0x1C
@@ -176,26 +159,26 @@ typedef struct {
 } StyleMomentView;
 bool style_moment(int type, StyleMomentView* out);
 
-// StylePointsAccumulator::TriggerMoment, StyleMoment::SetMultiplier,
-// AbortMoment, ClearMultiplier and ForceFinishAll (0x8018E914: every ACTIVE
-// moment banked, every ACTIVATING one dropped).
+// Trigger a moment, set its multiplier, abort it, or put its multiplier back to 1.
+// style_force_finish_all() banks every ACTIVE moment and drops every ACTIVATING one
+// (retail ForceFinishAll, 0x8018E914).
 void style_moment_trigger(int type, float intensity, float value);
 void style_moment_set_mult(int type, float mult);
 void style_moment_abort(int type);
 void style_moment_clear_mult(int type);
 void style_force_finish_all(void);
 
-// A StyleMomentsInfo record's +0x00 (the name's English.bin hash) and +0x08,
-// which the King drift levels (#8..#14) use for their points.
+// A record's name hash (its language file key), and its +0x08 value. That is a hold time,
+// but the King drift levels (records 8..14) keep their points there.
 u32   style_record_name(int type);
-// The name style_load read for the record keyed `hash` in English.bin (the
-// HUD's King drift line), NULL when no record has it.
+// The name of the record keyed `hash`, for the HUD's King drift line. NULL when there is
+// none.
 const char* style_name_for_hash(u32 hash);
 float style_record_value(int type);
 
-// MiscStyleManager's last collision: the seconds since it (99999.9 with none,
-// GetTimeSinceLastCollision), its impulse (+0x40), its type (+0x44: 0 two
-// cars, 3 anything else), whether it was traffic (+0x48), and DirtyCleanRun.
+// The last collision: seconds since it (99999.9 with none), its impulse, its type (0 two
+// cars, 3 anything else, -1 none) and whether it was with traffic. style_dirty_clean_run()
+// spoils the clean section and lap.
 float style_time_since_collision(void);
 float style_last_impulse(void);
 int   style_last_collision_type(void);

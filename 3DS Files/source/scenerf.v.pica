@@ -1,6 +1,6 @@
-; scene.v.pica for the reflective world batches (TASKS.md #296): the wet road,
-; sub-mesh flag 0x40, which eDataRender::Render draws with ps_Model(2) and the
-; reflection view's capture on texture map 1 through texture matrix 0x24 --
+; scene.v.pica for the reflective world batches: the wet road, sub-mesh flag
+; 0x40, which eDataRender::Render draws with ps_Model(2) and the reflection
+; view's capture on texture map 1 through texture matrix 0x24 --
 ; the screen position the vertex projects to.
 ;
 ;   oT0 = (0.5 (x + w), 0.5 (y + w)), w    the capture, projective
@@ -12,7 +12,7 @@
 ; texel there. Texture unit 0 is in projection mode (reflection.c makes the
 ; capture GPU_TEX_PROJECTION) and divides by texcoord0w itself, which rides
 ; in texcoord0's spare third component; every output register is written
-; whole, each component once (scenehl.v.pica says why, #327).
+; whole, each component once (scenehl.v.pica says why).
 ;
 ; The position and the colour are scene.v.pica's, op for op, so a second pass
 ; over a batch drawn with either program lands on the same depths.
@@ -23,18 +23,8 @@
 .fvec mvp[4]
 .fvec shade
 .fvec uvoff
-; posoff - a whole-metre point near the camera, subtracted from the position
-;            before the matrix (TASKS.md #376-#378, #382, #387), which has it
-;            folded in on the CPU; zero for everything but the world's
-;            sections. The PICA200's shader floats have a 16-bit mantissa, and
-;            a section's vertices sit a kilometre out in world space: dp4 over
-;            those cancels its big terms to about a centimetre of depth, and the
-;            rounding moves with the camera, so surfaces a few centimetres
-;            apart -- a decal on the ground, a door over its interior -- took
-;            turns in front frame to frame on the 3DS (the emulator's floats
-;            are 32-bit and never showed it). Whole metres are exact in those
-;            floats, so the subtraction is exact and the dp4 works on small
-;            numbers.
+; posoff - a whole-metre point near the camera, taken off the position to keep
+;          depth precise on the PICA200's 24-bit floats (scene.v.pica has why).
 .fvec posoff
 
 .constf myconst(0.0, 1.0, -1.0, 0.5)
@@ -66,7 +56,7 @@
 	mov outpos, r1
 
 	; The capture's (s w, t w) and w, the register whole and written once
-	; (scenehl.v.pica says why, #327).
+	; (scenehl.v.pica says why).
 	add r2.xy, r1.xy, r1.ww
 	mul r2.xy, half, r2.xy
 	mov r2.z, r1.w
@@ -95,6 +85,6 @@
 	end
 .end
 
-; #352: one of the shared worldsh blob's programs (shaders.h); its
-; main has the file's name so the blob can hold them all.
+; One of the programs in the shared worldsh blob (shaders.h); main has the
+; file's name so the blob can hold them all.
 .entry main_scenerf

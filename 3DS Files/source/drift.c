@@ -6,8 +6,9 @@
 #include <stdio.h>
 #include <string.h>
 
-// The SpeedPS.elf tables (0x8032D8E0..0x8032D97C), by the car class
-// (RidePhysicsInfo::GetCarClass, 0 the fastest).
+// Drift race scoring; drift.h describes how it works.
+// Speeds in m/s to start and to keep up a drift, by car class (0 the fastest).
+// This and the tables below are from SpeedPS.elf, 0x8032D8E0..0x8032D97C.
 static const float kMinStartVel[4]   = { 13.8889f, 12.5f, 11.1111f, 8.33333f };
 static const float kMinSustainVel[4] = { 11.1111f, 9.72222f, 8.33333f, 6.94444f };
 // By the level: the speed under which a level is lost, and over which (less
@@ -21,16 +22,14 @@ static const int kMultPoints[4][4] = {
 	{ 250, 1000, 3000, 8000 },
 	{ 200, 800, 2400, 6400 },
 };
-// SP_KingDriftLevels: the style records whose +0x08 are the King drift levels.
+// The style records whose values are the King drift levels (SP_KingDriftLevels).
 static const int kKingLevels[7] = { 8, 9, 10, 11, 12, 13, 14 };
-// SP_DriftAIHandicapMultiplier, by the race's AI skill (TheRaceParameters
-// +0x78): what an AI racer's drift points are multiplied by.
+// What an AI racer's drift points are multiplied by, by the race's AI skill
+// (SP_DriftAIHandicapMultiplier).
 static const float kAIHandicap[3] = { 1.0f, 1.25f, 1.5f };
 
-// TheDownhillTrackScores (0x8035EA60): the downhill drift tracks (4174..
-// 4179), each with the score a score-only opponent ends on, [car class]
-// [AI skill]. GetDownhillDriftScore (0x8018FFE0) reads it; a track not in it
-// scores 0.
+// The score each score-only opponent ends on for the downhill drift tracks, by
+// [car class][AI skill] (TheDownhillTrackScores, 0x8035EA60).
 static const struct {
 	int track;
 	float score[4][3];
@@ -48,13 +47,14 @@ static const struct {
 	{ 4179, { { 100000, 200000, 300000 }, { 91000, 175000, 260000 },
 	          { 83000, 150000, 220000 }, { 75000, 125000, 180000 } } },
 };
-// BuildLeaderBoard's test: TheRaceParameters (the track) - 0x104E < 6.
+// Downhill tracks are the DOWNHILL_COUNT ids from this one (4174).
 #define DOWNHILL_FIRST 0x104E
 #define DOWNHILL_COUNT 6
-#define DOWNHILL_FAKES 3       // when NumPlayers (r13-0x6144) is 1
-#define DOWNHILL_FAKE_ID 100   // their node's car number, 100 + i
+#define DOWNHILL_FAKES 3       // score-only opponents in a one-player race
+#define DOWNHILL_FAKE_ID 100   // the first one's board id
 
-// The run-time pairs __static_initialization sets (0x80192238..0x801922A8).
+// Dodging traffic: distances (m) and speeds (m/s) between which the bonus is scaled
+// (set at run time by __static_initialization, 0x80192238..0x801922A8).
 #define DODGE_DIST_LO 1.0f
 #define DODGE_DIST_HI 20.0f
 #define DODGE_VEL_LO  2.77777791f
@@ -66,11 +66,10 @@ static const struct {
 #define LEVEL_HOLD_SEC 1.5f      // between level drops; a drop holds the gain off this long
 #define WRONG_WAY_CYCLE 4.0f     // the wrong-way count runs from 3 and starts over
 
-// DriftManager (0x54 bytes), its fields by retail's word index, with the
-// RacingCar fields UpdateDriftScore keeps. The two RealTimer stamps are
-// seconds on the race clock here (< 0 unset, retail's 0 or 0x7FFFFFFF); the
-// frames the port does not step are its pause, which retail's RealTimer runs
-// through.
+// One racer's drift state: retail's DriftManager (0x54 bytes, word indices in brackets)
+// with the RacingCar fields UpdateDriftScore keeps. The *At stamps are seconds on this
+// manager's own clock, < 0 when unset. PORT: retail's RealTimer runs on through a pause;
+// this clock doesn't.
 typedef struct {
 	bool  on;
 	int   id;            // the board's car number: the race_car() index
@@ -78,51 +77,46 @@ typedef struct {
 	bool  human;
 	int   carClass;      // [3]
 	float topSpeed;      // the ride's GetTheoreticalTopSpeed
-	bool  collFlag;      // [6]
+	bool  collFlag;      // [6], the current hit has been dealt with and ends a drift
 	bool  losing;        // [7]
 	bool  tooSlow;       // [8]
 	float bonusZone;     // [9]
 	int   level;         // [10]
 	int   nextPoints;    // [0xB]
-	float levelAt;       // [0xC]
-	float wrongAt;       // [0xD]
-	float wrongShow;     // [0xE]
+	float levelAt;       // [0xC], when a level was last lost
+	float wrongAt;       // [0xD], when going the wrong way began
+	float wrongShow;     // [0xE], the count shown, -1 for none
 	float lapHigh;       // [0xF], the furthest RacingCar +0x14 seen on the ground
 	float intensity;     // [0x10]
 	float handicap;      // [0x11]
 	float dodge;         // [0x12]
 	int   king;          // [0x13]
 	float peakYaw;       // [0x14]
-	float now;
-	// RacingCar's: +0x13C, each lap's points, and +0x190, the score as the
-	// lap began.
+	float now;           // seconds stepped since the race began
+	// Points in each lap, by lap number (RacingCar +0x13C).
 	float lapScore[21];
-	float lapStart;
-	int loggedLap; // the last lap the log line went out for
+	float lapStart;      // score as the lap began (RacingCar +0x190)
+	int loggedLap;       // the last lap the log line went out for
 	bool  finished;
-	u32   nifty;
+	u32   nifty;         // King drift message for the HUD, 0 none
 } DriftMgr;
 
-// Each RacingCar's [0x76], by its race_car() index: [0] the player's, then
-// every AI racer's (UpdateDriftScore under g_tweakAIDriftOpponents).
+// Indexed by race_car() index: [0] the player's, then every AI racer's.
 #define DRIFT_CARS (1 + RACE_MAX_AI)
 static DriftMgr s_mgr[DRIFT_CARS];
-// The manager being worked on.
+// The manager being worked on. Its accumulator must be selected in style.c too; runOn
+// does both.
 static DriftMgr* D = &s_mgr[0];
 
-// DriftManager's static leaderboard (the bList at r13-0x4FF4 over
-// LeaderBoardScoreArray): the nodes in list order, each its car number
-// ([2]), score (+0x10) and whether it is a human's (+0x14). It outlives the
-// race, as retail's does until the next BuildLeaderBoard, so the post-race
-// screens and CalculateIfWon still read it.
+// The leaderboard, in place order. It outlives the race, as retail's does, so the
+// post-race screens can still read it.
 static struct {
 	bool  built;
 	int   count;
 	int   id[DRIFT_BOARD_MAX];
 	float score[DRIFT_BOARD_MAX];
 	bool  player[DRIFT_BOARD_MAX];
-	// BuildLeaderBoard's inputs (drift_board_setup): the track, the race's
-	// AI skill and the score-only opponents' names.
+	// From drift_board_setup.
 	int   track;
 	int   aiSkill;
 	char  fakeName[DOWNHILL_FAKES][24];
@@ -130,6 +124,7 @@ static struct {
 } s;
 
 static void driftLog(const char* fmt, ...)
+// Logs a line, prefixed with the car's id when D is an AI racer's.
 {
 	char b[200];
 	int n = 0;
@@ -143,11 +138,12 @@ static void driftLog(const char* fmt, ...)
 }
 
 static int multPoints(int level) {
-	// (int)(SP_DriftMultPoints[class][level - 1] + 0.5)
+// Points the current drift must pass to go up from `level`; 0 at the top.
 	return level < 5 ? kMultPoints[D->carClass][level - 1] : 0;
 }
 
-// The DRIFT moment of the accumulator style.c has selected (D's).
+// These three read the DRIFT moment of the accumulator selected in style.c, which must
+// be D's.
 static bool drifting(void) {
 	StyleMomentView m;
 	return style_moment(STYLE_DRIFT, &m) && m.state == STYLE_STATE_ACTIVE;
@@ -164,10 +160,12 @@ static float momentBanked(void) {
 }
 
 static DriftMgr* mgrOf(int id) {
+// Car `id`'s manager, or NULL when it has none.
 	return (id >= 0 && id < DRIFT_CARS && s_mgr[id].on) ? &s_mgr[id] : NULL;
 }
 
-// __12DriftManager (0x8018EB10) and Initialize (0x8018EB80).
+// Resets a manager to x1 for a new race (DriftManager's constructor and Initialize,
+// 0x8018EB10 and 0x8018EB80).
 static void mgrInit(DriftMgr* m, int id, int slot, bool human, int carClass, float topSpeed,
 		float handicap) {
 	memset(m, 0, sizeof(*m));
@@ -223,15 +221,15 @@ void drift_end(void) {
 
 bool drift_on(void) { return s_mgr[0].on; }
 
-// DetectStylePoints (0x8018FC60): the King drift levels this drift passes,
-// and the widest angle it has held one way.
+// Notes the King drift levels this drift passes and the widest angle it has held one way
+// (DetectStylePoints, 0x8018FC60).
 static void detectStylePoints(const CarSim* car) {
 	if (drifting()) {
 		if (D->king < 7) {
 			const int rec = kKingLevels[D->king];
 			if (style_record_value(rec) < momentPoints()) {
 				D->king++;
-				// ShowNiftyDriftyMessage: the HUD's, the player's alone.
+				// Only the player sees the message.
 				if (D->human) {
 					D->nifty = style_record_name(rec);
 					driftLog("King level %d (%d points, 0x%08lX)", D->king, (int)momentPoints(),
@@ -250,9 +248,9 @@ static void detectStylePoints(const CarSim* car) {
 	}
 }
 
-// DetectWrongWay (0x8018FAEC): a human's wrong-way cue (Player +0x234), or
-// rolling backwards (+0x43C below 0), which is an AI's only test. After 1 s
-// it counts down from 3 (WrongWay_CountDown) and starts over at 4.
+// Times going the wrong way: a human's wrong-way cue, or rolling backwards, which is an
+// AI's only test. After 1 s it shows a count down from 3, then starts over
+// (DetectWrongWay, 0x8018FAEC).
 static void detectWrongWay(const CarSim* car, const DriftFrame* f) {
 	const bool wrong = (D->human && f->wrongWay) || car->vfwd < 0.0f;
 	D->wrongShow = -1.0f;
@@ -269,10 +267,10 @@ static void detectWrongWay(const CarSim* car, const DriftFrame* f) {
 		D->wrongShow = WRONG_WAY_CYCLE - el;
 }
 
-// CalcDriftIntensity (0x8018F338): (speed / 30 km/h)^2 x |slip|, once the
-// slip passes 5 degrees and the speed the class's start (or, mid-drift, its
-// sustain) speed -- not on the wrong way, and not where the car is behind the
-// furthest it has been round the lap.
+// Rates the slide as (speed / 30 km/h)^2 x |slip|. It needs over 5 degrees of slip and the
+// class's start speed (or, mid-drift, its sustain speed). Nothing on the wrong way, or
+// where the car is behind the furthest it has been round the lap
+// (CalcDriftIntensity, 0x8018F338).
 static float calcDriftIntensity(const CarSim* car, const DriftFrame* f) {
 	float r = 0.0f;
 	// PORT: retail asks Car+0x3C's +0x11C < 1, read here as a wheel down.
@@ -296,9 +294,9 @@ static float calcDriftIntensity(const CarSim* car, const DriftFrame* f) {
 	return r;
 }
 
-// CalcBonusZoneMult (0x8018F4DC): two or more wheels off the road (the
-// eTerrainType ROAD, 1) multiply by how many are off, scaled by the speed up
-// to a quarter of the top speed.
+// Bonus for sliding with two or more wheels off the road (terrain type 1): how many are
+// off, scaled by the speed up to a quarter of the top speed
+// (CalcBonusZoneMult, 0x8018F4DC).
 static float calcBonusZoneMult(const CarSim* car) {
 	int off = 0;
 	for (int i = 0; i < CARPHYS_WHEELS; i++)
@@ -312,10 +310,9 @@ static float calcBonusZoneMult(const CarSim* car) {
 	return (float)off * k;
 }
 
-// CalcDriftMultiplier (0x8018F5AC): the level. Too slow for it (or the
-// wrong way) loses one at once and another every 1.5 s; after a loss, none
-// is gained for 1.5 s; fast enough, a drift worth the level's points gains
-// one, up to x5.
+// Works out the level, x1..x5. Too slow for it (or the wrong way) loses one at once and
+// another every 1.5 s; after a loss, none is gained for 1.5 s. Fast enough, a drift worth
+// the level's points gains one (CalcDriftMultiplier, 0x8018F5AC).
 static int calcDriftMultiplier(const CarSim* car) {
 	const float speed = car->speedAbs;
 	int level = D->level;
@@ -344,9 +341,9 @@ static int calcDriftMultiplier(const CarSim* car) {
 	return level;
 }
 
-// GetCollisionIntensity (0x8018F8CC): the last hit's impulse in the half
-// second after it, once; [6] says whether it was one that ends a drift (a
-// wall or anything not a car, or traffic).
+// The last hit's impulse, returned until the hit is marked as one that ends a drift
+// (collision type 3, or traffic); 0 from half a second after it. Sets collFlag
+// (GetCollisionIntensity, 0x8018F8CC).
 static float getCollisionIntensity(void) {
 	float r = 0.0f;
 	if (style_time_since_collision() >= 0.5f) {
@@ -358,8 +355,8 @@ static float getCollisionIntensity(void) {
 	return r;
 }
 
-// CalcDodgeTrafficMult (0x8018FE98): mid-drift, each traffic car within 20 m
-// adds up to 1, by how near it is and how fast this car goes.
+// Bonus for drifting past traffic: each car within 20 m adds up to 1, by how near it is
+// and how fast this car goes (CalcDodgeTrafficMult, 0x8018FE98).
 static float calcDodgeTrafficMult(const CarSim* car, const DriftFrame* f) {
 	float r = 1.0f;
 	if (!drifting() || !f->traffic)
@@ -381,7 +378,8 @@ static float calcDodgeTrafficMult(const CarSim* car, const DriftFrame* f) {
 	return r;
 }
 
-// DriftManager::Update (0x8018F150).
+// One frame of the drift: rates it, then feeds the DRIFT moment or, on a crash, aborts it
+// (DriftManager::Update, 0x8018F150).
 static void managerUpdate(const CarSim* car, const DriftFrame* f) {
 	detectStylePoints(car);
 	detectWrongWay(car, f);
@@ -400,6 +398,7 @@ static void managerUpdate(const CarSim* car, const DriftFrame* f) {
 			style_moment_trigger(STYLE_DRIFT, score, 0.0f);
 			const float yaw = carsim_yaw(car);
 			if (drifting() && yaw * D->peakYaw < 0.0f && fabsf(yaw) > 0.266667f)
+				// Sliding the other way now, past about 15 degrees: start the peak afresh.
 				D->peakYaw = yaw;
 		}
 	} else {
@@ -417,7 +416,8 @@ static void managerUpdate(const CarSim* car, const DriftFrame* f) {
 	D->level = level;
 }
 
-// RacingCar::UpdateDriftScore (0x802279D4) on D, its accumulator selected.
+// Updates D's manager and keeps each lap's share of the score. D's accumulator must be
+// selected (RacingCar::UpdateDriftScore, 0x802279D4).
 static void scoreUpdate(const CarSim* car, const DriftFrame* f) {
 	D->now += f->dt;
 	managerUpdate(car, f);
@@ -430,6 +430,7 @@ static void scoreUpdate(const CarSim* car, const DriftFrame* f) {
 		}
 	}
 	const float banked = (float)(int)momentBanked();
+	// Until newLap is raised the points go to the lap being driven, maxLap + 1.
 	int idx = f->maxLap;
 	if (!f->newLap && f->maxLap + 1 < f->laps)
 		idx = f->maxLap + 1;
@@ -449,6 +450,7 @@ static void scoreUpdate(const CarSim* car, const DriftFrame* f) {
 	}
 }
 
+// Scores a frame on manager `m`, with its accumulator selected for the duration.
 static void runOn(DriftMgr* m, const CarSim* car, const DriftFrame* f) {
 	DriftMgr* const prevMgr = D;
 	D = m;
@@ -468,13 +470,11 @@ void drift_ai_update(int id, const CarSim* car, const DriftFrame* f) {
 	DriftMgr* const m = id >= 1 ? mgrOf(id) : NULL;
 	if (!m || !car || !f)
 		return;
-	// RacingCar::Update's order: the accumulator's Update, then
-	// UpdateDriftScore.
+	// The accumulator first, then the score, as RacingCar::Update does.
 	style_ai_update(m->slot, f->dt);
 	runOn(m, car, f);
 }
 
-// NotifyPlayerReset (0x8018FC18).
 void drift_player_reset(void) {
 	DriftMgr* const m = mgrOf(0);
 	if (!m)
@@ -490,7 +490,7 @@ void drift_player_reset(void) {
 	D = prevMgr;
 }
 
-// A car's DRIFT moment, banked (+0x2C): its score. 0 with no manager.
+// Reads car `id`'s DRIFT moment; its `banked` is the car's score. False with no manager.
 static bool carMoment(int id, StyleMomentView* out) {
 	const DriftMgr* const m = mgrOf(id);
 	if (!m)
@@ -552,9 +552,9 @@ void drift_board_setup(int track, int aiSkill, const char* const* names, int nam
 	}
 }
 
-// GetDownhillDriftScore (0x8018FFE0): the table's score for the track, the
-// class and the skill, less 5% for the second opponent and 10% for the third
-// (strength 2 x0.95, 3 x0.9).
+// A score-only opponent's points: the table's for the track, class and skill, less 5% for
+// strength 2 and 10% for strength 3; 0 on a track not in it
+// (GetDownhillDriftScore, 0x8018FFE0).
 static float downhillScore(int track, int strength, int carClass, int aiSkill) {
 	float r = 0.0f;
 	for (int i = 0; i < DOWNHILL_COUNT; i++)
@@ -578,16 +578,13 @@ static void boardAdd(int id, float score, bool player) {
 	s.count++;
 }
 
-// BuildLeaderBoard (0x8018EC70), run as the first manager is made: a node
-// per human in driver order on a score of 0, the lowest car class among them
-// kept; then on a downhill track (4174..4179) three score-only opponents,
-// ids 100..102, each named by GetRandomCharacterNames and on the score
-// GetDownhillDriftScore gives it -- the event's AI racers then have no node;
-// anywhere else a node per AI racer on 0. PORT: PickRandomCarsOfSomeSort's
-// car for a score-only opponent is not drawn; nothing shows it.
+// Fills the board: the player on 0, then on a downhill track three score-only opponents
+// (the event's AI racers get no entry), anywhere else every AI racer on 0. PORT: retail
+// also picks a car for each score-only opponent; nothing shows it, so it is left out.
+// (BuildLeaderBoard, 0x8018EC70)
 static void buildLeaderBoard(int cars) {
 	s.count = 0;
-	// The humans: the player, the only one (NumPlayers 1).
+	// The player is the only human.
 	int minClass = 999;
 	boardAdd(0, 0.0f, true);
 	if (s_mgr[0].carClass < minClass)
@@ -609,11 +606,8 @@ static void buildLeaderBoard(int cars) {
 		(unsigned)(s.track - DOWNHILL_FIRST) < DOWNHILL_COUNT ? ", a downhill" : "");
 }
 
-// UpdateLeaderBoard (0x8018F9E8), the end of Race::Update in a drift: each
-// racer's score is its accumulator's DRIFT moment banked (+0x2C) -- a
-// score-only opponent keeps the one it was given -- then bList::Sort with
-// SortScoreList (0x80190084, `b <= a`): the highest first, ties left in the
-// order the list already had.
+// Reads each racer's banked points (a score-only opponent keeps the ones it was given) and
+// sorts highest first, ties staying in the order they had (UpdateLeaderBoard, 0x8018F9E8).
 void drift_board_update(int cars) {
 	if (!s_mgr[0].on)
 		return;
@@ -646,7 +640,6 @@ void drift_board_update(int cars) {
 
 int drift_board_count(void) { return s.built ? s.count : 0; }
 
-// GetLeaderBoardPos (0x8018F9A8): the car's place in the list, from 1; 0 off it.
 int drift_board_pos(int id) {
 	for (int k = 0; s.built && k < s.count; k++)
 		if (s.id[k] == id)

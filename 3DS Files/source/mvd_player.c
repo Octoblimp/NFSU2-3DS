@@ -1,24 +1,18 @@
 /*
- * mvd_player.c -- see mvd_player.h.
+ * mvd_player.c -- hardware H.264 movie playback; see mvd_player.h.
  *
- * The decode sequence is the one known to work on real hardware, not one
- * derived from documentation alone. Two sources agree on it:
+ * The decode sequence follows what is known to work on real hardware:
  *
- *   - 3dbrew's MVD Services page, which records what SKATER (the New 3DS
- *     Internet Browser) does: CalculateWorkBufSize, Initialize, the 0x05 /
- *     0x18 / 0x1B setup commands (all inside libctru's mvdstdInit()), then
- *     SPS and PPS in two separate ProcessNALUnit calls, then the stream; and
- *     on a BUSY from frame rendering, SetConfig + render again.
- *   - Core-2-Extreme's "Video player for 3DS", which ships MVD decoding to
- *     New 3DS owners: 3-byte 00 00 01 start codes, SetConfig before every
- *     feed, the first access unit fed TWICE, and frame arrival detected by
- *     sentinel bytes in the output buffer rather than trusted from the
- *     status code.
+ *   - 3dbrew's MVD Services page, on what the New 3DS browser (SKATER) does:
+ *     initialise, send SPS and PPS in two separate ProcessNALUnit calls, then
+ *     the stream; on BUSY from frame rendering, SetConfig and render again.
+ *   - Core-2-Extreme's "Video player for 3DS": 3-byte 00 00 01 start codes,
+ *     SetConfig before every feed, the first access unit fed TWICE, and a
+ *     frame's arrival detected by sentinel bytes in the output buffer, not by
+ *     the status code.
  *
- * Azahar cannot check any of this: it registers mvd:STD but has no decoder
- * behind it. So everything the hardware says is logged ("[mvd]" lines in
- * sdmc:/nfsu2_debug.txt): the refusal reason when it falls back, the status of
- * the first few feeds, and per-clip timing at close.
+ * No emulator can check any of this, so what the hardware answers is logged
+ * ("[mvd]" lines in sdmc:/nfsu2_debug.txt).
  */
 #include "cacheflush.h"   // the decoder writes what the CPU reads: drop, not store
 #include "mvd_player.h"
@@ -36,6 +30,7 @@ static void mlog(const char *msg) {
     dbglog_line("[mvd] ", msg);
 }
 
+/* The .mvd header. An index of {offset, size} per frame sits at indexOffset. */
 typedef struct __attribute__((packed)) {
     char magic[4];
     u16  version, headerSize;
@@ -46,19 +41,17 @@ typedef struct __attribute__((packed)) {
 } MvdFileHeader;
 _Static_assert(sizeof(MvdFileHeader) == 64, "MvdFileHeader must match tools/fmv_mvd_pack.py");
 
-/* Linear row 0 (the picture's top) lands in tiled row 0, the same layout
- * vp6_display.c writes by hand, so the subtexture below uses the same
- * top=1.0 convention. RGB565 in and out: the decoder's MVD_OUTPUT_BGR565 is
- * the format libctru's own MVD example writes into a GSP_RGB565_OES
- * framebuffer, i.e. red in the top five bits, which is GPU_RGB565. */
+/* Linear row 0 (the picture's top) lands in tiled row 0, as vp6_display.c lays
+ * its textures out, so the subtexture uses the same top=1.0 convention.
+ * MVD_OUTPUT_BGR565 has red in the top five bits, i.e. it is GPU_RGB565. */
 #define MVD_TRANSFER_FLAGS \
     (GX_TRANSFER_FLIP_VERT(0) | GX_TRANSFER_OUT_TILED(1) | GX_TRANSFER_RAW_COPY(0) | \
      GX_TRANSFER_IN_FORMAT(GX_TRANSFER_FMT_RGB565) | GX_TRANSFER_OUT_FORMAT(GX_TRANSFER_FMT_RGB565) | \
      GX_TRANSFER_SCALING(GX_TRANSFER_SCALE_NO))
 
-#define SENTINEL        0x11
+#define SENTINEL        0x11  /* byte planted in the output to spot a new frame */
 #define LOG_FIRST_FEEDS 6
-#define RENDER_SPIN_MAX 4000
+#define RENDER_SPIN_MAX 4000  /* render retries on BUSY before giving up */
 
 static bool is_pow2(u32 v) { return v && !(v & (v - 1)); }
 
@@ -69,15 +62,12 @@ static bool on_emulator(void) {
     return R_SUCCEEDED(svcGetSystemInfo(&v, 0x20000, 0)) && v != 0;
 }
 
-/* Is the decode block there at all? Must be asked before mvdstdInit():
- * libctru's srvGetServiceHandle() BLOCKS until a service registers, so on a
- * console where the MVD sysmodule was never launched, mvdstdInit() would hang
- * the boot forever instead of failing.
+/* Whether the hardware decoder can be used; 'why' gets the reason if not.
  *
- * The emulator check has to come first. Azahar has no H.264 decoder behind
- * its mvd:STD, and its srv does not implement IsServiceRegistered at all: the
- * request is logged as unimplemented and never answered, so the caller hangs
- * right there (seen on the first test run of this code). */
+ * Must be asked before mvdstdInit(): libctru's srvGetServiceHandle() blocks
+ * until a service registers, so without the MVD sysmodule it would hang the
+ * boot. The emulator check comes before the service query, because Azahar never
+ * answers IsServiceRegistered and the call hangs there. */
 static bool hw_present(char *why, size_t n) {
     bool n3ds = false;
     if (R_FAILED(APT_CheckNew3DS(&n3ds)) || !n3ds) {
@@ -105,6 +95,7 @@ static bool hw_present(char *why, size_t n) {
 
 /* ------------------------------------------------------------- sentinels */
 
+/* The first and last bytes of the output's top and bottom rows. */
 static void sentinel_offsets(const MvdPlayer *p, u32 off[4]) {
     u32 row = (u32)p->codedW * 2, total = row * p->codedH;
     off[0] = 0;
@@ -113,8 +104,8 @@ static void sentinel_offsets(const MvdPlayer *p, u32 off[4]) {
     off[3] = total - 1;
 }
 
-/* Written then cleaned out to RAM: a dirty line evicted after the decoder's
- * DMA would otherwise put the sentinel back over a decoded pixel. */
+/* Plants the sentinels and cleans them out to RAM: a dirty line evicted after
+ * the decoder's DMA would put one back over a decoded pixel. */
 static void arm_sentinels(MvdPlayer *p, u8 *out) {
     u32 off[4];
     sentinel_offsets(p, off);
@@ -124,8 +115,8 @@ static void arm_sentinels(MvdPlayer *p, u8 *out) {
         cacheflush_drop(out + (off[i] & ~31u), 32);
 }
 
-/* The decoder writes RAM behind the CPU's back, so drop the cached copies
- * before looking. */
+/* Whether the decoder has written the buffer. It writes RAM behind the CPU's
+ * back, so the cached copies are dropped before looking. */
 static bool sentinels_hit(MvdPlayer *p, u8 *out) {
     u32 off[4];
     sentinel_offsets(p, off);
@@ -139,8 +130,8 @@ static bool sentinels_hit(MvdPlayer *p, u8 *out) {
 
 /* --------------------------------------------------------------- reading */
 
-static long g_filePos;
-
+static long g_filePos;   /* where the file is, to skip needless seeks; -1 unknown */
+/* Reads access unit 'i' into the packet buffer. */
 static bool read_au(MvdPlayer *p, u32 i, u32 *sizeOut) {
     u32 off = p->index[i * 2], size = p->index[i * 2 + 1];
     if (size == 0 || size > p->maxAu)
@@ -155,6 +146,7 @@ static bool read_au(MvdPlayer *p, u32 i, u32 *sizeOut) {
     return true;
 }
 
+/* Reads one parameter set (SPS or PPS) and hands it to the decoder. */
 static bool feed_param_set(MvdPlayer *p, u32 off, u32 size, const char *what) {
     char b[160];
     if (size < 4 || size > p->maxAu || fseek(p->f, (long)off, SEEK_SET) != 0 ||
@@ -173,20 +165,17 @@ static bool feed_param_set(MvdPlayer *p, u32 off, u32 size, const char *what) {
 
 /* ---------------------------------------------------------------- decode */
 
-/* One frame into output slot 's'. 1 = got one, 0 = end of clip, -1 = decoder
- * error.
+/* Decodes one frame into output slot 's'. 1 = got one, 0 = end of clip, -1 =
+ * decoder error.
  *
- * 'skip' is Video player for 3DS's drain flag: once a feed has produced its
- * frame, the next call first asks the renderer for anything still queued
- * before feeding more data. A Baseline stream never queues (no B-frames), so
- * in practice the drain comes back empty, clears the flag, and the loop feeds
- * the next access unit -- but it is the same sequence that is proven on
- * hardware, and it stays correct for a re-encode with reordering.
+ * 'skip' is the drain flag: once a feed has produced its frame, the next call
+ * first asks the renderer for anything still queued before feeding more. A
+ * Baseline stream has no B-frames and never queues, so the drain comes back
+ * empty; it is kept because it is the sequence proven on hardware, and it would
+ * handle a stream with reordering.
  *
- * Each call returns once the frame is in the slot (the sentinels moved) or
- * the decoder failed, and close joins the thread before mvdstdExit(), so no
- * ProcessNALUnit or render request is still open when the work buffer is
- * freed. */
+ * It only returns once the frame is in the slot or the decoder failed, so no
+ * request is still open when close frees the work buffer. */
 static int decode_one(MvdPlayer *p, int s) {
     char b[160];
     u8 *out = p->out[s];
@@ -237,6 +226,7 @@ static int decode_one(MvdPlayer *p, int s) {
             }
         }
 
+        /* Not written by the feed itself: ask for it to be rendered. */
         if (!got) {
             for (int spin = 0; spin < RENDER_SPIN_MAX; spin++) {
                 ret = mvdstdRenderVideoFrame(cfg, false);
@@ -277,13 +267,11 @@ static int decode_one(MvdPlayer *p, int s) {
     return -1;
 }
 
-/* HwVideoSelfTest: a test card through the exact display path the decoder
- * output takes -- the same slots, thread and transfer. Picture-relative
- * corners are red (top-left), green (top-right), blue (bottom-left), white
- * (bottom-right); a yellow bar sweeps left to right; the background ramps red
- * with x and green with y. Anything else on screen -- a mirrored card,
- * swapped red/blue, a band of garbage -- is a fault in the
- * transfer/texture/draw path, independent of the MVD. */
+/* HwVideoSelfTest: draws a test card in place of the decoder's output, to check
+ * the slots, thread, transfer and drawing without the MVD. Corners are red
+ * (top-left), green (top-right), blue (bottom-left) and white (bottom-right); a
+ * yellow bar sweeps left to right; the background ramps red with x and green
+ * with y. */
 static int synth_frame(MvdPlayer *p, int s) {
     if (p->nextAu >= p->frameCount)
         return 0;
@@ -319,9 +307,10 @@ static int synth_frame(MvdPlayer *p, int s) {
 
 /* ----------------------------------------------------------------- slots */
 
+/* A slot goes round these in order; DECODING is the decode thread's alone. */
 enum { SLOT_FREE, SLOT_DECODING, SLOT_READY, SLOT_SHOWN };
 
-/* One frame into a free slot. false = no free slot, or the clip is over. */
+/* Decodes one frame into a free slot. false = no free slot, or the clip is over. */
 static bool produce_one(MvdPlayer *p) {
     int s = -1;
     LightLock_Lock(&p->lock);
@@ -352,9 +341,8 @@ static bool produce_one(MvdPlayer *p) {
 }
 
 /* The decode thread: a frame whenever a slot is free, until the clip ends or
- * close asks it to stop. It blocks in the MVD's IPC most of the time, so the
- * main thread draws while the block decodes -- before #440 each frame's
- * 10-50 ms decode came out of the frame it was shown in. */
+ * close asks it to stop. It mostly blocks in the MVD's IPC, leaving the main
+ * thread to draw. */
 static void decode_thread(void *arg) {
     MvdPlayer *p = (MvdPlayer *)arg;
     for (;;) {
@@ -371,14 +359,14 @@ static void slot_free_locked(MvdPlayer *p, int s) {
         LightSemaphore_Release(&p->freeSlots, 1);
 }
 
-/* Queued, not done: inside a frame citro3d puts the transfer after the
- * commands so far and runs it at C3D_FrameEnd(). So the source slot stays
- * SHOWN until the next advance (after the next C3D_FrameBegin() has waited
- * for it), and close hands every buffer to framepace_free_after_gpu(). */
+/* Copies slot 's' into the texture that is not on screen, and shows that one.
+ * The copy is only queued: citro3d runs it after the commands so far, at
+ * C3D_FrameEnd(). So the slot stays SHOWN until the next advance, and close
+ * hands every buffer to framepace_free_after_gpu(). */
 static void upload(MvdPlayer *p, int s) {
     int t = p->tex_ready ? 1 - p->dispTex : 0;
-    // #481: the copy submits the draws so far itself, unflushed; on the 3DS
-    // a running queue then reads the list before the cache has written it.
+    // The transfer submits the draws so far without flushing them, and on a real
+    // 3DS the GPU could then read a list still in the cache. Flush it here.
     C3D_FrameSplit(GX_CMDLIST_FLUSH);
     C3D_SyncDisplayTransfer((u32 *)p->out[s], GX_BUFFER_DIM(p->codedW, p->codedH),
                             (u32 *)p->tex[t].data, GX_BUFFER_DIM(p->codedW, p->codedH),
@@ -399,12 +387,13 @@ static void stop_thread(MvdPlayer *p) {
     p->thread = NULL;
 }
 
+/* Frees everything and clears p. Safe on a half-opened player. */
 static void release(MvdPlayer *p) {
     stop_thread(p);
     if (p->mvdOpen)
         mvdstdExit();
-    /* A transfer queued this frame may still read a slot and write a
-     * texture: the memory goes back once the GPU is past it (#439). */
+    /* A transfer queued this frame may still use these: they are freed once
+     * the GPU is past it. */
     for (int i = 0; i < 2; i++) {
         framepace_free_after_gpu(p->tex[i].data);
         p->tex[i].data = NULL;
@@ -419,9 +408,9 @@ static void release(MvdPlayer *p) {
 }
 
 static bool start_thread(MvdPlayer *p) {
-    /* Core 2, as the VP6 decoder before it and the world loader after: the
-     * audio stream thread there is above it. One step below the main thread,
-     * for when core 2 is refused and it shares the game's core. */
+    /* Core 2, below the audio stream thread that shares it. One step under the
+     * main thread's priority, for when core 2 is refused and it has to run on
+     * the game's core. */
     s32 prio = 0x30;
     svcGetThreadPriority(&prio, CUR_THREAD_HANDLE);
     prio += 1;
@@ -492,11 +481,9 @@ bool mvd_player_open(MvdPlayer *p, const char *path, bool selfTest) {
         return false;
     }
 
-    /* +64: the decoder is handed an exact size, but nothing promises it never
-     * reads a word past it. The output slots are not cleared: the decoder or
-     * the test card fills each whole before it is shown. Their cache lines
-     * are cleaned, so nothing a previous owner left dirty is written back
-     * over a decoded frame. */
+    /* +64 in case the decoder reads a little past the size it is given. The
+     * output slots are not cleared, only their cache lines cleaned, so nothing
+     * a previous owner left dirty lands on a decoded frame. */
     u32 outBytes = (u32)p->codedW * p->codedH * 2;
     u32 packetBytes = (p->maxAu + 64 + 0xFFF) & ~0xFFFu;
     p->packet = (u8 *)linearMemAlign(packetBytes, 0x80);
@@ -523,6 +510,7 @@ bool mvd_player_open(MvdPlayer *p, const char *path, bool selfTest) {
         p->image[i].tex = &p->tex[i];
         p->image[i].subtex = &p->subtex;
     }
+    /* The picture's place in the texture (t runs up from the bottom). */
     p->subtex.width  = p->picW;
     p->subtex.height = p->picH;
     p->subtex.left   = (float)p->picX / p->codedW;
@@ -535,12 +523,9 @@ bool mvd_player_open(MvdPlayer *p, const char *path, bool selfTest) {
                  path, (unsigned long)p->frameCount, p->fps, p->picW, p->picH, p->codedW, p->codedH);
         mlog(b);
     } else {
-        /* Work buffer: the size SKATER (the system browser) runs every video
-         * with -- libctru's MVD_DEFAULT_WORKBUF_SIZE, ~9 MB. The libctru this
-         * builds against has no CalculateWorkBufSize wrapper, and a level-2.1
-         * 512x256 stream needs far less, so the fixed size is a safe ceiling.
-         * mvdstdInit() allocates it from linear memory and mvdstdExit() frees
-         * it, so it is only held while a clip plays. */
+        /* The size the system browser uses for every video (~9 MB), more than
+         * these small clips need. libctru allocates it from linear memory and
+         * mvdstdExit() frees it, so it is only held while a clip plays. */
         u32 work = MVD_DEFAULT_WORKBUF_SIZE;
         Result rc = mvdstdInit(MVDMODE_VIDEOPROCESSING, MVD_INPUT_H264, MVD_OUTPUT_BGR565, work, NULL);
         snprintf(b, sizeof(b),
@@ -568,9 +553,9 @@ bool mvd_player_open(MvdPlayer *p, const char *path, bool selfTest) {
         p->first = true;
     }
 
-    /* The first picture now, on this thread, so a decoder that accepts
-     * everything but draws nothing (an emulator's stub, a firmware surprise)
-     * is caught here and the caller can still play the .vp6 from the top. */
+    /* Decode the first picture now, on this thread: a decoder that accepts
+     * everything but draws nothing is caught here, while the caller can still
+     * play the .vp6 from the top. */
     if (!produce_one(p)) {
         snprintf(b, sizeof(b), "%s: no first picture (%s) -- falling back", path,
                  p->failed ? "decoder error" : "empty clip");
@@ -604,6 +589,7 @@ bool mvd_player_advance(MvdPlayer *p, unsigned count) {
             ;
     }
 
+    /* Pick the newest decoded frame that is due; the older ones go back. */
     int show = -1;
     bool more;
     LightLock_Lock(&p->lock);
@@ -621,6 +607,7 @@ bool mvd_player_advance(MvdPlayer *p, unsigned count) {
                 slot_free_locked(p, i);   /* passed over: never transferred */
                 p->statDropped++;
             }
+    /* The clip goes on while the decoder runs or a decoded frame is waiting. */
     more = !p->ended;
     for (int i = 0; i < MVD_SLOTS && !more; i++)
         more = p->slotState[i] == SLOT_READY;

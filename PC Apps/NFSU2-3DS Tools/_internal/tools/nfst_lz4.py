@@ -1,9 +1,8 @@
-"""WORLD.NFST's LZ4 wrapper (TASKS.md #270), shared by the tools that write
-and read it.
+"""WORLD.NFST's LZ4 wrapper, shared by the tools that write and read it.
 
 topo_pack.py writes the topology as LZ4-HC blocks so the world load reads
-about 64% of it off the card (7.1 -> 4.5 MB for L4RA); topology.c's TopoIn
-decodes it block by block as it reads, with no whole-file buffer.
+about 64% of it off the card; topology.c's TopoIn decodes it block by block as
+it reads, with no whole-file buffer.
 
     +0x00 u32 'NFTL', +0x04 u32 version (1), +0x08 u32 raw size,
     +0x0c u32 raw block size, then a u32 stored size per block (equal to
@@ -23,6 +22,7 @@ BLOCK = 256 * 1024
 
 
 def wrap(raw, block=BLOCK):
+    """Compresses `raw` into an NFTL file, storing blocks that do not shrink as is."""
     sizes, blocks = [], []
     for i in range(0, len(raw), block):
         b = raw[i:i + block]
@@ -36,6 +36,7 @@ def wrap(raw, block=BLOCK):
 
 
 def unwrap(blob):
+    """The raw bytes of an NFTL file, checked against its header."""
     if blob[:4] != MAGIC:
         return blob
     version, raw_size, block = struct.unpack_from("<III", blob, 4)
@@ -59,5 +60,6 @@ def unwrap(blob):
 
 
 def read(path):
+    """Reads a WORLD.NFST, wrapped or not."""
     with open(path, "rb") as f:
         return unwrap(f.read())

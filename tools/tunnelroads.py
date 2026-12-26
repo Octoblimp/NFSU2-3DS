@@ -1,5 +1,5 @@
-# DbgSpawn points that drive into a tunnel or under an overpass, for testing
-# SFXCTL_Tunnel and CARSFX_DriveBy (carsfx.c, TASKS.md #298).
+# Finds DbgSpawn points that drive into a tunnel or under an overpass, for
+# testing SFXCTL_Tunnel and CARSFX_DriveBy (carsfx.c).
 #
 # For each TrackPathZone of type 5 / 6 / 7 (TPZ_TUNNEL, TPZ_OVERPASS,
 # TPZ_OVERPASS_SMALL) in PathsFreeRoam.bin, finds the free-roam routes
@@ -30,6 +30,7 @@ def chunks(buf, off, end):
 
 
 def zones():
+    """The tunnel and overpass zones, as (type, entry Z, polygon)."""
     d = open(ROOT + "/PathsFreeRoam.bin", "rb").read()
     for t, o, s in chunks(d, 0, len(d)):
         if t == 0x80034147:
@@ -53,6 +54,7 @@ def zones():
 
 
 def routes():
+    """Every free-roam route, as a list of (x, y, z, forward x, forward y)."""
     d = open(ROOT + "/RoutesFreeRoam.bin", "rb").read()
     rs = []
     off = 0
@@ -81,6 +83,7 @@ def routes():
 
 
 def inside(poly, x, y):
+    """Point in polygon, by crossings."""
     c = False
     j = len(poly) - 1
     for i in range(len(poly)):

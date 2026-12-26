@@ -42,6 +42,7 @@ VERSION = 1
 
 
 def _unpack_d3dcolor(color):
+    """D3DCOLOR (0xAARRGGBB) as r, g, b, a floats, 0..1."""
     a = (color >> 24) & 0xFF
     r = (color >> 16) & 0xFF
     g = (color >> 8) & 0xFF
@@ -50,6 +51,8 @@ def _unpack_d3dcolor(color):
 
 
 def pack_scene(data):
+    """Pack every mesh of a geometry file into one .nfsm.
+    Returns (file bytes, meshes packed, meshes skipped)."""
     meshes = find_mesh_objects(data)
     entries = []
     vertex_pool = bytearray()

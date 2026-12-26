@@ -1,5 +1,5 @@
-// See rvm.h. The SPEED2.EXE functions named here are in
-// tools/re/wip501/NOTES.md, with the GameCube's (Speed.elf) beside them.
+// The rear-view mirror; see rvm.h. The SPEED2.EXE functions named here are in
+// tools/re/wip501/NOTES.md, with their GameCube counterparts.
 #include "rvm.h"
 
 #include <math.h>
@@ -10,18 +10,17 @@
 #include "model3d.h"
 #include "shaders.h"
 
-// The target: the PC's 256x256 at the 3:1 the screen shows it at (240x80 of
-// 640x480), so no line of it is drawn only to be dropped.
+// The target. Retail's is 256x256 but shown at 3:1, so the lines that would be
+// dropped are not drawn.
 #define RVM_TEX_W  256
 #define RVM_TEX_H  64
-// RearViewMirrorCameraMover::Update (0x44ba80): bAngle 20000, near 0.75 and
-// far 192 (0x7870d4 / 0x7870d8). FUN_005c7ec0 makes a square target's
-// frustum square.
+// The camera, as retail's (RearViewMirrorCameraMover::Update 0x44ba80). The angle
+// is in 1/65536 turns, the distances in metres.
 #define RVM_FOV_U16 20000
 #define RVM_NEAR    0.75f
 #define RVM_FAR     192.0f
-// FUN_005cbf40's quad, x 200..440 and y 15..95 of 640x480, on the 400x240
-// top screen.
+// Where the mirror sits: retail's 200..440 by 15..95 of 640x480, scaled to the
+// 400x240 top screen (FUN_005cbf40).
 #define RVM_X0 (200.0f * 400.0f / 640.0f)
 #define RVM_X1 (440.0f * 400.0f / 640.0f)
 #define RVM_Y0 (15.0f * 240.0f / 480.0f)
@@ -37,7 +36,7 @@ struct Rvm {
 	C3D_RenderTarget* target;
 	shaderProgram_s   prog;
 	bool              progInit;
-	int               uMap[3];
+	int               uMap[3];   // the post shader's UV map per texture unit
 	RvmVert*          quads;   // [0..3] the clear, [4..7] the mirror
 	void            (*log)(const char*);
 };
@@ -64,8 +63,8 @@ void rvm_destroy(Rvm* r) {
 	free(r);
 }
 
-// Screen (400x240, y down) to the top target's clip space: Mtx_OrthoTilt's
-// map, as citro2d projects the top screen (smear.c's toClip).
+// Screen (400x240, y down) to the top target's clip space, which is rotated: the
+// same mapping as Mtx_OrthoTilt, which citro2d uses.
 static void toClip(float sx, float sy, float* cx, float* cy) {
 	*cx = 1.0f - sy / 120.0f;
 	*cy = 1.0f - sx / 200.0f;
@@ -115,8 +114,8 @@ Rvm* rvm_create(void (*log)(const char*)) {
 		{ -1.0f, -1.0f, 0, 0 }, { 1.0f, -1.0f, 0, 0 }, { -1.0f, 1.0f, 0, 0 }, { 1.0f, 1.0f, 0, 0 },
 	};
 	memcpy(r->quads, kClear, sizeof(kClear));
-	// The mirror, strip order (l,t) (r,t) (l,b) (r,b). FUN_005cbf40's UVs put
-	// u = 1 at the left: the view mirrored, as a mirror shows it.
+	// The mirror, as a strip: (l,t) (r,t) (l,b) (r,b). u = 1 at the left flips the
+	// view, as a mirror shows it.
 	const float sx[2] = { RVM_X0, RVM_X1 }, sy[2] = { RVM_Y0, RVM_Y1 };
 	for (int k = 0; k < 4; k++) {
 		const int ix = k & 1, iy = k >> 1;
@@ -134,7 +133,7 @@ Rvm* rvm_create(void (*log)(const char*)) {
 	return r;
 }
 
-// The program and the quads bound, every unit's map the quad's own UVs.
+// Binds the post shader and the quads, every texture unit on the quad's own UVs.
 static void bindQuads(Rvm* r) {
 	C3D_BindProgram(&r->prog);
 	C3D_AttrInfo* ai = C3D_GetAttrInfo();
@@ -153,9 +152,8 @@ static void bindQuads(Rvm* r) {
 
 void rvm_begin(Rvm* r, const float eye[3], const float fwd[3], const float up[3],
 		C3D_Mtx* vp, CarNeonView* view) {
-	// FUN_005caad0's clear, 0xff000000 with Z: drawn, as envmap.c's envClear()
-	// is and for its reason (#307) -- black, at depth 0, the far end the
-	// world's GPU_GREATER tests against (C3D_DepthMap's zero scale).
+	// Clear by drawing a quad, as envmap.c's envClear() does: black, and depth 0
+	// (the zero DepthMap scale), the far end for the world's GPU_GREATER test.
 	C3D_FrameDrawOn(r->target);
 	bindQuads(r);
 	C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_ONE, GPU_ZERO, GPU_ONE, GPU_ZERO);
@@ -183,8 +181,8 @@ void rvm_begin(Rvm* r, const float eye[3], const float fwd[3], const float up[3]
 		FVec3_New(up[0], up[1], up[2]), false);
 	Mtx_Multiply(vp, &proj, &look);
 
-	// carlights.c's view: its screen test is +-200 x +-120 "pixels", which
-	// here is the frustum's edge.
+	// The same camera for carlights.c. Its screen test is +-200 by +-120 "pixels",
+	// so scale the frustum's edge to that.
 	float rt[3] = { fwd[1] * up[2] - fwd[2] * up[1], fwd[2] * up[0] - fwd[0] * up[2],
 	                fwd[0] * up[1] - fwd[1] * up[0] };
 	const float rl = sqrtf(rt[0] * rt[0] + rt[1] * rt[1] + rt[2] * rt[2]);
@@ -208,7 +206,7 @@ void rvm_draw(Rvm* r, const C3D_Tex* frame, const C3D_Tex* mask) {
 		return;
 	bindQuads(r);
 	C3D_DepthTest(false, GPU_ALWAYS, GPU_WRITE_COLOR);
-	// The screen keeps its alpha.
+	// Leaves the screen's alpha alone.
 	C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_SRC_ALPHA, GPU_ONE_MINUS_SRC_ALPHA,
 		GPU_ZERO, GPU_ONE);
 	C3D_ProcTexBind(0, NULL);
@@ -216,9 +214,8 @@ void rvm_draw(Rvm* r, const C3D_Tex* frame, const C3D_Tex* mask) {
 	C3D_TexEnv* env = C3D_GetTexEnv(0);
 	C3D_TexEnvInit(env);
 	if (frame && mask) {
-		// RVM blended over the capture (SRCALPHA / INVSRCALPHA, black): the
-		// view times 1 - RVM's alpha; then RVM_MASK's alpha written over the
-		// capture's, which the screen quad blends with.
+		// The view darkened by RVM (times 1 - its alpha), with RVM_MASK's alpha
+		// as the quad's: retail's two blends in one stage.
 		C3D_TexBind(1, (C3D_Tex*)frame);
 		C3D_TexBind(2, (C3D_Tex*)mask);
 		C3D_TexEnvSrc(env, C3D_RGB, GPU_TEXTURE0, GPU_TEXTURE1, GPU_PRIMARY_COLOR);
@@ -227,6 +224,7 @@ void rvm_draw(Rvm* r, const C3D_Tex* frame, const C3D_Tex* mask) {
 		C3D_TexEnvFunc(env, C3D_RGB, GPU_MODULATE);
 		C3D_TexEnvSrc(env, C3D_Alpha, GPU_TEXTURE2, GPU_PRIMARY_COLOR, GPU_PRIMARY_COLOR);
 		C3D_TexEnvFunc(env, C3D_Alpha, GPU_REPLACE);
+		// No textures: the view as an opaque rectangle.
 	} else {
 		C3D_TexEnvSrc(env, C3D_RGB, GPU_TEXTURE0, GPU_PRIMARY_COLOR, GPU_PRIMARY_COLOR);
 		C3D_TexEnvFunc(env, C3D_RGB, GPU_REPLACE);

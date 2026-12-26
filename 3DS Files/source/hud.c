@@ -1,3 +1,9 @@
+// The in-game HUD. See hud.h for what it draws and which retail classes it follows.
+// The file goes: widget tables and loading, the scripts' keyframes, style pop-ups,
+// the drag package, the drift package, hud_draw(), then the bottom screen's stats.
+//
+// The port doesn't run .fng scripts, so the animations are keyframes decoded out of
+// the .fng files by hand and played with scriptTrack().
 #include "hud.h"
 
 #include <math.h>
@@ -33,32 +39,22 @@
 // x = 0 lands 160 px in (engage.c's egScreenX).
 #define HUD_LEFT_X   (320.0f * HUD_SCALE)
 
-// The unit label is authored at 14pt x 0.75, which is 5 px at this scale.
-// Lifted to a legible floor exactly as the menus' MENU_MIN_TEXT_PX does, and
-// for the same reason: a port accommodation for a quarter of the canvas's
-// pixels, not engine behaviour. Strings already above it are untouched.
+// PORT: the unit label comes out 5 px tall at this scale, so small text is lifted to
+// a legible floor, as the menus' MENU_MIN_TEXT_PX does.
 #define HUD_MIN_TEXT_PX 9.0f
 
-// PORT (#334, the user 2026-11-02: "Make the green text such as 'Bank reward
-// for magazine' or wtv bigger since the 3DS has a smaller screen. But still
-// keep it centered, and don't make it too big."): the HUD's green pop-up
-// notices (all three are 202,244,138 in HUD_SingleRace.fng), each drawn this
-// much over retail's size at the cluster's half scale, about its own authored
-// anchor so a centred one stays centred. Retail authors them at different
-// sizes -- the reward line ends at 0.65 of its widget, the Outrun line at
-// 0.82, the style moment at its full size -- so each has its own factor,
-// chosen on Azahar to read at 400 x 240 without crowding the street.
+// PORT: the green pop-up notices are drawn this much bigger than retail, which is
+// too small to read at half scale. They grow about their own anchor, so a centred
+// one stays centred. Retail authors them at different sizes, hence a factor each.
 #define HUD_NOTICE_CASH   2.0f   // Cash_Reward, "Bank Reward for Magazine: N"
 #define HUD_NOTICE_OUTRUN 1.2f   // Out_Run_Message, "You have the Lead!"
 #define HUD_NOTICE_STUNT  1.3f   // CunningStuntSpread's name and points
-#define HUD_NOTICE_SPLIT  1.6f   // SplitTimeText, "-1.94" (#502; #334's green lines)
-// DbgHudNoticeScale=<f> blends them for an A/B: 0 = retail's sizes, 1 = the
-// port's (the default).
+#define HUD_NOTICE_SPLIT  1.6f   // SplitTimeText, "-1.94"
+// DbgHudNoticeScale=<f>: 0 = retail's sizes, 1 = the port's (the default).
 float g_hudNoticeScale = 1.0f;
 #define HUD_NOTICE(k) (1.0f + ((k) - 1.0f) * g_hudNoticeScale)
 
-// Tachometer::Update's speed factors (0x80326338 / 0x8032633C), m/s to the
-// displayed unit, picked by Player::IsHudKPH (0x80215798).
+// m/s to the displayed unit (0x80326338 / 0x8032633C).
 #define HUD_MS_TO_KPH 3.6f
 #define HUD_MS_TO_MPH 2.237f
 
@@ -66,17 +62,16 @@ float g_hudNoticeScale = 1.0f;
 // 235 degrees, so a car's needle travels limiter / plate-top of that.
 #define HUD_PLATE_SWEEP_DEG 235.0f
 
-// Tachometer::Update's gear colours, 0xAARRGGBB: grey with the clutch home
-// (CarState+0x418, DriveTrain+0x44 == 3), orange while it is out mid-shift.
-// PerfectShiftSplit, the share of the perfect-shift range before the optimal
-// revs where Tachometer::Update lights Shift_light (#500).
+// How much of the perfect-shift range before the optimal revs the shift light
+// covers (retail PerfectShiftSplit).
 #define HUD_PERFECT_SHIFT_SPLIT 0.95f
+// The gear letter's colours, 0xAARRGGBB: grey with the clutch home, orange while it
+// is out mid-shift.
 #define HUD_GEAR_ENGAGED 0xFFC3C3C3u
 #define HUD_GEAR_SHIFTING 0xFFFF8040u
 
-// TurboMeter::CalcNeedleAngle (0x80109AC8) with Update's one-screen pair
-// (0x8032637C / 0x80326380): boost -1..1 across -14..222 degrees, past 360
-// taken back a turn, and a negative angle as 360 less it.
+// The turbo dial's angle: boost -1..1 across -14..222 degrees (retail
+// TurboMeter::CalcNeedleAngle, 0x80109AC8).
 static float turboNeedleAngle(float boost) {
 	const float a0 = -14.0f, a1 = 222.0f;
 	float v = (a1 - a0) * ((boost + 1.0f) * 0.5f) + a0;
@@ -85,33 +80,30 @@ static float turboNeedleAngle(float boost) {
 	return 0.0f <= v ? v : 360.0f - v;
 }
 
-// NitrousGauge::Update's one-player path (Speed.elf 0x8010D324, SPEED2.EXE
-// 0x4C7B20): NOS_Mask turns to -28 - (152 - 152 * nos) degrees (0x80326744,
-// 0x80326740), so a full bottle leaves 28 degrees of its half disc past the
-// arc's N2O end and an empty one has turned it off the arc entirely.
+// The nitrous arc is cut to length by a half-disc mask turned to
+// -28 - (152 - 152 * nos) degrees: a full bottle leaves the arc showing, an empty
+// one has turned the mask off it entirely (NitrousGauge::Update, 0x8010D324).
 #define HUD_NOS_MASK_SWEEP 152.0f
 #define HUD_NOS_MASK_FULL  (-28.0f)
-// NOSMaskClip (0x8046E9D4 = 0xAA000080): psNOSGaugeAlphaMask's TEV keeps a
-// gamebreaker texel where TACH_NOS's red is above this.
+// The arc's art shows only where its red is above this (NOSMaskClip, 0x8046E9D4).
 #define HUD_NOS_CLIP 0xAA
-// The gamebreaker's colours, FEngSetColor from the constructor's +0x2C (a
-// bottle up to full) and +0x30 (the overfill): SPEED2.EXE 0x4F6BCF / 0x4F6BD6.
-// The GameCube reads the same pair from TweakRegulalNOSColour.
+// The arc's colours, 0xAARRGGBB: a bottle up to full, and the overfill
+// (SPEED2.EXE 0x4F6BCF / 0x4F6BD6).
 #define HUD_NOS_COLOUR      0x96005A7Du
 #define HUD_NOS_COLOUR_OVER 0x9600B4FAu
 
+// Every widget of the free-roam / single-race HUD. kWidgetName has their .fng names.
 typedef enum {
 	// Images first: their index is also their texture slot.
 	HE_FILL, HE_REDLINE, HE_PLATE, HE_NEEDLE,
 	HE_NOS_FILL, HE_NOS_LINE, HE_NOS_GB, HE_NOS_MASK, HE_SHIFT,
-	// TurboMeter's six (__10TurboMeterPCci 0x801098B0), up only for a car
-	// with a turbo (SetTurboVisibility); the dial is its needle.
+	// TurboMeter's six, up only for a car with a turbo; the dial is its needle.
 	HE_TURBO_FILL, HE_TURBO_LINES, HE_TURBO_DIAL, HE_TURBO_RED1, HE_TURBO_RED2,
 	HE_TURBO_BACKING,
 	HE_LAP_BACKING, HE_TIME_BACKING,
-	// WrongWIndi's image, driven by its own scripts rather than by isRaceElem.
+	// WrongWIndi's image, animated by wrongWayUpdate().
 	HE_WRONG_WAY,
-	// GetAwayMeter's three (#268 H step 2), drawn while HudFrame.ga.on.
+	// The Outrun meter's three (GetAwayMeter), drawn while HudFrame.ga.on.
 	HE_GA_BACKING, HE_GA_LINES, HE_GA_BAR,
 	HE_IMAGES,
 	HE_SPEED = HE_IMAGES, HE_UNITS, HE_GEAR,
@@ -121,43 +113,40 @@ typedef enum {
 	HE_RACE_OVER_BACKING,
 	// CunningStuntSpread's two strings, free roam and races alike.
 	HE_SP_TYPE, HE_SP_POINT,
-	// ShowcaseRewardIndicator's one string, a photo shoot's pay (#268 B).
+	// ShowcaseRewardIndicator's one string, a photo shoot's pay.
 	HE_CASH_REWARD,
-	// GetAwayMeter's strings: the lead, its unit and Out_Run_Message.
+	// The Outrun's strings: the lead, its unit and Out_Run_Message.
 	HE_GA_NUMBER, HE_GA_TEXT, HE_OUTRUN_MSG,
-	// SplitTime's string (#502, __9SplitTimePCci 0x8010A62C).
+	// The split time.
 	HE_SPLIT_TEXT,
 	HE_COUNT
 } HudElem;
 
-// The race widgets, drawn only while a race is on.
+// The race widgets, drawn only while a race is on. This and the tests below sort the
+// widgets by which HudFrame switch shows them.
 static bool isRaceElem(int e) {
 	return e == HE_LAP_BACKING || e == HE_TIME_BACKING ||
 		(e >= HE_LAP_TEXT && e <= HE_RACE_OVER_BACKING);
 }
 
-// CunningStuntSpread's (feature mask 0x20000, the Player page's Score row).
+// The style moment's (the Score row).
 static bool isStuntElem(int e) {
 	return e == HE_SP_TYPE || e == HE_SP_POINT;
 }
 
-// LapCounter's widgets (feature mask 0x508): the two backings and every
-// string from the lap label to the lap title's time.
+// The lap box: the two backings and every string from the lap label to the lap
+// title's time (the Lap Info row).
 static bool isLapElem(int e) {
 	return e == HE_LAP_BACKING || e == HE_TIME_BACKING ||
 		(e >= HE_LAP_TEXT && e <= HE_LAP_TITLE_TIME);
 }
 
-// The Tachometer's and TurboMeter's widgets (feature mask 0x10000060) and
-// NitrousGauge's (0x00040000 in the mask's high word, which DetermineGauges
-// sets only on its Gauges-on path).
+// The tach's, turbo's and nitrous gauge's (the Gauges row).
 static bool isGaugeElem(int e) {
 	return e < HE_LAP_BACKING || (e >= HE_SPEED && e <= HE_GEAR);
 }
 
-// NitrousGauge's four. DetermineGauges (0x802160E8) adds their 0x40000 only
-// while the car's bottle (CarState +0x424) holds any nitrous, so a car with
-// none fitted shows no N2O arc at all, backing included.
+// The nitrous arc's four. A car with no bottle shows none of them, backing included.
 static bool isNosElem(int e) {
 	return e >= HE_NOS_FILL && e <= HE_NOS_MASK;
 }
@@ -166,26 +155,25 @@ static bool isTurboElem(int e) {
 	return e >= HE_TURBO_FILL && e <= HE_TURBO_BACKING;
 }
 
-// The ones retail authors at the canvas's centre line. The cluster's corner
-// mapping (hud.h) would push them 40 px right of the screen's middle, so
-// these map canvas x = 0 to the top screen's centre instead -- the same
-// half scale, a port accommodation for the narrower screen.
+// PORT: the widgets authored on the canvas's centre line. The cluster's corner
+// mapping (hud.h) would push them 40 px right of the screen's middle, so these map
+// canvas x = 0 to the screen's centre instead.
 static bool isCentred(int e) {
 	return e == HE_LAP_TITLE || e == HE_LAP_TITLE_TIME || e == HE_COUNTDOWN ||
 		e == HE_RACE_OVER || e == HE_RACE_OVER_BACKING || e == HE_WRONG_WAY ||
 		e == HE_CASH_REWARD || e == HE_OUTRUN_MSG || e == HE_SPLIT_TEXT;
 }
 
-// GetAwayMeter's, authored on the canvas's top-left: mapped from that corner,
-// as the Engage widget is (engage.c), so the meter sits where retail has it.
+// The Outrun meter's, authored at the canvas's top-left and mapped from that corner,
+// as the Engage widget is (engage.c).
 static bool isGetawayMeter(int e) {
 	return e == HE_GA_BACKING || e == HE_GA_LINES || e == HE_GA_BAR ||
 		e == HE_GA_NUMBER || e == HE_GA_TEXT;
 }
 
-// The names the constructors hand FEHashUpper, which is the uppercase-folding
-// bStringHash presetcar_hash() already implements -- the .fng's object hashes
-// match them exactly. NULL where the constructor registers a literal hash.
+// The widgets' names in the .fng, found by their hash (presetcar_hash is the same as
+// retail's FEHashUpper). The offsets are the fields of the retail class holding each
+// one. NULL: retail uses a literal hash, HUD_COUNTDOWN_HASH.
 static const char* const kWidgetName[HE_COUNT] = {
 	"tach_fill",               // Tachometer +0x80
 	"Redline",                 // +0x7C
@@ -232,9 +220,8 @@ static const char* const kWidgetName[HE_COUNT] = {
 };
 #define HUD_COUNTDOWN_HASH 0x2DA220AAu
 
-// ---- CunningStuntSpread (TASKS.md #311) -------------------------------------
-// The constructor's colours (+0x60 / +0x68), 0xAARRGGBB: a moment's points
-// and name in green, an aborted or negative one in red.
+// ---- style moment pop-ups (retail CunningStuntSpread) ------------------------
+// 0xAARRGGBB: a moment's points and name in green, an aborted or negative one in red.
 #define HUD_SP_GREEN 0xFFCAF48Au
 #define HUD_SP_RED   0xFFCF3030u
 // DrawStunt shows this moment's points whole, never divided by its multiplier.
@@ -243,9 +230,9 @@ static const char* const kWidgetName[HE_COUNT] = {
 // drawn or updated (0x80326E00), or sooner with others queued (0x80326DFC).
 #define HUD_SP_HOLD_ONE  1.0f
 #define HUD_SP_HOLD_MANY 0.5f
-// PORT: retail's list is a bList with no bound; a moment type has one node at
-// a time and each goes within a second of its last update, so this is never
-// reached on retail's moments. A new one past it is dropped.
+// PORT: retail's list has no bound. A moment type has one node at a time and each goes
+// within a second of its last update, so this is not reached; a new one past it is
+// dropped.
 #define HUD_SP_MAX 16
 // The moment state DrawStunt parks a node in once its fadeout has started.
 #define HUD_SP_STATE_FADING 5
@@ -253,7 +240,7 @@ static const char* const kWidgetName[HE_COUNT] = {
 // The scripts DrawStunt plays on the two strings, by FEngSetScript name.
 enum { SP_SCRIPT_NONE, SP_SCRIPT_ANIMATE, SP_SCRIPT_FADEOUT, SP_SCRIPT_FADEOUT_CRASH };
 
-// One CunningStunt (0x2C bytes; the comments are its word index).
+// One queued style moment (retail CunningStunt, 0x2C bytes; [n] is its word index).
 typedef struct {
 	bool continuous;   // [2], the moment record's +0x06
 	float points;      // [3]
@@ -267,7 +254,7 @@ typedef struct {
 	char name[24];     // [7] through English.bin (style_load's lookup)
 } HudStunt;
 
-// What DrawStunt and FEngSetScript leave on one of the two strings.
+// What is showing on one of the two pop-up strings.
 typedef struct {
 	bool visible;
 	int script;        // SP_SCRIPT_*
@@ -279,6 +266,7 @@ typedef struct {
 // The script WrongWayImage is running (see wrongWayUpdate).
 enum { WW_IDLE, WW_FADE_IN, WW_LOOP, WW_FADE_OUT };
 
+// One widget as read out of a .fng.
 typedef struct {
 	bool found;
 	float x, y;      // canvas centre, summed up the parent chain
@@ -293,9 +281,9 @@ typedef struct {
 	                 // the literal the .fng carries
 } HudWidget;
 
-// The race stats' widgets out of HUD_SingleRace.fng (hud_draw_race_stats):
-// RacePosition's backing and three strings, then LeaderBoard's four rows of
-// LBData_%d, LBTextBacking_%d, LeaderText_%d and LBBacking_%d (+0x170 = 4).
+// The race stats' widgets (hud_draw_race_stats): the place's backing and strings, then
+// the leaderboard's four rows of LBData_%d, LBTextBacking_%d, LeaderText_%d and
+// LBBacking_%d. The offsets are RacePosition's and LeaderBoard's.
 #define HUD_LB_ROWS 4
 typedef enum {
 	SE_BACKING,     // PositionBacking, 3RDPERSON_BOXCORNER
@@ -309,23 +297,24 @@ typedef enum {
 	SE_COUNT = SE_LB_BACK + HUD_LB_ROWS
 } HudStatElem;
 
+// The open HUD. +0x offsets are the retail class's field each value stands for; times
+// are in ticks of 1/4000 s unless named Ms.
 struct Hud {
 	HudWidget w[HE_COUNT];
-	int order[HE_COUNT];
+	int order[HE_COUNT];   // HudElem indices in draw order, furthest first
 	int orderCount;
 
 	C3D_Tex tex[HE_IMAGES];
 	Tex3DS_SubTexture sub[HE_IMAGES];
 	bool texValid[HE_IMAGES];
 
-	// The rear-view mirror's RVM and RVM_MASK (#501, hud_rvm_art()).
+	// The rear-view mirror's RVM and RVM_MASK, see hud_rvm_art().
 	C3D_Tex rvmTex[2];
 	bool rvmValid[2];
 
-	// The gamebreaker as psNOSGaugeAlphaMask draws it: TACH_NOS clipped at
-	// NOSMaskClip, inside the turned NOS_Mask. Both kept on the CPU at load;
-	// the A8 result is rebuilt when the mask's angle moves, into the texture
-	// the GPU is not reading this frame.
+	// The nitrous arc cut by its turned mask (drawNosGameBreaker). Both sources are
+	// kept on the CPU at load. The A8 result is rebuilt when the angle moves, into
+	// whichever of the two textures the GPU isn't reading this frame.
 	u8* nosShape;      // NOS_GameBreaker's texels, 1 where red > NOSMaskClip
 	u8* nosMaskA;      // NOS_Mask's alpha, row 0 at the top
 	u16 nosShapeW, nosShapeH, nosMaskW, nosMaskH;
@@ -335,8 +324,8 @@ struct Hud {
 	float nosAngle;    // the angle nosTex[nosCur] was built for
 
 	C2D_TextBuf buf;
-	float sweep;
-	float limiter;
+	float sweep;       // the needle's travel from 0 to the limiter, degrees
+	float limiter;     // rpm
 	bool kph;
 	char unitText[16];
 
@@ -346,8 +335,8 @@ struct Hud {
 	s32 lcTitleAt;    // +0x5C, when Lap_Time_Title went up
 	bool lcBest;      // +0x64, that lap was the best so far
 	bool lcHadLap;    // +0x68, a lap has ended this race
-	// SplitTime's (#502): +0x28 ZoomIn ran and the string is up, +0x2C when
-	// (Race::now), +0x34 the time shown and its text; green for <= 0.
+	// The split time (SplitTime): whether it is up, since when (Race::now), the time
+	// shown and its text; green for <= 0.
 	bool stZoomed;
 	s32  stZoomAt;
 	s32  stSplit;
@@ -356,14 +345,14 @@ struct Hud {
 	// RaceOverMessage +0x2C/+0x28: when the message's script started.
 	s32 roStartedAt;
 	bool roStarted;
-	// WrongWIndi +0x28, "FadeIn has been set", and the script the image is
-	// running with the wall-clock ms it started at.
+	// The wrong-way sign: whether FadeIn has been set, the script it is running
+	// (WW_*) and the wall-clock ms that started at.
 	bool wwShown;
 	int wwScript;
 	u64 wwStartMs;
 
-	// CunningStuntSpread's list (+0x20) and its two strings (+0x38 the name,
-	// +0x34 the points). `spLastNow` catches a WorldTimer that went back.
+	// The style moments' queue and their two strings. `spLastNow` catches a
+	// WorldTimer that went back.
 	HudStunt sp[HUD_SP_MAX];
 	int spCount;
 	HudStuntStr spName, spPoints;
@@ -386,9 +375,8 @@ struct Hud {
 	// The drift race's (hud_drift_open), else NULL.
 	struct HudDrift* driftPkg;
 
-	// ShowcaseRewardIndicator's queue (its statics, SpeedPS.elf 0x8046DB8C..
-	// 0x8046DB9C): the line QueueMessage asked for, the frames still to wait,
-	// and the ZoomIn that Update starts once they are gone.
+	// The photo shoot's reward line (ShowcaseRewardIndicator): its text, the frames
+	// still to wait, and the ZoomIn that starts once they are gone.
 	char crText[64];
 	bool crQueued;
 	int crDelay;
@@ -397,12 +385,11 @@ struct Hud {
 	char sMagReward[48];   // 0xABA1E56F
 	char sDvdReward[48];   // 0x2AB10D61
 
-	// GetAwayMeter (#268 H step 2): Show's counter (+0x44), the lead as the
-	// last Update left it (+0x24), the pulse Distance_Number runs (1 Ahead,
-	// 2 Behind, 0 none) and when it started, and Out_Run_Message's text and
-	// its ZoomIn's start.
+	// The Outrun meter (GetAwayMeter): Show's counter (+0x44), the lead as of the last
+	// frame (+0x24), the pulse on the number (1 Ahead, 2 Behind, 0 none) and when it
+	// started, then Out_Run_Message's text and when its ZoomIn started.
 	int  gaShow;
-	bool gaActive;         // the group's "Active" script ran, "InActive" since not
+	bool gaActive;         // the meter is showing
 	float gaPrev;
 	int  gaPulse;
 	u64  gaPulseMs;
@@ -459,15 +446,15 @@ static u32 argbToC2d(u32 argb) {
 	return C2D_Color32((argb >> 16) & 0xFF, (argb >> 8) & 0xFF, argb & 0xFF, argb >> 24);
 }
 
-// A HUD part's tint, as the constructor builds it: RED/GREEN/BLUE at alpha
-// 255, or white for an empty slot.
+// A HUD part's tint, 0x00RRGGBB at full alpha, or white for an empty slot.
 static u32 tintToC2d(u32 rgb) {
 	if (rgb == 0xFFFFFFFFu)
 		return C2D_Color32(255, 255, 255, 255);
 	return C2D_Color32((rgb >> 16) & 0xFF, (rgb >> 8) & 0xFF, rgb & 0xFF, 255);
 }
 
-// GetTachStyle (0x80241F3C), on EngineInfo's redline (+4) and limiter (+8).
+// Which plate and redline band suit the engine: two styles per 1000 rpm of plate, 0
+// the highest-revving (retail GetTachStyle, 0x80241F3C).
 static int tachStyle(float redline, float limiter) {
 	if (limiter >= 9000.0f && redline >= 8500.0f)
 		return redline < 9000.0f ? 1 : 0;
@@ -478,7 +465,7 @@ static int tachStyle(float redline, float limiter) {
 	return redline < 6000.0f ? 7 : 6;
 }
 
-// CalcAngleForRPM (0x801094B0), constants 0x80326324/28/2C = 0, 1, 360.
+// Needle angle in degrees for the revs (retail CalcAngleForRPM, 0x801094B0).
 static float calcAngleForRpm(float rpm, float sweep, float limiter) {
 	float t = rpm / limiter;
 	if (!(t >= 0.0f))
@@ -492,8 +479,8 @@ static float calcAngleForRpm(float rpm, float sweep, float limiter) {
 	return a - 360.0f;
 }
 
-// GearToLetter, on the port's numbering (-1 R, 0 N, 1..n). The engine's own
-// enum is one higher -- 0 R, 1 N, 2 first -- and its table runs to '7'.
+// The gear's letter, on the port's numbering (-1 R, 0 N, 1..n). Retail's own enum is
+// one higher.
 static char gearLetter(int gear) {
 	if (gear < 0)
 		return 'R';
@@ -512,8 +499,8 @@ static u32 tiledIndex(u32 x, u32 y, u32 w) {
 	return ((y >> 3) * (w >> 3) + (x >> 3)) * 64u + m;
 }
 
-// What the gamebreaker composite needs of TACH_NOS and NOS_MASK, unswizzled:
-// the arc where its red is above NOSMaskClip, and the mask's alpha.
+// Keeps an unswizzled CPU copy of what drawNosGameBreaker() needs: for the arc, where
+// its red clears HUD_NOS_CLIP; for the mask, its alpha.
 static void keepNosTexels(Hud* h, int e, const u8* px, u16 w, u16 ht, u16 fmt) {
 	u8* out = (u8*)malloc((size_t)w * ht);
 	if (!out)
@@ -633,7 +620,7 @@ static u8* nfshTexture(const Nfsh* n, u32 hash, C3D_Tex* tex, Tex3DS_SubTexture*
 	return NULL;
 }
 
-// One record into the cluster's slot `e`.
+// Loads one record into the cluster's image slot `e`.
 static bool loadTexture(Hud* h, const Nfsh* n, u32 hash, int e) {
 	u16 fmt = 0;
 	u8* px = nfshTexture(n, hash, &h->tex[e], &h->sub[e], &fmt);
@@ -646,8 +633,8 @@ static bool loadTexture(Hud* h, const Nfsh* n, u32 hash, int e) {
 	return true;
 }
 
-// Pulls `n` widgets out of a HUD package's .fng by object hash, `want[e]`
-// into `out[e]`.
+// Pulls `n` widgets out of a .fng by object hash, `want[e]` into `out[e]`. Returns how
+// many were found, -1 if the .fng didn't parse.
 static int readWidgetsInto(HudWidget* out, int n, const u32* want, const u8* fng, u32 fngLen,
 	const LangTable* lang)
 {
@@ -700,7 +687,7 @@ static int readWidgetsInto(HudWidget* out, int n, const u32* want, const u8* fng
 	return found;
 }
 
-// The cluster's, out of HUD_SingleRace.fng.
+// The cluster's widgets, out of HUD_SingleRace.fng.
 static int readWidgets(Hud* h, const u8* fng, u32 fngLen, const LangTable* lang) {
 	u32 want[HE_COUNT];
 	for (int e = 0; e < HE_COUNT; e++)
@@ -708,7 +695,7 @@ static int readWidgets(Hud* h, const u8* fng, u32 fngLen, const LangTable* lang)
 	return readWidgetsInto(h->w, HE_COUNT, want, fng, fngLen, lang);
 }
 
-// The race stats', out of the same screen (HudStatElem's order).
+// The race stats' widgets, out of the same screen (HudStatElem's order).
 static int readStatWidgets(Hud* h, const u8* fng, u32 fngLen, const LangTable* lang) {
 	static const char* const kRowName[4] = { "LBData_%d", "LBTextBacking_%d", "LeaderText_%d",
 		"LBBacking_%d" };
@@ -768,8 +755,8 @@ Hud* hud_open(const char* nfshPath, const u8* fng, u32 fngLen,
 	Hud* h = (Hud*)calloc(1, sizeof(Hud));
 	if (!h)
 		return NULL;
-	// The fallbacks are what English.bin holds for each key, so a card
-	// without the language file still reads correctly.
+	// The fallbacks are the English text for each key, so a card without the
+	// language file still reads correctly.
 	langCopy(lang, 0x00000535u, "GO!", h->sGo, sizeof(h->sGo));
 	langCopy(lang, 0xB1EE4CA9u, "Completed", h->sCompleted, sizeof(h->sCompleted));
 	langCopy(lang, 0x61C9B7A2u, "--:--.--", h->sNoTime, sizeof(h->sNoTime));
@@ -829,8 +816,8 @@ Hud* hud_open(const char* nfshPath, const u8* fng, u32 fngLen,
 		}
 	}
 
-	// ChooseLoadableTextures (0x80225918): the custom set by style, the plate
-	// and the redline band by GetTachStyle.
+	// The art: the custom set by style, the plate and redline band by tach style
+	// (retail ChooseLoadableTextures, 0x80225918).
 	const int ts = tachStyle(eng->redlineRpm, eng->limiterRpm);
 	static const int kPlateRpm[4] = { 10500, 9500, 8500, 7500 };
 	const int plateRpm = kPlateRpm[ts >> 1];
@@ -844,8 +831,8 @@ Hud* hud_open(const char* nfshPath, const u8* fng, u32 fngLen,
 	want[HE_PLATE] = presetcar_hash(name);
 	snprintf(name, sizeof(name), "3RDPERSON_RPMDIAL_CUSTOM_%02u", (unsigned)style);
 	want[HE_NEEDLE] = presetcar_hash(name);
-	// Everything else keeps the texture the .fng authors, but the turbo
-	// gauge's three, which take the custom set's (local_2C / 24 / 28).
+	// Everything else keeps the texture the .fng authors, except the turbo gauge's
+	// three, which come from the custom set.
 	for (int e = HE_NOS_FILL; e < HE_IMAGES; e++)
 		want[e] = h->w[e].resource;
 	snprintf(name, sizeof(name), "3RDPERSON_TURBOFILL_CUSTOM_%02u", (unsigned)style);
@@ -860,16 +847,14 @@ Hud* hud_open(const char* nfshPath, const u8* fng, u32 fngLen,
 		if (h->w[e].found && want[e] && loadTexture(h, &n, want[e], e))
 			loaded++;
 	}
-	// RacePosition's PositionBacking. LeaderBoard's backings are WHITE16X16
-	// tinted, drawn as rectangles.
+	// The place's backing. The leaderboard's are plain white, drawn as rectangles.
 	if (h->st[SE_BACKING].found && h->st[SE_BACKING].resource) {
 		u16 fmt = 0;
 		u8* px = nfshTexture(&n, h->st[SE_BACKING].resource, &h->stTex, &h->stSub, &fmt);
 		h->stTexValid = px != NULL;
 		free(px);
 	}
-	// The rear-view mirror's frame and cut-out (#501): bStringHash "RVM" and
-	// "RVM_MASK", which FUN_005b98b0 loads from HudTexturesGlobal.tpk.
+	// The rear-view mirror's frame and cut-out: the hashes of "RVM" and "RVM_MASK".
 	static const u32 kRvmHash[2] = { 0x0000DBD4u, 0xCF29D0DFu };
 	for (int i = 0; i < 2; i++) {
 		u16 fmt = 0;
@@ -883,17 +868,16 @@ Hud* hud_open(const char* nfshPath, const u8* fng, u32 fngLen,
 			"rear-view mirror is drawn without its frame");
 	nfshClose(&n);
 
-	// Tints replace the authored colour (FEngSetColor), slot by slot.
+	// The tints replace the authored colours.
 	h->w[HE_FILL].color = tintToC2d(parts->tint[0]);
 	h->w[HE_NEEDLE].color = tintToC2d(parts->tint[1]);
 	h->w[HE_PLATE].color = tintToC2d(parts->tint[2]);
-	// And the turbo gauge's: fill as the tach's fill (+0x90), dial as its
-	// needle (+0xA0), lines as its plate (+0xB0).
+	// The turbo gauge shares them: fill, dial as the needle, lines as the plate.
 	h->w[HE_TURBO_FILL].color = h->w[HE_FILL].color;
 	h->w[HE_TURBO_DIAL].color = h->w[HE_NEEDLE].color;
 	h->w[HE_TURBO_LINES].color = h->w[HE_PLATE].color;
 
-	// The gamebreaker composite's two textures, the size of TACH_NOS as packed.
+	// The nitrous composite's two textures, the size of the arc's art as packed.
 	if (h->nosShape && h->nosMaskA && h->w[HE_NOS_MASK].found) {
 		const bool t0 = C3D_TexInit(&h->nosTex[0], h->nosShapeW, h->nosShapeH, GPU_A8);
 		const bool t1 = t0 && C3D_TexInit(&h->nosTex[1], h->nosShapeW, h->nosShapeH, GPU_A8);
@@ -996,8 +980,8 @@ void hud_close(Hud* h) {
 	free(h);
 }
 
-// Canvas x = 0 on the screen for widget `e`: the cluster's corner mapping,
-// the centre line's, or the top-left one's.
+// Where canvas x = 0 lands on the screen for widget `e`: by the cluster's corner
+// mapping, the centre line's or the top-left one's.
 static float originX(int e) {
 	return isCentred(e) ? HUD_CENTRE_X : isGetawayMeter(e) ? HUD_LEFT_X : HUD_ORIGIN_X;
 }
@@ -1007,12 +991,10 @@ static float screenX(int e, float cx) {
 static float screenY(float cy) { return HUD_ORIGIN_Y + cy * HUD_SCALE; }
 
 bool hud_gauge_rect(const Hud* h, float* x0, float* y0, float* x1, float* y1) {
-	// The dial is the tick plate (HUD_SingleRace: 128 x 128 canvas units at
-	// 216,150). The fill's quad is 256 x 256 and mostly empty, offset down and
-	// right; the NOS mask, the shift light and the needle run past the dial
-	// too. So the plate's box alone, the fill's only without a plate, then the
-	// speed / units / gear anchors beside it (inside the plate on the stock
-	// layout).
+	// The tick plate's box is the dial. The fill's quad is far bigger and mostly
+	// empty, and the NOS mask, shift light and needle run past the dial too, so the
+	// fill is only used without a plate. The speed / units / gear anchors beside it
+	// are added on.
 	const int e = h && h->w[HE_PLATE].found && h->texValid[HE_PLATE] ? HE_PLATE : HE_FILL;
 	if (!h || !h->w[e].found || !h->texValid[e])
 		return false;
@@ -1030,9 +1012,8 @@ bool hud_gauge_rect(const Hud* h, float* x0, float* y0, float* x1, float* y1) {
 		if (x > *x1) *x1 = x;
 		if (y > *y1) *y1 = y;
 	}
-	// And the turbo gauge's lines beside it: the Custom Gauges preview always
-	// draws the turbo (DisplayCurrentHUD 0x8017B978 sets its three images
-	// whatever the car has, #477).
+	// And the turbo gauge's lines: the Custom Gauges preview always draws the turbo,
+	// whatever the car has (retail DisplayCurrentHUD, 0x8017B978).
 	const HudWidget* t = &h->w[HE_TURBO_LINES];
 	if (t->found && h->texValid[HE_TURBO_LINES]) {
 		const float tx0 = screenX(HE_TURBO_LINES, t->x - t->w * 0.5f);
@@ -1061,12 +1042,10 @@ static void drawImage(Hud* h, int e, float angleDeg) {
 		w->h * HUD_SCALE / (float)sub->height);
 }
 
-// One String widget: authored point size times its SA scale, justified the way
-// FEngFont::RenderString does (see fng.h's Sj note). `scale` multiplies the
-// authored size about the justified anchor, which is FEngSetScaleX/Y with the
-// centre put back (the Countdown's growth); `dx`/`dy` move it in canvas units.
-// The same for any package's widget, canvas (0, 0) at screen (`originX`,
-// `originY`) and `px` screen pixels to the canvas unit, into `buf`.
+// Draws one String widget: authored point size times its SA scale, justified as
+// FngWidget.justify says. `scale` grows it about the justified anchor, `dx`/`dy` move
+// it in canvas units. Canvas (0, 0) is at screen (`originX`, `originY`), with `px`
+// screen pixels to the canvas unit.
 static void drawTextIn(C2D_TextBuf buf, const HudWidget* w, float originX, float originY,
 	float px, const char* str, u32 color, C2D_Font font, float fontUnitPx, float scale,
 	float dx, float dy)
@@ -1094,7 +1073,7 @@ static void drawTextIn(C2D_TextBuf buf, const HudWidget* w, float originX, float
 	C2D_DrawText(&t, C2D_WithColor, x, y, 0.5f, sc, sc, color);
 }
 
-// The top screen's: canvas x = 0 at screen x `originX`, at the cluster's scale.
+// The same on the top screen: canvas x = 0 at screen x `originX`, at the HUD's scale.
 static void drawText(Hud* h, const HudWidget* w, float originX, const char* str, u32 color,
 	C2D_Font font, float fontUnitPx, float scale, float dx, float dy)
 {
@@ -1114,7 +1093,7 @@ static void drawString(Hud* h, int e, const char* str, u32 color, C2D_Font font,
 	drawStringAt(h, e, str, color, font, fontUnitPx, scale, 0.0f, dy);
 }
 
-// CunningStuntSpread's list and strings back to the constructor's.
+// Empties the style moments' queue and strings.
 static void stuntReset(Hud* h) {
 	h->spCount = 0;
 	memset(&h->spName, 0, sizeof(h->spName));
@@ -1124,31 +1103,30 @@ static void stuntReset(Hud* h) {
 void hud_race_reset(Hud* h) {
 	if (!h)
 		return;
-	// __10LapCounterPCci zeroes +0x54..+0x68; __15RaceOverMessagePCci +0x28.
+	// The lap box.
 	h->lcNewLapAt = h->lcShown = h->lcTitleAt = 0;
 	h->lcBest = h->lcHadLap = false;
-	// __9SplitTimePCci zeroes +0x28..+0x34.
+	// The split time.
 	h->stZoomed = false;
 	h->stZoomAt = h->stSplit = 0;
 	h->roStarted = false;
 	h->roStartedAt = 0;
-	// __10WrongWIndiPCci zeroes +0x28; the image is back on its SA state.
+	// The wrong-way sign, back to invisible.
 	h->wwShown = false;
 	h->wwScript = WW_IDLE;
-	// The race's HUD is a new FEngHud, with a new CunningStuntSpread.
+	// Retail builds a new HUD for the race, so the style moments start empty too.
 	stuntReset(h);
-	// __12RacePositionPCci zeroes +0x4C / +0x50. __11LeaderBoardPCci starts
-	// on the gaps with +0x1BC the WorldTimer as it is built, which the first
-	// hud_draw_race_stats() takes (0 is unset).
+	// The race stats. The leaderboard starts on the gaps; lbSince 0 is unset, and the
+	// first hud_draw_race_stats() fills it in.
 	h->rpNewLapAt = h->rpTime = 0;
 	h->lbSince = 0;
 	h->lbNames = false;
 }
 
+// Neither 0 nor the engine's "never" value.
 static bool tickSet(s32 t) { return t != 0 && t != 0x7FFFFFFF; }
 
-// One track of an FEScript, linear between its keys (FEScript keys are
-// milliseconds). `keyMs`/`val` are the keys in order; clamps past either end.
+// One track of a .fng script at `ms`: linear between its keys, held past either end.
 static float scriptTrack(const float* keyMs, const float* val, int n, float ms) {
 	if (ms <= keyMs[0])
 		return val[0];
@@ -1161,25 +1139,14 @@ static float scriptTrack(const float* keyMs, const float* val, int n, float ms) 
 	return val[n - 1];
 }
 
-// RaceOverMessage's and RaceOverBacking's script 0x657A31F6 -- the one
-// Update plays with FEngSetScript the first time it runs (0x8010E1B4) --
-// decoded out of HUD_SingleRace.fng: four keys at 0/200/400/600 ms on the
-// colour, position and size tracks. Base + delta per key:
-//   message colour (220,220,220, 505 + {-505,-250,-305,-250}) -> alpha
-//           0, 255, 200, 255; position (-1,-40); size 1 + {-0.3,0,-0.3,0}
-//   backing colour (0,0,128,5) + {(0,0,-128,-5), (..,195), (..,45),
-//           (..,145)} -> black at alpha 0, 200, 50, 150; position (0,0),
-//           size 1070 x 650
+// Race-over message and backing (script 0x657A31F6, HUD_SingleRace.fng). The message
+// pulses in grey; the backing is black over the whole screen.
 static const float kRoKeyMs[4] = { 0.0f, 200.0f, 400.0f, 600.0f };
 static const float kRoMsgAlpha[4] = { 0.0f, 255.0f, 200.0f, 255.0f };
 static const float kRoMsgScale[4] = { 0.7f, 1.0f, 0.7f, 1.0f };
 static const float kRoBackAlpha[4] = { 0.0f, 200.0f, 50.0f, 150.0f };
 #define HUD_RO_MSG_GREY 220
-// Cash_Reward's ZoomIn (0x8AB83EDB), the script Update starts on it,
-// decoded out of HUD_SingleRace.fng: 1800 ms. Colour (138,244,202) at alpha
-// 360 + {-360 at 0, -105 at 300, -105 at 1720, -360 at 1800} -> 0, 255, 255,
-// 0; position (7,-53); scale 0.95 + {-0.8 at 0, -0.3 at 300} -> 0.15 growing
-// to 0.65, which it keeps. Past the last key the string is up at alpha 0.
+// The photo shoot's reward line, ZoomIn: grows in, holds, fades out by 1800 ms.
 static const float kCrKeyMs[4] = { 0.0f, 300.0f, 1720.0f, 1800.0f };
 static const float kCrAlpha[4] = { 0.0f, 255.0f, 255.0f, 0.0f };
 static const float kCrScaleKeyMs[2] = { 0.0f, 300.0f };
@@ -1187,35 +1154,24 @@ static const float kCrScale[2] = { 0.15f, 0.65f };
 #define HUD_CR_MS 1800.0f
 #define HUD_CR_Y  (-53.0f)
 
-// GetAwayMeter (#268 H step 2), out of HUD_SingleRace.fng and Update.
-// The bar's colours, 0xAARRGGBB (FEngSetColor 0xFF30CF30 ahead, 0xFF950000
-// behind) and SetHorizontalBarValue's (v, 1, 99, 1).
+// The Outrun meter. The bar's colours, 0xAARRGGBB, and the ends of its range in pixels
+// of its art (see gaDrawBar).
 #define HUD_GA_AHEAD   0xFF30CF30u
 #define HUD_GA_BEHIND  0xFF950000u
 #define HUD_GA_BAR_LO  99.0f
 #define HUD_GA_BAR_HI  1.0f
-// ConvertMetersToFeet.
 #define HUD_M_TO_FT    3.2808399f
-// Distance_Number's "Ahead" (0x026BB992) and "Behind" (0x520393A9), the same
-// looping 800 ms: colour (192,192,192) alpha 255 + {0, -55, 0} and size
-// 0.7 + {0, -0.2, 0} at 0 / 400 / 800 ms.
+// The pulse on the lead's number, looping. "Ahead" and "Behind" have the same keys.
 #define HUD_GA_PULSE_MS 800.0f
 static const float kGaPulseKeyMs[3] = { 0.0f, 400.0f, 800.0f };
 static const float kGaPulseAlpha[3] = { 255.0f, 200.0f, 255.0f };
 static const float kGaPulseSize[3] = { 0.7f, 0.5f, 0.7f };
-// Out_Run_Message's ZoomIn (0x8AB83EDB), 1800 ms: the alpha keys
-// Cash_Reward's has (kCrKeyMs / kCrAlpha: 0, 255 by 300 ms, held to 1720, 0
-// at 1800), at (0, -86) where the SA state has (0, -89), size 1.12 +
-// {-0.8 at 0, -0.3 at 300} -> 0.32 growing to 0.82.
+// Out_Run_Message's ZoomIn. Its alpha keys are the reward line's (kCrKeyMs / kCrAlpha).
 #define HUD_OR_MS 1800.0f
 #define HUD_OR_Y  (-86.0f)
 static const float kOrSize[2] = { 0.32f, 0.82f };
-// SplitTime's ZoomIn scripts (#502), decoded out of HUD_SingleRace.fng
-// (SplitTimeText 0xF59D909F, a string at (0, -86)), both 1800 ms, linear,
-// chaining to INIT (alpha 0): the alpha 0 -> 255 by 600 ms and held, the
-// size 1.1 -> 1.2 by 600 ms. ZoominGreen is (0, 255, 0), ZoominRed
-// (170, 128, 0) -- FEColor's B, G, R base 255 72 24 + the keys' deltas.
-// Update hides the string 3 s (0x803264D4) after ZoomIn started it.
+// The split time's ZoomIn (ZoominGreen / ZoominRed): fades and grows in by 600 ms, holds
+// to 1800, then goes to alpha 0. The string counts as up until HUD_ST_HIDE_SEC.
 #define HUD_ST_MS       1800.0f
 #define HUD_ST_HIDE_SEC 3.0f
 #define HUD_ST_GREEN    0x00FF00u
@@ -1223,20 +1179,16 @@ static const float kOrSize[2] = { 0.32f, 0.82f };
 static const float kStKeyMs[2] = { 0.0f, 600.0f };
 static const float kStAlpha[2] = { 0.0f, 255.0f };
 static const float kStSize[2] = { 1.1f, 1.2f };
+// Race-over message's canvas y and its backing's canvas size.
 #define HUD_RO_MSG_Y   (-40.0f)
 #define HUD_RO_BACK_W  1070.0f
 #define HUD_RO_BACK_H  650.0f
 
-// WrongWayImage's scripts, decoded out of HUD_SingleRace.fng (FOb at 46300),
-// all linear. The image's own SA state -- white at alpha 0, 54 x 54 at
-// (-223, 34) -- is the 0x001744B3 script, so it is invisible until FadeIn.
-//   FadeIn  0x5B0D9106, 1200 ms, then the 0x0280164F loop: pops up at the
-//           screen's centre (0, -87), 10 -> 64 -> 50 -> 64, alpha 35 -> 255
-//           -> 150 -> 255 by 800 ms, then shrinks to 54 on its way to
-//           (-223, 34), above where retail's minimap sits.
-//   loop    0x0280164F, 800 ms, flags 1 (loops): alpha 150 -> 255 -> 150,
-//           size 54 -> 64 -> 54, at (-223, 34).
-//   FadeOut 0xBCBFCC87, 200 ms, no chain: alpha 255 -> 0, size 54 -> 44.
+// The wrong-way sign's scripts, from HUD_SingleRace.fng:
+//   FadeIn   1200 ms, then the loop: pops up at the screen's centre, pulsing, then
+//            shrinks on its way to its resting place at the left.
+//   loop     800 ms: alpha and size pulse in place.
+//   FadeOut  200 ms: fades and shrinks.
 #define HUD_WW_IN_MS   1200.0f
 #define HUD_WW_LOOP_MS 800.0f
 #define HUD_WW_REST_X  (-223.0f)
@@ -1254,9 +1206,9 @@ static const float kWwOutMs[2] = { 0.0f, 200.0f };
 static const float kWwOutAlpha[2] = { 255.0f, 0.0f };
 static const float kWwOutSize[2] = { 54.0f, 44.0f };
 
-// WrongWIndi::Update (0x8010BFA8): FadeIn once when the flag goes up, FadeOut
-// once when it comes down. The script steps are FEngSetScript's -- FadeIn
-// hands over to its chained loop when it runs out.
+// Steps the wrong-way sign: FadeIn once when the flag goes up, FadeOut once when it
+// comes down, and FadeIn into its loop when it runs out (retail WrongWIndi::Update,
+// 0x8010BFA8).
 static void wrongWayUpdate(Hud* h, bool wrongWay, u64 nowMs) {
 	if (!wrongWay) {
 		if (h->wwShown && h->wwScript != WW_FADE_OUT) {
@@ -1307,14 +1259,11 @@ static void drawWrongWay(Hud* h, u64 nowMs) {
 		px / (float)sub->width, px / (float)sub->height);
 }
 
-// NOS_GameBreaker with NOS_Mask over it, as psNOSGaugeAlphaMask (0x801E6880)
-// draws the pair: a gamebreaker texel shows where TACH_NOS clears NOSMaskClip,
-// at the alpha of the mask texel over it, in the gamebreaker's colour. The
-// mask is its own 256 x 256 object round the arc's centre, turned by
-// FEngSetRotationZ (positive clockwise on screen); each gamebreaker texel is
-// taken back through that turn into the mask's art. Only the half disc's
-// straight edge ever crosses the arc -- every TACH_NOS texel lies inside its
-// round one.
+// Draws the nitrous arc cut by its turned mask (retail psNOSGaugeAlphaMask, 0x801E6880):
+// an arc texel shows where its red clears HUD_NOS_CLIP, at the alpha of the mask texel
+// over it. The mask turns about its own centre, so each arc texel is taken back through
+// that turn into the mask's art. The composite is only rebuilt once the angle has moved
+// a quarter of a degree.
 static void drawNosGameBreaker(Hud* h, float angleDeg, u32 argb) {
 	if (!h->nosTexValid || !h->texValid[HE_NOS_GB])
 		return;
@@ -1352,17 +1301,13 @@ static void drawNosGameBreaker(Hud* h, float angleDeg, u32 argb) {
 		gb->w * HUD_SCALE / (float)sub->width, gb->h * HUD_SCALE / (float)sub->height);
 }
 
-// ---- CunningStuntSpread (0x8010F1E0..0x801105CC) ----------------------------
+// ---- style moment pop-ups: queue, scripts, drawing --------------------------
 
-// SP_Trick_Type's and SP_Trick_Point's scripts, decoded out of
-// HUD_SingleRace.fng (tools/re/wip311/scrdump.py), all linear and the same on
-// both strings. The tracks are deltas on the string's base: its colour (the
-// one FEngSetColor gave it, alpha 255), its position and its 0.9 size.
-//   animate      0x5A8E4EBE, 600 ms: alpha -255 -> 0 by 400; x +30 -> -10 ->
-//                0 at 0/400/600; size +0.1 -> +0.3 -> 0.
-//   FadeOut      0xBCBFCC87 and fadeoutCrash 0xA8523938, 900 ms: held to
-//                400; x -10 at 600, back to 0 at 900; y +80 at 900; alpha
-//                -255 at 900; size +0.2 at 600, -0.6 at 900.
+// The two strings' scripts, from HUD_SingleRace.fng, the same on both. Values are deltas
+// on the string's own alpha, position and size.
+//   animate   600 ms: slides and zooms in.
+//   FadeOut   900 ms: held to 400, then drops, shrinks and fades. fadeoutCrash has the
+//             same keys.
 // A finished script holds its last key, so a faded string stays invisible.
 #define HUD_SP_ANIMATE_MS 600.0f
 #define HUD_SP_FADEOUT_MS 900.0f
@@ -1376,11 +1321,12 @@ static const float kSpFadeX[3] = { 0.0f, -10.0f, 0.0f };
 static const float kSpFadeY[3] = { 0.0f, 0.0f, 80.0f };
 static const float kSpFadeSize[3] = { 0.0f, 0.2f, -0.6f };
 
+// Script time in ms; WorldTimer runs at 4 ticks a ms.
 static float stuntScriptMs(const HudStuntStr* s, s32 now) {
 	return (float)(now - s->startedAt) * 0.25f;
 }
 
-// FEngIsScriptRunning: that script, and not yet past its length.
+// Whether that script is on and not yet past its length.
 static bool stuntScriptRunning(const HudStuntStr* s, int script, s32 now) {
 	if (s->script != script)
 		return false;
@@ -1388,14 +1334,13 @@ static bool stuntScriptRunning(const HudStuntStr* s, int script, s32 now) {
 	return stuntScriptMs(s, now) < len;
 }
 
-// FEngSetScript(obj, name, true): from its first key.
+// Starts a script from its first key.
 static void stuntScriptSet(HudStuntStr* s, int script, s32 now) {
 	s->script = script;
 	s->startedAt = now;
 }
 
-// EA's "%$d" (main.c's formatCashGrouped has the decode): the digits grouped
-// by ',' in threes, with the sign.
+// "1,234": digits grouped in threes, with the sign (EA's "%$d").
 static void stuntGrouped(int v, char* out, size_t cap) {
 	char digits[16];
 	const unsigned int m = v < 0 ? 0u - (unsigned int)v : (unsigned int)v;
@@ -1411,11 +1356,9 @@ static void stuntGrouped(int v, char* out, size_t cap) {
 	out[o] = '\0';
 }
 
-// UpdateStylePoints (0x8010FFD0), on the moments StylePointsAccumulator::
-// Update listed: each one with points updates the first node of its type, or
-// becomes a new node -- at the tail with points of 0 or more, at the head
-// below 0. In a drift the list goes to UpdateStylePoints' drift arm instead
-// (driftUpdate).
+// Queues the frame's style moments: one with points updates the first node of its type,
+// or becomes a new node, at the tail with points of 0 or more and at the head below 0
+// (retail UpdateStylePoints, 0x8010FFD0). A drift's go to driftUpdate() instead.
 static void stuntUpdateStylePoints(Hud* h, const StyleUp* up, int n) {
 	for (int i = 0; i < n; i++) {
 		const StyleUp* m = &up[i];
@@ -1452,18 +1395,17 @@ static void stuntUpdateStylePoints(Hud* h, const StyleUp* up, int n) {
 		s->mult = (int)(m->mult + 0.5f);
 		s->type = m->type;
 		s->nameHash = m->nameHash;
-		// PORT: retail leaves [9] as the allocator found it; the moment's
-		// state is what the update arm would have put there.
+		// PORT: retail leaves this uninitialised.
 		s->state = m->state;
 		s->aborted = m->state == STYLE_STATE_ABORTED;
 		snprintf(s->name, sizeof(s->name), "%s", m->name ? m->name : "");
 	}
 }
 
-// DrawStunt (0x801103A4): the moment's name and points into the two strings,
-// their colours, and the scripts. A node's first draw plays "animate"; from
-// its second, a finished moment -- or any one-off -- starts "fadeout" and is
-// parked in state 5. `showPoints` is the constructor's +0x7C.
+// Puts a moment's name and points into the two strings and runs their scripts (retail
+// DrawStunt, 0x801103A4). A node's first draw plays "animate"; from its second, a
+// finished moment or any one-off starts "fadeout" and is parked in the fading state.
+// `showPoints` is false for a car with no nitrous.
 static void stuntDraw(Hud* h, HudStunt* s, s32 now, bool showPoints) {
 	const bool whole = s->nameHash == HUD_SP_WHOLE_HASH;
 	// PORT: a multiplier of 0 would divide by zero; retail's never is
@@ -1509,13 +1451,10 @@ static void stuntDraw(Hud* h, HudStunt* s, s32 now, bool showPoints) {
 	}
 }
 
-// UpdateStunts (0x8010FB10), the non-drift arm. The first one-off on the list
-// (or the first node) is drawn unless the name is fading out, and comes off
-// the list once it has gone unupdated for a second (half that with more
-// queued). A node never drawn since its update has [6] == 0, so while a
-// fadeout runs every node queued behind it is dropped at once, as in retail.
-// The Tach_NOS_Gamebreaker GLOW / GLOW_2 checks are left out: nothing in
-// Speed.elf starts either script, so they never hold the strings.
+// Picks the moment to show (the first one-off, else the first node), draws it unless the
+// name is fading out, and drops it once it has gone unupdated for its hold time (retail
+// UpdateStunts, 0x8010FB10). While a fadeout runs, nodes queued behind it have never
+// been drawn, so they are dropped at once, as in retail.
 static void stuntUpdate(Hud* h, s32 now, bool showPoints) {
 	if (h->spCount == 0) {
 		if (!stuntScriptRunning(&h->spName, SP_SCRIPT_ANIMATE, now) &&
@@ -1542,8 +1481,8 @@ static void stuntUpdate(Hud* h, s32 now, bool showPoints) {
 	}
 }
 
-// One of the two strings as its script has it now, on widget `w` of either
-// package.
+// Draws one of the two strings as its script has it now, on widget `w` of whichever
+// package is up.
 static void stuntDrawText(Hud* h, const HudWidget* w, float originX, const HudStuntStr* s,
 	s32 now, C2D_Font font, float fontUnitPx)
 {
@@ -1579,19 +1518,13 @@ static void stuntDrawStr(Hud* h, int e, const HudStuntStr* s, s32 now, C2D_Font 
 		fontUnitPx);
 }
 
-// ---- the drag race's package, HUD_Drag.fng (TASKS.md #268 D) ----------------
-// What FEngHud's constructor builds over InGameDrag.bun's screen in a drag:
-// DragTachometer (__14DragTachometerPCci 0x8010C080, Update 0x8010C458) down
-// the left edge, EngineTempGauge (0x8010D0A4 / 0x8010D13C) beside it,
-// NitrousGauge's one-player drag arm (0x8010D324) on the right, and the
-// Countdown, RaceOverMessage and CunningStuntSpread the single race has too.
-// RacePosition registers its strings here as well, and in a one-viewport drag
-// Drag_Position_Backing_01/02. DeterminRaceInfo (0x80216344) gives it its bit
-// (0x200) with the Position row on, unless TheRaceParameters' four car counts
-// (+0x24..+0x30) sum to 1 -- a race of one car -- outside drift, so a drag
-// against the field shows it. The place and Backing_01 go to the bottom
-// screen (hud_draw_race_stats); RaceTime and Backing_02 stay on the top
-// screen's right edge (CONTINUE.MD 1a #18).
+// ---- the drag race's package, HUD_Drag.fng ----------------------------------
+// DragTachometer (ctor 0x8010C080, Update 0x8010C458) down the left edge,
+// EngineTempGauge (0x8010D0A4 / 0x8010D13C) beside it, NitrousGauge's drag arm
+// (0x8010D324) on the right, and the countdown, race-over message and style pop-ups the
+// single race has too. RacePosition's strings are here as well: the place and its
+// backing go to the bottom screen (hud_draw_race_stats), the race time and its backing
+// stay on the top screen's right edge.
 
 typedef enum {
 	// Images first: their index is also their texture slot.
@@ -1607,7 +1540,7 @@ typedef enum {
 	DE_COUNT
 } HudDragElem;
 
-static const char* const kDragName[DE_COUNT] = {
+static const char* const kDragName[DE_COUNT] = { // as kWidgetName
 	"RPM_fill",                 // DragTachometer, registered plain
 	"3rdPersonTachRPMNumbers",  // +0x2C
 	"RPM_Redline",              // +0x28
@@ -1635,9 +1568,7 @@ static const char* const kDragName[DE_COUNT] = {
 	"NumberRacers",             // +0x30
 };
 
-// The Gauges row's: DragTachometer (feature mask 0x10000060),
-// EngineTempGauge (0x20000000, which DetermineGauges adds in a drag with
-// Gauges on) and NitrousGauge (0x00040000 in the high word).
+// The Gauges row's: tach, engine temperature and nitrous.
 static bool isDragGaugeElem(int e) {
 	return e <= DE_SPEED_BACKING || (e >= DE_GEAR && e <= DE_UNITS);
 }
@@ -1647,12 +1578,10 @@ static bool isDragBottomElem(int e) {
 	return e == DE_POS_BACKING || e >= DE_POS_NUMBER;
 }
 
-// Where canvas x = 0 lands on the top screen, at the cluster's half scale.
-// The tach, the heat bar and the gear letter are authored against the
-// canvas's left edge, so that edge goes on the screen's -- the cluster's
-// corner mapping (hud.h) mirrored. The nitrous bar, the speed box and the
-// style strings keep the right edge's; the shift light and the centre-line
-// strings go on the screen's middle, as isCentred()'s do.
+// Where canvas x = 0 lands on the top screen. The tach, heat bar and gear letter are
+// authored against the canvas's left edge, so that edge goes on the screen's. The nitrous
+// bar, speed box and style strings keep the right edge's mapping, and the shift light and
+// centre-line strings go on the screen's middle.
 #define HUD_DRAG_LEFT_X (320.0f * HUD_SCALE)
 static float dragOriginX(int e) {
 	switch (e) {
@@ -1666,36 +1595,26 @@ static float dragOriginX(int e) {
 	}
 }
 
-// The needle turns about a point 210 canvas units right of its art's centre
-// (its .fng pivot): the 128-unit needle's tip then runs 274 out, along the
-// plate's scale.
+// The needle turns about a point this many canvas units right of its art's centre (its
+// .fng pivot).
 #define HUD_DRAG_PIVOT_DX 210.0f
 
-// DragTachometer::Update's colours, 0xAARRGGBB: the gear while the clutch is
-// out, and the needle past the shift window (potential bonus -1) and inside
-// its top half (above 0.5).
+// 0xAARRGGBB: the gear while the clutch is out, and the needle past the shift window
+// and inside its top half.
 #define HUD_DRAG_GEAR_SHIFTING 0xFFFF8000u
 #define HUD_DRAG_NEEDLE_OVER   0xFF800000u
 #define HUD_DRAG_NEEDLE_GOOD   0xFF00FF00u
-// Blend's target (0x803266B4..BC, R 0x803266A4) as A, R, G, B: below the
-// window's top half the needle runs from its authored grey toward this blue.
+// A, R, G, B: approaching the window the needle blends from its authored grey toward
+// this blue.
 static const float kDragNeedleBlue[4] = { 255.0f, 0.0f, 128.0f, 192.0f };
-// The light's window is never narrower than this (0x803266B0).
+// The shift window is never narrower than this, in rpm (0x803266B0).
 #define HUD_DRAG_MIN_RANGE 500.0f
 
-// The package's scripts, decoded out of HUD_Drag.fng (tools/re/wip311/
-// scrdump.py), all linear; the colour tracks are deltas on the base.
-//   ShiftMessage ZoomIn 0x8AB83EDB, 600 ms: grey 220 at alpha 0, 255 by
-//           300, held to 540, 0 at 600; size 1.12 + {-0.8, -0.12} -> 0.32
-//           growing to 1.0 by 300, which it keeps. INIT leaves it at alpha 0.
-//   RPM_Redline Blink 0x0280164F, 600 ms, loops: green and blue 0, alpha
-//           150, red 255 / 150 in two 300 ms beats. INIT is its authored
-//           (117, 11, 11) at 200.
-//   Shift_light PulseGreen 0x2A15F4B9 / PulseRed 0xA6797F23 / PulseBlue
-//           0x75A0BDB0, 600 ms each: (0, 255, 0) / (128, 0, 0) / (0, 128,
-//           192) at alpha 255 to 320 ms, 0 from 340. INIT (white) chains
-//           to PulseGreen.
-//   RaceOverMessage 0x657A31F6: the single race's keys, at (0, -26).
+// The package's scripts, from HUD_Drag.fng:
+//   ShiftMessage ZoomIn: grows and fades in, holds, gone at 600 ms.
+//   RPM_Redline Blink: two bright / dim red beats, looping.
+//   Shift_light PulseGreen / PulseRed / PulseBlue: one flash.
+//   RaceOverMessage: the single race's keys, at its own y.
 #define HUD_DRAG_ZOOM_MS 600.0f
 static const float kDragZoomMs[4] = { 0.0f, 300.0f, 540.0f, 600.0f };
 static const float kDragZoomAlpha[4] = { 0.0f, 255.0f, 255.0f, 0.0f };
@@ -1709,18 +1628,18 @@ static const float kDragBlinkRed[8] = { 255.0f, 255.0f, 150.0f, 150.0f, 255.0f, 
 #define HUD_DRAG_PULSE_MS 600.0f
 static const float kDragPulseMs[4] = { 0.0f, 320.0f, 340.0f, 600.0f };
 static const float kDragPulseAlpha[4] = { 255.0f, 255.0f, 0.0f, 0.0f };
-enum { DL_GREEN, DL_RED, DL_BLUE };
+enum { DL_GREEN, DL_RED, DL_BLUE }; // Shift_light's pulses, kDragPulseRgb's index
 static const u32 kDragPulseRgb[3] = { 0x00FF00u, 0x800000u, 0x0080C0u };
 #define HUD_DRAG_RO_MSG_Y (-26.0f)
 
-// SetVerticalBarValue's ranges, (lo, hi) in texels of the art's height:
-// EngineTempGauge's one-player pair (0x803266F0 / F4) and NitrousGauge's
-// drag pair (0x80326738 / 3C).
+// The two vertical bars' ranges in texels of the art's height, see dragVerticalBar()
+// (0x803266F0 / F4 and 0x80326738 / 3C).
 #define HUD_DRAG_HEAT_LO 105.0f
 #define HUD_DRAG_HEAT_HI 5.0f
 #define HUD_DRAG_NOS_LO  45.0f
 #define HUD_DRAG_NOS_HI  (-9.0f)
 
+// The open drag package. +0x offsets are DragTachometer's fields.
 struct HudDrag {
 	HudWidget w[DE_COUNT];
 	int order[DE_COUNT];
@@ -1738,8 +1657,8 @@ struct HudDrag {
 	int lastGear;            // +0x80, the engine's numbering (0 R, 1 N, 2 first)
 	bool msgUp;              // +0x88, a Perfect / Good Shift! is up
 	bool grindUp;            // +0x8C, Missed Shift!
-	bool shortShown;         // +0x90
-	bool overShown;          // +0x94
+	bool shortShown;         // +0x90, Short Shift! is up
+	bool overShown;          // +0x94, Over Rev! is up
 	bool blinking;           // +0x9C, Blink is on RPM_Redline
 	u64 blinkMs;
 
@@ -1772,6 +1691,7 @@ void hud_drag_close(Hud* h) {
 	h->drag = NULL;
 }
 
+// The widget's authored colour as 0xAARRGGBB.
 static u32 widgetArgb(const HudWidget* w) {
 	return (u32)w->rgba[3] << 24 | (u32)w->rgba[0] << 16 | (u32)w->rgba[1] << 8 | w->rgba[2];
 }
@@ -1801,8 +1721,7 @@ bool hud_drag_open(Hud* h, const char* nfshPath, const u8* fng, u32 fngLen,
 		return false;
 	}
 
-	// ChooseLoadableTextures' drag arm (0x80225918): the plate and the
-	// redline band by GetTachStyle; the rest keep the art the .fng authors.
+	// The plate and redline band by tach style; the rest keep the art the .fng authors.
 	const int ts = tachStyle(eng->redlineRpm, eng->limiterRpm);
 	static const int kDragPlateRpm[8] = { 10000, 10000, 9000, 9000, 8000, 8000, 7000, 7000 };
 	char name[48];
@@ -1824,8 +1743,7 @@ bool hud_drag_open(Hud* h, const char* nfshPath, const u8* fng, u32 fngLen,
 		}
 	}
 	nfshClose(&n);
-	// The constructor's GetTextureInfo on the plate: none, and Update hides
-	// the plate and the redline band every frame.
+	// With no plate art, neither the plate nor the redline band is drawn.
 	d->plateMissing = !d->texValid[DE_PLATE];
 
 	d->angStart = angStart;
@@ -1836,7 +1754,7 @@ bool hud_drag_open(Hud* h, const char* nfshPath, const u8* fng, u32 fngLen,
 	d->needleBase = widgetArgb(&d->w[DE_NEEDLE]);
 	d->needleColor = d->needleBase;
 	d->lastGear = 1;
-	// INIT on Shift_light chains to PulseGreen as the package goes up.
+	// The light starts on its green pulse as the package goes up.
 	d->lightScript = DL_GREEN;
 	d->lightMs = osGetTime();
 	langCopy(lang, 0x0598B065u, "Perfect Shift!", d->sPerfect, sizeof(d->sPerfect));
@@ -1867,8 +1785,8 @@ bool hud_drag_open(Hud* h, const char* nfshPath, const u8* fng, u32 fngLen,
 	return true;
 }
 
-// CalcAngleForRPMDrag (0x8010D000), the one-player sweep: the fraction of the
-// limiter across start..end, the short way round unless end is not past start.
+// Needle angle in degrees: the revs' share of the limiter across start..end, wrapping
+// through 360 when end is not past start (retail CalcAngleForRPMDrag, 0x8010D000).
 static float calcAngleForRpmDrag(float rpm, float limiter, float start, float end) {
 	float t = rpm / limiter;
 	if (!(t >= 0.0f))
@@ -1886,7 +1804,7 @@ static bool dragZoomRunning(const struct HudDrag* d, u64 nowMs) {
 	return d->msgZoom && (float)(nowMs - d->msgMs) < HUD_DRAG_ZOOM_MS;
 }
 
-// FEngSetScript(ShiftMessage, "ZoomIn") with FEngSetVisible.
+// Puts a shift message up, zooming in.
 static void dragMessage(struct HudDrag* d, const char* text, u64 nowMs) {
 	d->msgText = text;
 	d->msgZoom = true;
@@ -1894,9 +1812,7 @@ static void dragMessage(struct HudDrag* d, const char* text, u64 nowMs) {
 	d->msgVisible = true;
 }
 
-// A shown message's flag comes down, and the string goes, once ZoomIn has
-// run out. Retail keeps the flag while Player +0x58 is 6 or 7, a player state
-// no race the port runs is in.
+// Clears a shown message's flag, and hides the string, once ZoomIn has run out.
 static void dragMessageDone(struct HudDrag* d, bool* flag, u64 nowMs) {
 	if (*flag && !dragZoomRunning(d, nowMs)) {
 		*flag = false;
@@ -1908,6 +1824,7 @@ static bool dragPulseRunning(const struct HudDrag* d, int script, u64 nowMs) {
 	return d->lightScript == script && (float)(nowMs - d->lightMs) < HUD_DRAG_PULSE_MS;
 }
 
+// Starts a pulse on the shift light unless that one is still running.
 static void dragPulse(struct HudDrag* d, int script, u64 nowMs) {
 	if (!dragPulseRunning(d, script, nowMs)) {
 		d->lightScript = script;
@@ -1915,10 +1832,10 @@ static void dragPulse(struct HudDrag* d, int script, u64 nowMs) {
 	}
 }
 
-// DragTachometer::Update (0x8010C458) past its feature-mask test: the redline
-// band, the shift messages and the shift light, off the DriveTrain's shift
-// bonus for the gear the tach showed the frame before. `gear` is Car +0x444,
-// the engine's numbering.
+// Per-frame logic of the drag tach (retail DragTachometer::Update, 0x8010C458): the
+// blinking redline band, the shift messages, and the shift light with the needle's
+// colour. The light and needle go by the gear the tach showed the frame before. `gear`
+// is on the engine's numbering (0 R, 1 N, 2 first).
 static void dragTachUpdate(struct HudDrag* d, const HudFrame* f, u64 nowMs) {
 	const CarSim* s = f->sim;
 	const int gear = f->gear + 1;
@@ -1942,8 +1859,8 @@ static void dragTachUpdate(struct HudDrag* d, const HudFrame* f, u64 nowMs) {
 	} else {
 		dragMessageDone(d, &d->msgUp, nowMs);
 	}
-	// Missed Shift! is IsGrindingGears (DriveTrain +0x5C past its limit); the
-	// port's DriveTrain never grinds, so only the clearing half runs.
+	// Missed Shift! goes up when the gears grind, which the port's drivetrain never
+	// does, so only the clearing half is here.
 	dragMessageDone(d, &d->grindUp, nowMs);
 	// Short Shift! / Over Rev! on an upshift while racing that earned nothing.
 	const bool racing = f->race && f->race->stage == RACE_STAGE_RACING;
@@ -1976,8 +1893,7 @@ static void dragTachUpdate(struct HudDrag* d, const HudFrame* f, u64 nowMs) {
 		dragPulse(d, DL_RED, nowMs);
 	} else if (pot <= 0.5f) {
 		if (gear != 0) {
-			// Blend: each channel from the needle's own toward the blue,
-			// clamped to 0..255, the fraction left unclamped.
+			// Blend each channel from the needle's own toward the blue.
 			const float t = (rpm - (opt - range)) / (range * 0.5f);
 			const u32 base = d->needleBase;
 			const float from[4] = { (float)(base >> 24), (float)((base >> 16) & 0xFF),
@@ -1998,8 +1914,7 @@ static void dragTachUpdate(struct HudDrag* d, const HudFrame* f, u64 nowMs) {
 	d->lightVisible = true;
 }
 
-// One of the package's images at its authored place, turned `angleDeg` about
-// its centre placed at canvas (cx, cy).
+// One of the package's images, turned `angleDeg` about its centre at canvas (cx, cy).
 static void dragImageAt(const struct HudDrag* d, int e, float cx, float cy, float angleDeg,
 	u32 color)
 {
@@ -2015,10 +1930,9 @@ static void dragImageAt(const struct HudDrag* d, int e, float cx, float cy, floa
 		w->h * HUD_SCALE / (float)sub->height);
 }
 
-// SetVerticalBarValue (0x80107F28): `value` of `max` puts the art's top V
-// between (H - lo) / H and hi / H, H the art's height (each bar's authored
-// 256), and the image keeps its bottom edge, showing the art from that V
-// down. A V below 0 reaches past the art's top, which clamps to its edge.
+// Draws a bar that fills upward (retail SetVerticalBarValue, 0x80107F28): the image keeps
+// its bottom edge and shows its art from a V set by value / max. lo and hi are the empty
+// and full ends, in texels of the art's height. A V below 0 clamps to the top edge.
 static void dragVerticalBar(const struct HudDrag* d, int e, float value, float max, float lo,
 	float hi, u32 color)
 {
@@ -2051,8 +1965,8 @@ static void dragText(Hud* h, int e, const char* str, u32 color, C2D_Font font, f
 	drawText(h, &h->drag->w[e], dragOriginX(e), str, color, font, fontUnitPx, scale, 0.0f, dy);
 }
 
-// The drag package's frame: the elements' updates, then its objects
-// furthest first. The countdown and race-over strings are hud_draw's.
+// Draws the drag HUD: updates its elements, then draws them furthest first. The
+// countdown (cd*) and race-over (ro*) texts come from hud_draw().
 static void dragDraw(Hud* h, const HudFrame* f, u64 nowMs, C2D_Font font, float fontUnitPx,
 	const char* cdText, int cdAlpha, float cdScale, const char* roText, float roMs)
 {
@@ -2061,7 +1975,7 @@ static void dragDraw(Hud* h, const HudFrame* f, u64 nowMs, C2D_Font font, float 
 		dragTachUpdate(d, f, nowMs);
 	d->lastGear = f->gear + 1;
 
-	// The speed and units, as the cluster prints them ("%3d", 0x80326330).
+	// "%3d", as retail prints it.
 	char speed[16], gear[2] = { gearLetter(f->gear), 0 };
 	snprintf(speed, sizeof(speed), "%3d",
 		(int)(fabsf(f->speedMs) * (h->kph ? HUD_MS_TO_KPH : HUD_MS_TO_MPH)));
@@ -2111,9 +2025,8 @@ static void dragDraw(Hud* h, const HudFrame* f, u64 nowMs, C2D_Font font, float 
 			dragVerticalBar(d, e, heat, 1.0f, HUD_DRAG_HEAT_LO, HUD_DRAG_HEAT_HI, w->color);
 			break;
 		case DE_NOS_LINE:
-			// NitrousGauge's one-player drag arm: up to a full bottle the line
-			// shows what is left, past it the line is full and the
-			// gamebreaker shows the overfill; an empty one hides both.
+			// Up to a full bottle the line shows what is left. Past it the line is full
+			// and the gamebreaker shows the overfill.
 			if (nos > 0.0f)
 				dragVerticalBar(d, e, nos > 1.0f ? 1.0f : nos, 1.0f, HUD_DRAG_NOS_LO,
 					HUD_DRAG_NOS_HI, w->color);
@@ -2150,7 +2063,7 @@ static void dragDraw(Hud* h, const HudFrame* f, u64 nowMs, C2D_Font font, float 
 			dragText(h, e, h->unitText, w->color, font, fontUnitPx, 1.0f, 0.0f);
 			break;
 		case DE_RACE_TIME: {
-			// RacePosition::Update: +0x50 through PrintToString(.., 0).
+			// Held for 3 s at each new lap, see hud_draw().
 			char t[16];
 			race_print_time(h->rpTime, 0, t);
 			dragText(h, e, t, w->color, font, fontUnitPx, 1.0f, 0.0f);
@@ -2183,15 +2096,13 @@ static void dragDraw(Hud* h, const HudFrame* f, u64 nowMs, C2D_Font font, float 
 	C2D_SetTintMode(C2D_TintSolid);
 }
 
-// ---- the drift race's package, HUD_Drift.fng (TASKS.md #268 E) -------------
-// What FEngHud's constructor builds over InGameDrift.bun's screen in a drift:
-// the single race's cluster at HUD_Drift's own places; DriftGauge
-// (__10DriftGaugePCci 0x8010D6CC, Update 0x8010DABC) -- the drift angle, Too
-// Slow!, the wrong-way countdown and the King drift names; and
-// CunningStuntSpread's drift arm (UpdateDriftStunts 0x8010F780) -- the
-// running drift's points, the best drift, the multiplier with the points the
-// next one needs, and the total. The leaderboard by points is the bottom
-// screen's (hud_draw_race_stats).
+// ---- the drift race's package, HUD_Drift.fng --------------------------------
+// Drawn along with the cluster, which moves to HUD_Drift's own places:
+//   DriftGauge (0x8010D6CC, Update 0x8010DABC): the drift angle, Too Slow!, the
+//     wrong-way countdown and the King drift names;
+//   CunningStuntSpread's drift arm (0x8010F780): the running drift's points, the best
+//     drift, the multiplier with the points the next one needs, and the total.
+// The leaderboard by points is on the bottom screen (hud_draw_race_stats).
 
 typedef enum {
 	// Images first: their index is also their texture slot.
@@ -2205,7 +2116,7 @@ typedef enum {
 	DR_COUNT
 } HudDriftElem;
 
-static const char* const kDriftName[DR_COUNT] = {
+static const char* const kDriftName[DR_COUNT] = { // as kWidgetName
 	"Drift_Angle_Backing1",         // DriftGauge, registered plain with a turbo
 	"Drift_Angle_Backing3",         // and without one
 	"BestDriftBacking",             // CunningStuntSpread, registered plain
@@ -2229,16 +2140,14 @@ static const char* const kDriftName[DR_COUNT] = {
 	"Hurry_Counter",                // RacePosition +0x44
 };
 
-// DriftGauge's (its feature bits are the Gauges row's); the rest are
-// CunningStuntSpread's (the Score row's).
+// DriftGauge's (the Gauges row). The rest are the Score row's, but for the Hurry! pair.
 static bool isDriftGaugeElem(int e) {
 	return e == DR_BACKING1 || e == DR_BACKING3 || (e >= DR_ANGLE && e <= DR_COMMENT);
 }
 
-// Where canvas x = 0 lands, at the cluster's half scale: the angle meter and
-// Too Slow! keep the cluster's right edge, the strings authored on the
-// centre line go on the screen's middle, and the score block, authored
-// against the canvas's left edge, on the screen's -- the drag's mapping.
+// Where canvas x = 0 lands: the angle meter and Too Slow! keep the cluster's right edge,
+// the centre-line strings go on the screen's middle, and the score block, authored
+// against the canvas's left edge, on the screen's.
 static float driftOriginX(int e) {
 	switch (e) {
 	case DR_BACKING1: case DR_BACKING3: case DR_ANGLE: case DR_ANGLE_DEG: case DR_SLOW:
@@ -2251,40 +2160,29 @@ static float driftOriginX(int e) {
 	}
 }
 
-// 0xAARRGGBB: UpdateBonusZone's points colour in a bonus zone or past
-// traffic (else the constructor's HUD_SP_GREEN), and UpdateDriftStunts'
-// next-level figure, steady, or blinking with the green as the drift nears it.
+// 0xAARRGGBB: the points in a bonus zone or past traffic (else HUD_SP_GREEN), and the
+// next level's figure, which blinks with the green as the drift nears it.
 #define HUD_DR_BONUS 0xFFFF8020u
 #define HUD_DR_NEXT  0xFFAA8000u
-// UpdateBonusZone's test (0x80326914): either multiplier above 1.
+// A bonus zone or traffic multiplier above this counts (0x80326914).
 #define HUD_DR_BONUS_MIN 1.0f
-// UpdateDriftGauge: the angle shown is at most 90 degrees (0x803268F4).
+// The angle shown is at most this many degrees (0x803268F4).
 #define HUD_DR_ANGLE_MAX 90.0f
-// UpdateDriftMessage: a King drift's name stays up 2 s (0x803268EC).
+// How long a King drift's name stays up (0x803268EC).
 #define HUD_DR_NIFTY_SEC 2.0f
-// UpdateDriftStunts: an aborted drift's red points stay up 1 s (0x80326DC4);
-// the next level's figure blinks every next / points x 0.05 s (0x80326D78),
-// at most 0.5 s (0x80326DC8).
+// How long an aborted drift's red points stay up. The next level's figure blinks every
+// next / points x BLINK_STEP seconds, at most BLINK_MAX.
 #define HUD_DR_ABORT_SEC  1.0f
 #define HUD_DR_BLINK_STEP 0.05f
 #define HUD_DR_BLINK_MAX  0.5f
 
-// The package's scripts, decoded out of HUD_Drift.fng (scrdump), all linear;
-// colours as RGB.
-//   SlowMessage   TooSlowToGain 0xD20D8778, 400 ms, loops: (202,244,138) at
-//                 alpha 200 to 180 ms, 0 from 200. LosingMult 0xE803718D,
-//                 400 ms, loops: the same at 255 to 200 ms, 0 from 220.
-//   SP_Drift_Point, WrongWay_CountDown   INIT chains to Pulse 0x03826A28,
-//                 600 ms, loops: size 1.0 -> 0.8 -> 1.0 and 0.7 -> 0.5 -> 0.7.
-//   drift_multiplier_text   INIT (48,207,48) at 0.9; Highlight 0x249DB7B7,
-//                 600 ms then INIT: green 207 -> 249, alpha 255 -> 0, size
-//                 0.9 -> 1.2.
-//   SP_DRIFT_TOTAL, Style_TotalDrift_Title   INIT (207,233,242) at 200 and
-//                 (192,192,192); Highlight, 400 ms then INIT: (48,207,48)
-//                 and (143,430,16) -- green clamped -- in turn, 100 ms each
-//                 with 20 ms between.
-//   Angle_Indicator_DATA, Angle_degrees   NoTurbo 0x466443C8 moves them 73
-//                 right; Turbo 0x03CAE38B leaves them.
+// The package's scripts, from HUD_Drift.fng:
+//   SlowMessage: TooSlowToGain and LosingMult, two blinks, looping.
+//   SP_Drift_Point, WrongWay_CountDown: Pulse, a size pulse, looping.
+//   drift_multiplier_text: Highlight, grows and fades when the level goes up.
+//   SP_DRIFT_TOTAL, Style_TotalDrift_Title: Highlight, two greens in turn when a drift
+//     is banked (kDrTotalHiT is the blend between them).
+//   Angle_Indicator_DATA, Angle_degrees: NoTurbo moves them HUD_DR_NO_TURBO_DX right.
 #define HUD_DR_SLOW_MS 400.0f
 static const float kDrTooSlowMs[4] = { 0.0f, 180.0f, 200.0f, 400.0f };
 static const float kDrTooSlowA[4] = { 200.0f, 200.0f, 0.0f, 0.0f };
@@ -2310,6 +2208,7 @@ static const float kDrTotalHiT[8] = { 0.0f, 0.0f, 1.0f, 1.0f, 0.0f, 0.0f, 1.0f, 
 // SlowMessage's script.
 enum { DS_SLOW_INIT, DS_SLOW_TOO_SLOW, DS_SLOW_LOSING };
 
+// The open drift package. +0x offsets are DriftGauge's or CunningStuntSpread's fields.
 struct HudDrift {
 	HudWidget w[DR_COUNT];
 	int order[DR_COUNT];
@@ -2317,8 +2216,7 @@ struct HudDrift {
 	C3D_Tex tex[DR_IMAGES];
 	Tex3DS_SubTexture sub[DR_IMAGES];
 	bool texValid[DR_IMAGES];
-	// The cluster as hud_open read it out of HUD_SingleRace.fng, put back on
-	// close.
+	// The cluster's widgets as HUD_SingleRace.fng has them, put back on close.
 	HudWidget saved[HE_COUNT];
 	bool turbo;              // the constructor's Turbo / NoTurbo choice
 	u64 openMs;              // when the INIT -> Pulse chains started
@@ -2351,9 +2249,8 @@ struct HudDrift {
 	char sGain[32];          // 0xE03EF7A4
 	char sMax[16];           // 0xCC62C8BE
 
-	// RacePosition's drift arm (#464): Hurry_Counter's time left, and
-	// Hurry_Text's QueuedMessageSwapper -- "Hurry!" queued as the seconds
-	// left reach each even number, up 1.5 s (0x80326114) a time.
+	// The Hurry! timer: its time left, and the "Hurry!" message, shown for a moment as
+	// the seconds left reach each even number.
 	bool hurryOn;
 	char hurryCount[16];
 	int hurryLast;           // the even second last queued
@@ -2427,9 +2324,9 @@ bool hud_drift_open(Hud* h, const char* nfshPath, const u8* fng, u32 fngLen, boo
 	}
 	nfshClose(&n);
 
-	// The cluster's widgets go to HUD_Drift's places. Their textures stay the
-	// ones hud_open loaded -- both screens author the same art -- and so do
-	// the car's tints. What this screen has no widget for is not drawn.
+	// Move the cluster's widgets to HUD_Drift's places. Their textures stay the ones
+	// hud_open loaded, as both screens author the same art, and so do the car's tints.
+	// Widgets this screen lacks are skipped.
 	memcpy(d->saved, h->w, sizeof(h->w));
 	bool skip[HE_COUNT];
 	int moved = 0;
@@ -2458,8 +2355,7 @@ bool hud_drift_open(Hud* h, const char* nfshPath, const u8* fng, u32 fngLen, boo
 		d->order[j] = e;
 	}
 
-	// The constructors' strings: SlowMessage's language hash, the next
-	// level's line and its top.
+	// The fixed strings.
 	langCopy(lang, 0xB8387A0Bu, "Too Slow!", d->w[DR_SLOW].text, sizeof(d->w[DR_SLOW].text));
 	langCopy(lang, 0xE03EF7A4u, "Gain %dX with:", d->sGain, sizeof(d->sGain));
 	langCopy(lang, 0xCC62C8BEu, "MAX", d->sMax, sizeof(d->sMax));
@@ -2469,8 +2365,8 @@ bool hud_drift_open(Hud* h, const char* nfshPath, const u8* fng, u32 fngLen, boo
 	d->openMs = osGetTime();
 	d->pointsColor = HUD_SP_GREEN;
 	d->trapColor = HUD_DR_NEXT;
-	// The constructor's UpdateHypoMultiplier(0): "X0", +0x84 = 0. The total
-	// keeps the screen's own text until the first drift is banked.
+	// "X0" to start with. The total keeps the screen's own text until the first drift is
+	// banked.
 	snprintf(d->mult, sizeof(d->mult), "X0");
 	snprintf(d->total, sizeof(d->total), "%s", d->w[DR_TOTAL].text);
 	h->driftPkg = d;
@@ -2482,8 +2378,8 @@ bool hud_drift_open(Hud* h, const char* nfshPath, const u8* fng, u32 fngLen, boo
 	return true;
 }
 
-// "Gain %dX with:" with `n` in place of the %d, the language string never
-// used as a format itself.
+// "Gain %dX with:" with `n` in place of the %d. The language string is never used as a
+// format itself.
 static void driftGainText(const char* fmt, int n, char* out, size_t cap) {
 	const char* p = strstr(fmt, "%d");
 	if (!p) {
@@ -2493,8 +2389,8 @@ static void driftGainText(const char* fmt, int n, char* out, size_t cap) {
 	snprintf(out, cap, "%.*s%d%s", (int)(p - fmt), fmt, n, p + 2);
 }
 
-// UpdateHypoMultiplier (0x8010F670): Highlight when the level went up, then
-// "X%$d".
+// The multiplier's text, highlighted when the level went up (retail UpdateHypoMultiplier,
+// 0x8010F670).
 static void driftHypoMult(struct HudDrift* d, int level, u64 nowMs) {
 	if (d->lastLevel < level) {
 		d->multHi = true;
@@ -2506,17 +2402,14 @@ static void driftHypoMult(struct HudDrift* d, int level, u64 nowMs) {
 	d->lastLevel = level;
 }
 
-// One frame of the package's elements: DriftGauge::Update on the Gauges row,
-// then UpdateStylePoints' drift arm and UpdateDriftStunts on the Score row.
+// One frame of the drift HUD's logic: the Hurry! timer, then the gauge (Gauges row), then
+// the points, multiplier and total (Score row).
 static void driftUpdate(struct HudDrift* d, const HudFrame* f, u64 nowMs) {
 	const HudDriftFrame* in = &f->dr;
 	const s32 now = f->worldNow;
-	// RacePosition::Update's drift arm (0x801083F8, #464): Hurry_Counter
-	// shows the timer's time left through Timer::PrintToString(.., 0); as
-	// the time left comes within a frame above an even second, "Hurry!" is
-	// queued on Hurry_Text's swapper, which holds each message 1.5 s.
-	// Off again once it runs out: the player is finished at that moment
-	// (Race::Update), as DriftGauge::UpdateCountdown drops its own counter.
+	// Hurry!: the counter shows the time left, and the message goes up as that comes
+	// down to each even second. Both go once it runs out, when the player is finished
+	// (retail RacePosition::Update, 0x801083F8).
 	d->hurryOn = in->hurryLeft > 0.0f;
 	if (d->hurryOn) {
 		race_print_time((s32)(in->hurryLeft * 4000.0f), 0, d->hurryCount);
@@ -2532,13 +2425,12 @@ static void driftUpdate(struct HudDrift* d, const HudFrame* f, u64 nowMs) {
 		d->totalHi = false;
 
 	if (f->gauges) {
-		// UpdateDriftGauge: none in reverse; at most 90.
+		// The angle: none in reverse.
 		float a = f->gear < 0 ? 0.0f : fabsf(in->yawDeg);
 		if (a > HUD_DR_ANGLE_MAX)
 			a = HUD_DR_ANGLE_MAX;
 		snprintf(d->angle, sizeof(d->angle), "%d", (int)a);
-		// UpdateSlowMessage: LosingMult first, then TooSlowToGain; each
-		// script set once and left looping.
+		// Losing the multiplier wins over Too Slow!. A script is set once, then loops.
 		d->slowVisible = in->losing || in->tooSlow;
 		if (d->slowVisible) {
 			const int want = in->losing ? DS_SLOW_LOSING : DS_SLOW_TOO_SLOW;
@@ -2547,10 +2439,10 @@ static void driftUpdate(struct HudDrift* d, const HudFrame* f, u64 nowMs) {
 				d->slowMs = nowMs;
 			}
 		}
-		// UpdateBonusZone -> SetDriftPointsColor.
+		// The points' colour.
 		d->pointsColor = in->bonus > HUD_DR_BONUS_MIN || in->dodge > HUD_DR_BONUS_MIN ?
 			HUD_DR_BONUS : HUD_SP_GREEN;
-		// ShowNiftyDriftyMessage, then UpdateDriftMessage.
+		// The King drift's name.
 		if (in->nifty) {
 			d->commentUp = true;
 			d->commentAt = now;
@@ -2563,9 +2455,8 @@ static void driftUpdate(struct HudDrift* d, const HudFrame* f, u64 nowMs) {
 	if (!f->score)
 		return;
 
-	// UpdateStylePoints (0x8010FFD0), its drift arm: the DRIFT moment, each
-	// frame it is listed, even at 0 points. An aborted one keeps the points
-	// it had, and takes the King drift's name down.
+	// Take up the DRIFT moment, each frame it is listed, even at 0 points. An aborted one
+	// keeps the points it had, and takes the King drift's name down.
 	HudStunt* s = &d->slot;
 	for (int i = 0; i < f->stuntCount; i++) {
 		const StyleUp* m = &f->stunts[i];
@@ -2586,13 +2477,13 @@ static void driftUpdate(struct HudDrift* d, const HudFrame* f, u64 nowMs) {
 		snprintf(s->name, sizeof(s->name), "%s", m->name ? m->name : "");
 	}
 
-	// UpdateDriftStunts: the best drift, then the moment's strings -- up the
-	// frames it is listed, and an aborted one in red for a second.
+	// The best drift, then the moment's strings: up while it is listed, and red for a
+	// second when aborted.
 	stuntGrouped((int)in->best, d->best, sizeof(d->best));
 	d->spVisible = false;
 	if (s->drawn) {
 		d->spVisible = true;
-		// DrawStunt's DRIFT arm: the points whole, no sign or multiplier.
+		// The points whole, with no sign or multiplier.
 		const bool red = s->aborted || s->points < 0.0f;
 		stuntGrouped((int)s->points, d->points, sizeof(d->points));
 		snprintf(d->title, sizeof(d->title), "%s", s->name);
@@ -2643,6 +2534,7 @@ static void driftUpdate(struct HudDrift* d, const HudFrame* f, u64 nowMs) {
 	}
 }
 
+// One of the package's strings. `size` is the script's size, 0 to keep the authored one.
 static void driftText(Hud* h, const struct HudDrift* d, int e, const char* str, u32 color,
 	C2D_Font font, float fontUnitPx, float size, float dx)
 {
@@ -2668,8 +2560,7 @@ static u8 driftClamp(float v) {
 	return (u8)(v < 0.0f ? 0.0f : (v > 255.0f ? 255.0f : v));
 }
 
-// One of the package's objects as its scripts have it now. `size` 0 keeps the
-// authored size.
+// Draws one of the package's widgets as its scripts have it now.
 static void driftDrawElem(Hud* h, struct HudDrift* d, int e, const HudFrame* f, u64 nowMs,
 	C2D_Font font, float fontUnitPx)
 {
@@ -2684,7 +2575,7 @@ static void driftDrawElem(Hud* h, struct HudDrift* d, int e, const HudFrame* f, 
 	switch (e) {
 	case DR_BACKING1:
 	case DR_BACKING3:
-		// The constructor registers the one its Turbo / NoTurbo choice uses.
+		// One backing for a turbo car, the other for one without.
 		if ((e == DR_BACKING1) == d->turbo)
 			driftImage(d, e);
 		break;
@@ -2710,7 +2601,7 @@ static void driftDrawElem(Hud* h, struct HudDrift* d, int e, const HudFrame* f, 
 		}
 		break;
 	case DR_WW_COUNT:
-		// UpdateCountdown: "%$1.1f" of the seconds left, hidden at none.
+		// Seconds left, hidden at none.
 		if (f->dr.wrongWaySec > 0.0f) {
 			char t[16];
 			snprintf(t, sizeof(t), "%.1f", f->dr.wrongWaySec);
@@ -2781,19 +2672,16 @@ static void driftDrawElem(Hud* h, struct HudDrift* d, int e, const HudFrame* f, 
 	}
 }
 
-// FEngSetLanguageHash, FEngSetVisible and FEngSetScript("ZoomIn") on
-// Out_Run_Message: a new line restarts the script.
+// Puts an Outrun message up. A new line restarts its ZoomIn.
 static void gaMessage(Hud* h, const char* text, u64 nowMs) {
 	snprintf(h->orText, sizeof(h->orText), "%s", text);
 	h->orShown = true;
 	h->orStartMs = nowMs;
 }
 
-// SetHorizontalBarValue (0x8010805C) on Getaway_Distance_Bar: `value` (of 1)
-// puts the art's right U between (W - lo) / W and 1 - hi / W, W the art's
-// authored 256, and the image keeps its left edge -- so the bar shows the art
-// from its left edge to pixel 99 at 0 and to 255 at 1. The art is clear up
-// to pixel 99, which is the empty meter.
+// Draws the Outrun bar (retail SetHorizontalBarValue, 0x8010805C): the image keeps its
+// left edge and shows its art up to a U set by `value`, 0..1. The art is clear up to
+// pixel 99, so that is the empty meter.
 static void gaDrawBar(Hud* h, float value, u32 argb) {
 	const int e = HE_GA_BAR;
 	if (!h->texValid[e])
@@ -2823,10 +2711,9 @@ void hud_draw(Hud* h, const HudFrame* f, C2D_Font font, float fontUnitPx) {
 	const u64 nowMs = osGetTime();
 	wrongWayUpdate(h, f->wrongWay, nowMs);
 
-	// ShowcaseRewardIndicator::Update (SpeedPS.elf 0x80108BB0), which only
-	// runs while the HUD is up -- a shoot's preview and magazine modes take
-	// it down, so the line QueueMessage left waits for the street to be back:
-	// its frames counted down, then the text printed and ZoomIn started.
+	// The photo shoot's reward line. This only runs while the HUD is up, and a shoot's
+	// preview and magazine take it down, so a queued line waits for the street to be back
+	// (retail ShowcaseRewardIndicator::Update, SpeedPS.elf 0x80108BB0).
 	if (h->crQueued && h->crDelay > 0)
 		h->crDelay--;
 	if (h->crQueued && h->crDelay == 0) {
@@ -2835,13 +2722,9 @@ void hud_draw(Hud* h, const HudFrame* f, C2D_Font font, float fontUnitPx) {
 		h->crStartMs = nowMs;
 	}
 
-	// CunningStuntSpread. FEUpdateStylePoints hands it the listed moments only
-	// while the HUD's feature mask has 0x20000 (the Score row), and Update
-	// runs on the same bit; without it HudElement::Toggle hides the strings.
-	// PORT: retail's WorldTimer never goes back; the port's car clock starts
-	// again with a new car, and the list goes with it.
-	// In a drift its own package takes the list (driftUpdate): Update's drift
-	// arm draws the DRIFT moment alone, never the regular list.
+	// The style moments, with the Score row on. A drift's own package takes the list
+	// instead. PORT: retail's WorldTimer never goes back, but the port's restarts with a
+	// new car, and the queue is dropped with it.
 	struct HudDrift* dp = h->driftPkg && f->drift ? h->driftPkg : NULL;
 	if (f->worldNow < h->spLastNow) {
 		stuntReset(h);
@@ -2859,12 +2742,9 @@ void hud_draw(Hud* h, const HudFrame* f, C2D_Font font, float fontUnitPx) {
 		stuntUpdate(h, f->worldNow, f->nosFitted);
 	}
 
-	// GetAwayMeter::Update (0x8011252C). Without feature 0x40, Hide: the group
-	// InActive and, once the race type is no longer 7, Show's counter back to
-	// 0. With it, Show, then the lead d (<= 0 ahead): Distance_Number's
-	// "Ahead" / "Behind" pulse and the bar's colour, the lead's change while
-	// the race is in stage 4 told by Out_Run_Message, the bar at |d| / D and
-	// the number at -d, in metres or (ConvertMetersToFeet) feet.
+	// The Outrun meter (retail GetAwayMeter::Update, 0x8011252C). `d` is the gap, <= 0
+	// ahead: it picks the bar's colour and the number's pulse, and a change of sign while
+	// racing puts up the lead-change message.
 	const HudGetaway* ga = &f->ga;
 	char gaNumber[16] = "";
 	const char* gaUnit = "";
@@ -2875,10 +2755,8 @@ void hud_draw(Hud* h, const HudFrame* f, C2D_Font font, float fontUnitPx) {
 		h->gaShow = 0;
 		h->gaPulse = 0;
 	} else {
-		// Show (0x801128EC): "Active" once the counter has reached 4; on its
-		// way, at 3, Out_Run_Message's ZoomIn with "Outrun Challenge
-		// Accepted" -- "Lose Them!" when the player leads, "Catch Them!"
-		// when it chases.
+		// The challenge message goes up on the fourth frame, the meter itself on the
+		// fifth (retail Show, 0x801128EC).
 		if (h->gaShow == 4)
 			h->gaActive = true;
 		else if (h->gaShow == 3)
@@ -2919,21 +2797,17 @@ void hud_draw(Hud* h, const HudFrame* f, C2D_Font font, float fontUnitPx) {
 	const u32 gearColor = argbToC2d(f->clutchOut ? HUD_GEAR_SHIFTING : HUD_GEAR_ENGAGED);
 	const float turboNeedle = turboNeedleAngle(f->turboBoost);
 
-	// NitrousGauge::Update (0x8010D324), the path one human player outside a
-	// drag race takes (TheRaceParameters +0x24 == 1, +0x40 and
-	// g_tweakIsDragRace clear -- the port has neither split screen nor drag
-	// races, whose bars are SetHorizontal/VerticalBarValue on NOS_Line).
-	// Nothing left hides the line and the gamebreaker. Up to 1 the line is
-	// hidden and the gamebreaker shows what is left through NOS_Mask; past 1
-	// the line is up whole and the gamebreaker, in the overfill colour, shows
-	// the overfill.
+	// The nitrous arc. Up to 1 the gamebreaker shows what is left through its mask and
+	// the line is hidden; past 1 the line is up whole and the gamebreaker, in the overfill
+	// colour, shows the overfill. An empty bottle hides both. (retail NitrousGauge::Update,
+	// 0x8010D324; the drag's bars are in dragDraw.)
 	const float nosPct = f->nos;
 	const bool nosOver = nosPct > 1.0f;
 	const float nosMaskDeg = HUD_NOS_MASK_FULL -
 		(HUD_NOS_MASK_SWEEP - (nosOver ? nosPct - 1.0f : nosPct) * HUD_NOS_MASK_SWEEP);
 
-	// The race widgets' text, LapCounter::Update (0x80109E10), Countdown::
-	// Update (0x8010E8C8) and RaceOverMessage::Update (0x8010E1B4) in turn.
+	// The race widgets' text: the lap box (LapCounter::Update, 0x80109E10), the countdown
+	// (0x8010E8C8) and the race-over message (0x8010E1B4).
 	const Race* r = f->race;
 	splitTimeUpdate(h, f);
 	char lapNumber[8] = "", numLaps[12] = "", curTime[16] = "", titleTime[16] = "";
@@ -2945,8 +2819,7 @@ void hud_draw(Hud* h, const HudFrame* f, C2D_Font font, float fontUnitPx) {
 	int cdAlpha = 0;
 	char roText[128] = "";
 	float roMs = 0.0f;
-	// RacePosition::Update's RaceTime: the race time, held 3 s (0x8032612C)
-	// from each lap the car begins.
+	// The drag's race time, held 3 s from each lap the car begins.
 	if (r && f->racePos) {
 		if (r->car.newLap)
 			h->rpNewLapAt = r->now;
@@ -2955,13 +2828,10 @@ void hud_draw(Hud* h, const HudFrame* f, C2D_Font font, float fontUnitPx) {
 	}
 	if (r) {
 		const RacingCar* car = &r->car;
-		// TheRaceParameters - 0x104E < 6: the six drift tracks 4174..4179
-		// count percent, as a sprint does.
+		// The six drift tracks, 4174..4179, count percent as a sprint does.
 		const bool drift = (unsigned)(r->params.track - 0x104E) < 6u;
 		const float done = car->lapExact > 0.0f ? car->lapExact : 0.0f;
 		if (drift || r->params.pointToPoint) {
-			// The sprint arm takes this layout on every build region but 2;
-			// the drift arm always does.
 			snprintf(numLaps, sizeof(numLaps), "%3d%%", (int)(done * 100.0f));
 			lapText = h->sCompleted;
 		} else {
@@ -3000,25 +2870,18 @@ void hud_draw(Hud* h, const HudFrame* f, C2D_Font font, float fontUnitPx) {
 			else
 				snprintf(cdText, sizeof(cdText), "%d", cd);
 			const float ratio = race_countdown_ratio(r);
-			// bCos of ratio x 90 degrees in bAngle units (0x803269B8 = 90,
-			// 0x803269BC = 65536, / 0x168), times 255 (0x803269C0).
+			// Fades out along a quarter cosine as it grows. bAngle units, 65536 to the turn.
 			const int ang = ((int)(ratio * 90.0f * 65536.0f) / 0x168) & 0xFFFF;
 			int a = (int)(cosf((float)ang * (2.0f * (float)M_PI / 65536.0f)) * 255.0f);
 			a = a < 0 ? 0 : (a > 255 ? 255 : a);
 			const HudWidget* w = &h->w[HE_COUNTDOWN];
 			cdColor = C2D_Color32(w->rgba[0], w->rgba[1], w->rgba[2], (u8)a);
 			cdAlpha = a;
-			// 2 x ratio + 1 (0x803269D0).
 			cdScale = ratio + ratio + 1.0f;
 		}
 
-		// The reasons the port's races end on, with one human racer
-		// (TheRaceParameters +0x24, so no "%s\n%s %s" place line) in the
-		// career (DAT_803CE800 1, not the 8 / 0x200 modes that add
-		// 0xE863DD5C): reason 1 "%s %s", "Your time:" and
-		// PrintToString(raceTime, 0); 8, the drag's blown engine, and 9, its
-		// totaled car, a line of their own.
-		// The LAN Outrun's two (#488), reasons 6 and 7 on the race's own car.
+		// The race-over message by finish reason: 1 the time or a drift's score, blown
+		// engine and totaled car a line of their own, and the LAN Outrun's won / lost.
 		const bool otr = car->finished && (car->finishReason == RACE_FINISH_OUTRUN_WON ||
 			car->finishReason == RACE_FINISH_OUTRUN_LOST);
 		const bool ro = car->finished && (car->finishReason == 1 || otr ||
@@ -3029,9 +2892,7 @@ void hud_draw(Hud* h, const HudFrame* f, C2D_Font font, float fontUnitPx) {
 				h->roStartedAt = now;
 			}
 			if (otr) {
-				// Reason 6's "You Won the Outrun!" / 7's "You Lost the
-				// Outrun!" and the time. PORT: no Bank Reward line -- a LAN
-				// race pays no purse.
+				// PORT: no Bank Reward line, as a LAN race pays no purse.
 				char t[16];
 				race_print_time(car->raceTime, 0, t);
 				snprintf(roText, sizeof(roText), "%s\n%s %s",
@@ -3042,7 +2903,7 @@ void hud_draw(Hud* h, const HudFrame* f, C2D_Font font, float fontUnitPx) {
 			} else if (car->finishReason == RACE_FINISH_TOTALED) {
 				snprintf(roText, sizeof(roText), "%s", h->sTotaled);
 			} else if (f->drift || drift) {
-				// The drift arm: "%s %$d" of 0x13640DE9 and the banked points.
+				// A drift shows the banked points.
 				char g[16];
 				stuntGrouped(f->driftScore, g, sizeof(g));
 				snprintf(roText, sizeof(roText), "%s %s", h->sYourScore, g);
@@ -3054,11 +2915,7 @@ void hud_draw(Hud* h, const HudFrame* f, C2D_Font font, float fontUnitPx) {
 			roMs = (float)(now - h->roStartedAt) * 0.25f;
 		}
 	} else if (ga->overUp) {
-		// The Outrun's, once EndGetAway has put the race type back to 0
-		// (ShouldWeShowRaceOverMessage, 3 s): reason 6 "%s\n%s %s\n%s %$d" of
-		// "You Won the Outrun!", "Your time:", the time, "Bank Reward:" and
-		// the purse; reason 7 "%s\n%s %s" of "You Lost the Outrun!" and the
-		// time. The script runs from the finish.
+		// The Outrun's, won (with the purse) or lost, timed from the finish.
 		char t[16], g[16];
 		race_print_time((s32)(ga->raceSec * 4000.0f), 0, t);
 		if (ga->won) {
@@ -3116,10 +2973,8 @@ void hud_draw(Hud* h, const HudFrame* f, C2D_Font font, float fontUnitPx) {
 			// Never drawn itself: it is what the gamebreaker is cut by.
 			break;
 		case HE_SHIFT:
-			// #500, Tachometer::Update (0x8010953C): Shift_light is up while
-			// the tach's revs are past GetOptimalShiftUpRPM(gear) less
-			// PerfectShiftSplit (0.95) x GetPerfectShiftRange(gear) -- the
-			// DriveTrain's PerfectShiftMaxRPMDiff[class][gear] x its scale.
+			// Up while the revs are past the optimal shift point, less most of the
+			// perfect-shift range (retail Tachometer::Update, 0x8010953C).
 			if (f->sim) {
 				const int g = f->sim->dtGear;
 				const float opt = carsim_optimal_shift_rpm_gear(f->sim, g);
@@ -3204,8 +3059,7 @@ void hud_draw(Hud* h, const HudFrame* f, C2D_Font font, float fontUnitPx) {
 			break;
 		case HE_GA_NUMBER:
 			if (h->gaActive) {
-				// "Ahead" / "Behind", 800 ms, looping: alpha 255 -> 200 ->
-				// 255 and size 0.7 -> 0.5 -> 0.7 at 0 / 400 / 800 ms.
+				// The looping pulse, see kGaPulse*.
 				const HudWidget* w = &h->w[e];
 				const float ms = fmodf((float)(nowMs - h->gaPulseMs), HUD_GA_PULSE_MS);
 				const int a = (int)scriptTrack(kGaPulseKeyMs, kGaPulseAlpha, 3, ms);
@@ -3234,7 +3088,7 @@ void hud_draw(Hud* h, const HudFrame* f, C2D_Font font, float fontUnitPx) {
 			}
 			break;
 		case HE_SPLIT_TEXT:
-			// ZoomIn's script, then INIT's alpha 0 until Update hides it.
+			// ZoomIn's script; after it the string is up but invisible.
 			if (r && h->stZoomed) {
 				const float ms = (float)(r->now - h->stZoomAt) * 0.25f;
 				if (ms < 0.0f || ms >= HUD_ST_MS)
@@ -3278,8 +3132,7 @@ void hud_draw(Hud* h, const HudFrame* f, C2D_Font font, float fontUnitPx) {
 	C2D_SetTintMode(C2D_TintSolid);
 }
 
-// "%$d": the amount with its thousands grouped and no currency sign, the way
-// FEngPrintf prints the flag.
+// The amount with its thousands grouped and no currency sign ("%$d").
 static void groupDigits(int v, char* out, size_t cap) {
 	char d[16];
 	const int n = snprintf(d, sizeof(d), "%d", v < 0 ? -v : v);
@@ -3297,10 +3150,8 @@ static void groupDigits(int v, char* out, size_t cap) {
 void hud_show_showcase_reward(Hud* h, int magType, int baseReward, int starReward) {
 	if (!h)
 		return;
-	// QueueMessage (0x80108B90): the type, four frames, the two amounts.
-	// Update prints "%s%s: %$d" -- the label, the language's own space before
-	// a colon (none in English) and the sum -- for a magazine (1, 3) or a DVD
-	// cover (2, 4); any other type leaves the last text.
+	// Types 1 and 3 are a magazine, 2 and 4 a DVD cover; any other leaves the last text
+	// (retail QueueMessage, 0x80108B90).
 	char amt[24];
 	groupDigits(baseReward + starReward, amt, sizeof(amt));
 	if (magType == 1 || magType == 3)
@@ -3332,42 +3183,33 @@ void hud_debug_outrun(Hud* h) {
 	}
 }
 
-// ---- the race stats on the bottom screen (TASKS.md #268 D) ------------------
-// RacePosition and LeaderBoard (hud.h). Retail draws them in the canvas's
-// top-right corner over the street; the port moves them beside the race's
-// minimap on the bottom screen (CONTINUE.MD 1a #17). The block keeps its .fng
-// layout, mapped whole into the column: PositionBacking's left edge to
-// LBBacking's right fills the column's width, the backing's top at its top.
-// Retail's backing runs off the canvas's right edge and the column's runs off
-// the screen's the same way.
+// ---- the race stats on the bottom screen ------------------------------------
+// PORT: retail draws RacePosition and LeaderBoard in the canvas's top-right corner; here
+// they sit beside the race's minimap. The block keeps its .fng layout, scaled so that
+// PositionBacking's left edge to LBBacking's right fills the column's width.
 
-#define HUD_ST_MARGIN 4.0f
-// LeaderBoard::Update's two holds (0x80326598 / 0x80326594), in seconds.
+#define HUD_ST_MARGIN 4.0f // pixels round the block
+// How long the leaderboard shows the gaps, then the names (0x80326598 / 0x80326594).
 #define HUD_LB_TIMES_SEC 10.0f
 #define HUD_LB_NAMES_SEC 2.0f
-// The rows' "SetPlayerColor" scripts: LBData to (202,244,138), LBBacking to
-// opaque black. "Init" puts back the colours the .fng authors.
+// The player's row: its text and its backing.
 #define HUD_LB_PLAYER_TEXT C2D_Color32(202, 244, 138, 255)
 #define HUD_LB_PLAYER_BACK C2D_Color32(0, 0, 0, 255)
 
-// TimeAroundTrackTable (ctor 0x80225DDC, GetTimeAroundTrack 0x80226568): the
-// seconds `lap` laps round the route take, never fewer than none. Retail
-// builds it from the TrackRoutePoints' posted speeds; with no route points
-// every entry is the default 40 m/s (0x8033AD7C) over the route's length.
-// PORT: the posted speeds are not packed (race.c, extrapolateRaceTime), so
-// the table is always that fallback.
+// Seconds that `lap` laps of the route take, never fewer than none. PORT: retail builds a
+// table from the route points' posted speeds (TimeAroundTrackTable, 0x80225DDC). Those
+// aren't packed, so this is always its fallback, 40 m/s over the route's length.
 #define HUD_TAT_SPEED 40.0f
 static float timeAroundTrack(float lap, float routeLen) {
 	return (lap > 0.0f ? lap : 0.0f) * routeLen / HUD_TAT_SPEED;
 }
 
-// Timer::SetTime(float), seconds to ticks.
+// Seconds to ticks.
 static s32 secTicks(float sec) { return (s32)(sec * 4000.0f); }
 
-// CalculateSplitTime (0x8022A0C0): how far `car` runs behind the player `pl`,
-// in ticks -- negative for a car ahead. A finish is reason 1.
-// PORT: gameMode 7's arm, a distance difference, is left out: every port race
-// is mode 1, and DeterminRaceInfo gives mode 7 no leaderboard.
+// How far `car` runs behind the player `pl`, in ticks, negative for a car ahead (retail
+// CalculateSplitTime, 0x8022A0C0). A car that is home (reason 1) is measured by its
+// finishing time.
 static s32 calcSplitTime(const Race* r, const RacingCar* car, const RacingCar* pl, float len) {
 	if (car->finishReason == 1) {
 		if (pl->finishReason == 1)
@@ -3391,8 +3233,7 @@ static const RacingCar* carInPlace(const Race* r, int place) {
 	return NULL;
 }
 
-// SplitTime::ZoomIn (0x8010AB78): once per showing, ZoominGreen for a time at
-// or under 0, else ZoominRed, and the string visible.
+// Puts the split time up, once per showing, green at or under 0 and red above.
 static void splitTimeZoomIn(Hud* h, const Race* r) {
 	if (h->stZoomed)
 		return;
@@ -3407,15 +3248,13 @@ static void splitTimeZoomIn(Hud* h, const Race* r) {
 	}
 }
 
-// SplitTime::Update (Speed.elf 0x8010A6F4, SPEED2.EXE 0x4DA090) on the
-// player's RacingCar, with ShowRaceLeader / ShowLapRecord / ShowBestLap /
-// ShowLastLap (0x8010A870 / 0x8010AA70 / 0x8010A978 / 0x8010AAE4). Nothing
-// new this frame: 3 s after ZoomIn the string goes. A new boundary or lap:
-// the row's time, printed with a sign (PrintToString flags 2), and ZoomIn.
+// Shows a split time when the player passes a section or lap line, measured as the Split
+// Time row says, and drops it 3 s later (retail SplitTime::Update, Speed.elf 0x8010A6F4,
+// SPEED2.EXE 0x4DA090).
 static void splitTimeUpdate(Hud* h, const HudFrame* f) {
 	const Race* r = f->race;
-	// Feature 0x80 (SPEED2.EXE 0x5F33DD): a race, outside a drift, with the
-	// row on. The drag's own package has no SplitTimeText.
+	// Only in a race, outside a drift, with the row on. The drag's package has no string
+	// for it.
 	if (!r || f->drift || f->drag || f->splitTime > 3) {
 		h->stZoomed = false;
 		return;
@@ -3469,8 +3308,8 @@ static void splitTimeUpdate(Hud* h, const HudFrame* f) {
 	splitTimeZoomIn(h, r);
 }
 
-// GetLocalizedOrdinal (0x80121394): 10 has its own key, the rest go by their
-// last digit (OrdinalHashes: th st nd rd, then th).
+// "st", "nd"... for a place: 10 has its own key, the rest go by their last digit (retail
+// GetLocalizedOrdinal, 0x80121394).
 static const char* localizedOrdinal(const Hud* h, int n) {
 	if (n == 10)
 		return h->sOrd10;
@@ -3478,11 +3317,9 @@ static const char* localizedOrdinal(const Hud* h, int n) {
 	return h->sOrd[d < 4 ? d : 0];
 }
 
-// SortLists (0x8010BD94): which race places the four rows show, as slots
-// (place - 1). Row 0 the leader; then the cars just ahead of the player, as
-// many as leave a row for it, nearest last; the player unless it leads; then
-// the cars behind it until the rows are full. Rows it leaves are 0 (Update's
-// bMemSet), the leader.
+// Picks which race places the four rows show, as slots (place - 1). Row 0 is the leader,
+// then the cars just ahead of the player, the player unless it leads, and the cars
+// behind until the rows are full. Unused rows are 0 (retail SortLists, 0x8010BD94).
 static void lbSortRows(int playerPos, int count, int* rows) {
 	int ahead[HUD_LB_ROWS], behind[HUD_LB_ROWS], nA = 0, nB = 0;
 	int left = HUD_LB_ROWS - 1, a = playerPos - 2, b = playerPos;
@@ -3538,9 +3375,7 @@ static void statText(Hud* h, const HudStatMap* m, const HudWidget* w, const char
 			0.0f, 0.0f);
 }
 
-// RacePosition::Update's three strings: the player's place, its ordinal and
-// "/" the race's car count -- in a drift, the place on DriftManager's
-// leaderboard and its length.
+// Draws the place, its ordinal and "/" the car count.
 static void statPosition(Hud* h, const HudStatMap* m, const HudWidget* number,
 	const HudWidget* nth, const HudWidget* racers, int pos, int count, C2D_Font font,
 	float fontUnitPx)
@@ -3568,10 +3403,8 @@ void hud_draw_race_stats(Hud* h, const HudRaceStats* s, C2D_Font font, float fon
 		playerPos = s->driftPos;
 		posCount = s->driftCount;
 	}
-	// DeterminRaceInfo (0x80216344): RacePosition's 0x200 with the Position
-	// row on unless the race is one car; LeaderBoard's 0x800000 with the
-	// Leaderboard row on outside a drag (and online play, mode 7 and free
-	// run, which the port does not have).
+	// What shows: the place in a race of more than one car with the Position row on, the
+	// leaderboard outside a drag with its own row on (retail DeterminRaceInfo, 0x80216344).
 	const bool showPos = s->racePos && posCount > 1 && playerPos > 0;
 	const bool showLb = s->leaderboard && !s->drag && count > 0 && playerPos > 0;
 
@@ -3586,8 +3419,7 @@ void hud_draw_race_stats(Hud* h, const HudRaceStats* s, C2D_Font font, float fon
 	m.y0 = y + HUD_ST_MARGIN - (back->found ? back->y - back->h * 0.5f : -214.0f) * m.px;
 
 	if (showPos && s->drag && h->drag) {
-		// HUD_Drag.fng's: Drag_Position_Backing_01 and the three strings,
-		// its own block put where the single race's goes.
+		// The drag's own block, put where the single race's goes.
 		const struct HudDrag* d = h->drag;
 		const HudWidget* db = &d->w[DE_POS_BACKING];
 		HudStatMap dm = m;
@@ -3608,9 +3440,8 @@ void hud_draw_race_stats(Hud* h, const HudRaceStats* s, C2D_Font font, float fon
 	if (!showLb)
 		return;
 
-	// Update (0x8010AEA4), one human outside mode 7: the gaps (a drift's
-	// scores) for 10 s, the names for 2 s, in turn; the switch shows from the
-	// next frame.
+	// The gaps (a drift's scores) and the names take turns; the switch shows from the next
+	// frame (retail LeaderBoard::Update, 0x8010AEA4).
 	if (h->lbSince == 0)
 		h->lbSince = r->now;
 	const bool names = h->lbNames;
@@ -3621,11 +3452,9 @@ void hud_draw_race_stats(Hud* h, const HudRaceStats* s, C2D_Font font, float fon
 	}
 
 	if (s->drift) {
-		// The drift arm (UpdateDriftScore 0x8010B858): DriftManager's board
-		// from the top, the most points first -- no race order, no gaps.
-		// The player's row gets LBBacking's SetPlayerColor; SetSlotColour is
-		// empty there, so the strings keep their authored colours. Rows the
-		// board has no car for hide their two strings, not their backings.
+		// The drift leaderboard, most points first, with no gaps. The player's row gets the
+		// black backing but keeps its authored text colour. Rows with no car keep their
+		// backings (retail UpdateDriftScore, 0x8010B858).
 		for (int i = 0; i < HUD_LB_ROWS; i++) {
 			const bool on = i < s->driftRows;
 			const bool me = on && s->driftMe[i];
@@ -3640,13 +3469,11 @@ void hud_draw_race_stats(Hud* h, const HudRaceStats* s, C2D_Font font, float fon
 			const HudWidget* data = &h->st[SE_LB_DATA + i];
 			char t[24];
 			if (names) {
-				// DrawDriftPlayerNames (0x8010BA7C): "%s".
 				const int id = s->driftId[i];
 				const char* name = s->driftName[i] ? s->driftName[i] :
 					id >= 0 && id <= RACE_MAX_AI ? s->names[id] : NULL;
 				statText(h, &m, data, name ? name : "", data->color, font, fontUnitPx);
 			} else {
-				// DrawDriftScores (0x8010B8F4): "%$d" of the score.
 				stuntGrouped((int)s->driftPts[i], t, sizeof(t));
 				statText(h, &m, data, t, data->color, font, fontUnitPx);
 			}
@@ -3657,8 +3484,8 @@ void hud_draw_race_stats(Hud* h, const HudRaceStats* s, C2D_Font font, float fon
 		return;
 	}
 
-	// SetupLists (0x8010BBBC): the racers in race order (Race +0xBD0), each
-	// slot's place, name and gap -- none for a car that is home.
+	// The racers in race order, and each slot's gap, none for a car that is home (retail
+	// SetupLists, 0x8010BBBC).
 	int order[1 + RACE_MAX_AI];
 	int place[1 + RACE_MAX_AI];
 	for (int i = 0; i < count; i++) {
@@ -3698,11 +3525,10 @@ void hud_draw_race_stats(Hud* h, const HudRaceStats* s, C2D_Font font, float fon
 		const char* name = s->names[order[slot]];
 		char t[24];
 		if (names || me) {
-			// DrawPlayerNames (0x8010B3CC), and DrawTimes' own row.
+			// The names' turn. The player's own row always shows the name.
 			statText(h, &m, data, name ? name : "", dataColor, font, fontUnitPx);
 		} else if (c && !c->finished) {
-			// DrawTimes (0x8010B528): PrintToString(split, 10), '+' and the
-			// last digit kept.
+			// The gap, with a '+' and the last digit kept.
 			race_print_time(split[slot], 10, t);
 			statText(h, &m, data, t, dataColor, font, fontUnitPx);
 		} else if (c) {

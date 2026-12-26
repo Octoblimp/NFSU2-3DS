@@ -1,7 +1,7 @@
-// lannet -- lanlobby's LanNet over the console's local wireless (TASKS
-// #321b): wireless.c's network calls, and each message on its peer's
-// wlproto link, reliable. lanlobby.c itself has no <3ds.h>, so the host
-// check runs it over a fake (tools/lanlobby_check.py).
+// Runs the LAN lobby and race over the console's local wireless: wireless.c's network
+// calls, with each message going over its peer's wlproto link. lanlobby.c and lanrace.c
+// have no <3ds.h> of their own, so the PC checks (tools/lanlobby_check.py) can run them
+// over a fake network instead.
 
 #ifndef LANNET_H
 #define LANNET_H
@@ -11,15 +11,15 @@
 #include "lanlobby.h"
 #include "lanrace.h"
 
-// The LanNet for lanlobby_init. `log` is wireless.c's, for wireless_start.
+// The LanNet for lanlobby_init. `log` is kept and passed to wireless_start.
 const LanNet *lannet_wireless(WirelessLogFn log);
 
-// lanrace's link: each message on the console's peer's wlproto link,
+// The LanRaceNet for lanrace_init: a message goes over the console's wlproto link,
 // reliable or not as asked.
 const LanRaceNet *lannet_race(void);
 
-// Once a frame on the LAN screens and in a LAN race: the link's packets
-// in and its ticks (wireless_pump), then the lobby's frame.
+// Call once a frame on the LAN screens and in a LAN race: pumps the wireless link, then
+// runs the lobby's frame.
 void lannet_frame(LanLobby *L, uint32_t nowMs);
 
 #endif

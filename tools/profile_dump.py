@@ -16,18 +16,21 @@ import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SAVE_ROOT = os.path.join(ROOT, "PC Files", "SAVE", "NFS Underground 2")
+# Optional list of known name hashes (tab-separated: "hash", name, hex value)
 HASHES = os.path.join(ROOT, "tools", "_refs", "nfsu2-re", "docs", "dumps", "hashes.txt")
 
 
 def shown(path):
     """path for the output: relative to the repo when it can be, else as
-    given (Windows relpath raises across drives, GitHub #3)."""
+    given (Windows relpath raises across drives)."""
     try:
         return os.path.relpath(path, ROOT)
     except ValueError:
         return path
 
 
+# MC02 container: a 0x1C header (magic, sizes, CRCs), an 8-byte block A, then
+# block B, the payload everything below indexes into.
 MC02_MAGIC = 0x4D433032
 HDR_SIZE = 0x1C
 BLOCKA_SIZE = 8
@@ -57,7 +60,8 @@ OFF_PROFILENAME    = 0x00D201   # char[32]
 OFF_PROFILEFLAGS   = 0x00D221   # 0x33
 OFF_INPUTDEVICES   = 0x00D254   # 6 x 0xB5 -- PC only, the 3DS port replaces this
 
-# PlayerCareerState body, relative to OFF_CAREERBODY
+# PlayerCareerState body, relative to OFF_CAREERBODY. Names ending in a hex
+# number are fields nobody has decoded; it is their offset in the game's object.
 B_CASH             = 0x000      # u32  CareerWallet balance
 B_FLAG_8868        = 0x004      # u8
 B_COUNT_872C       = 0x005      # u32
@@ -163,11 +167,8 @@ STOCK_CAR_NAMES = [
 
 
 def ea_hash(s):
-    """bStringHash: h = 0xFFFFFFFF, then h = h * 33 + c for every byte.
-
-    Verified against the shipped hash dump (TIBURON -> 0x04FD0522) and against the
-    car-type hash stored in CAREER_SLOT_0 of the user's own save (CORSA -> 0x0293FAD7,
-    a name the dump does not contain)."""
+    """bStringHash, the hash EA uses for every name: h = 0xFFFFFFFF, then
+    h = h * 33 + c for each byte (TIBURON -> 0x04FD0522)."""
     v = 0xFFFFFFFF
     for c in s.encode("latin1"):
         v = (v * 33 + c) & 0xFFFFFFFF
@@ -175,6 +176,7 @@ def ea_hash(s):
 
 
 def hashname(v):
+    """The name behind a hash, or None if neither the dump nor the car list has it."""
     global _HASHES
     if _HASHES is None:
         _HASHES = {}
@@ -225,6 +227,7 @@ class CarRecord(object):
 
 
 class Profile(object):
+    """A decoded save; parse_payload fills in the attributes."""
     pass
 
 
@@ -237,6 +240,8 @@ def _f32(b, o):
 
 
 def _parse_records(b, base, stride, count, cartype_off=None, cartype_is_hash=False):
+    """Read `count` FECarRecords. `cartype_off` is where the slot keeps its car
+    type, stored as an index or as a name hash."""
     out = []
     for i in range(count):
         o = base + i * stride
@@ -254,6 +259,7 @@ def _parse_records(b, base, stride, count, cartype_off=None, cartype_is_hash=Fal
 
 
 def parse_payload(b):
+    """Decode block B of a profile save into a Profile."""
     if len(b) < PROFILE_PAYLOAD_SIZE:
         raise ValueError("payload is %d bytes, expected %d" % (len(b), PROFILE_PAYLOAD_SIZE))
     p = Profile()
@@ -317,6 +323,7 @@ def parse_payload(b):
 
 
 def load(path):
+    """Read a save file. Returns (Profile, container notes)."""
     with open(path, "rb") as fh:
         data = fh.read()
     payload, notes = mc02_unpack(data)
@@ -325,6 +332,7 @@ def load(path):
 
 # --------------------------------------------------------------------- output
 def report(path, p, notes):
+    """Print everything decoded from one save."""
     print("=" * 78)
     print(shown(path))
     print("  container: " + "  ".join(notes))

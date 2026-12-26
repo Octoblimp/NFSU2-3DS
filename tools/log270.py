@@ -1,4 +1,4 @@
-"""Summarise world loading in an nfsu2_debug.txt (TASKS.md #270).
+"""Summarise world loading in an nfsu2_debug.txt.
 
     python tools/log270.py [path-to-nfsu2_debug.txt]
 
@@ -7,26 +7,25 @@ Default path: Azahar's sdmc copy under %APPDATA%. Prints, in log order:
   * each timed load (world entry, race start, return to free roam): its
     `load: +N ms (step) name` marks and the total;
   * the section reads: count, KB, MB/s over the I/O time, idle, and the
-    read-ahead's share (#270 P6: bytes read between jobs, used or not);
+    read-ahead's share (bytes read between jobs, used or not);
   * each load's wall time: median, p90, worst;
   * the streamer's lines: retarget, "does not fit", budget changes, drops;
   * every load that failed -- "MISSING or invalid" (written off) and "did not
     load" (retried) -- and every texture that did not allocate;
   * the holes: every `world: hole` that opened, how long it lasted, and the
-    total -- the number #270 has to get to zero;
+    total, which should be zero;
   * the lowest the two heaps went (`world: mem` lines);
   * the arena's compaction: each load that waited on moved blocks, the idle
     tidy runs, and every wanted section whose pools still did not fit.
 
-The hole count alone is not the verdict. A section written off as missing
-used to be left out of it (2026-10-25: eight A sections, files present, never
-loaded, "0 holes"), so the failures are totalled on their own line, and a
-hole still open at the end of the log is counted as one.
+The hole count alone is not the verdict: loads that failed are totalled on
+their own line, and a hole still open at the end of the log is counted as one.
 """
 import os
 import re
 import sys
 
+# The streamer's log lines (world.c); a change to their wording needs one here.
 RE_CLOCK = re.compile(r"^load: (.*) -- clock started")
 RE_MARK = re.compile(r"^load: \+(\d+) ms \((\d+)\) (.*)")
 RE_IO = re.compile(r"^world: io (\S+) hdr (\d+) ms (\d+) KB, geo (\d+) ms (\d+) KB, "
@@ -45,6 +44,7 @@ RE_MEM = re.compile(r"^world: mem\s+\d+ linear (\d+) KB free, (\d+) KB largest, 
 
 
 def main():
+    # The log can hold NULs, so it is read as bytes and cleaned first.
     path = sys.argv[1] if len(sys.argv) > 1 else os.path.join(
         os.environ.get("APPDATA", ""), "Azahar", "sdmc", "nfsu2_debug.txt")
     with open(path, "rb") as f:
@@ -65,6 +65,7 @@ def main():
     compacts = []   # "compact for X" lines: a load that waited on moved blocks
     tidies = 0
     nofit = []
+    # Echo the interesting lines in log order, collecting the totals as we go.
     for ln in lines:
         m = RE_CLOCK.match(ln)
         if m:

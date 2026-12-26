@@ -1,13 +1,12 @@
 #!/usr/bin/env python3
-"""Disassemble a range of `Gamecube Files/Speed.elf` by address or by symbol name.
+"""Disassemble a range of `Gamecube Files/Speed.elf` by address or symbol name.
 
-Why this exists: Ghidra's PowerPC decoder gives up on Gekko's paired-single
-opcodes (`psq_l`, `ps_merge*`, ...), and when one lands inside a function the
-whole decompile comes back as `halt_baddata()`. Several of the functions this
-port needs to read -- `Minimap::Tick`, `MinimapElement::GetWorldTelemetry`,
-`Minimap::GetScreenPositionForWorldCoordinate` -- are exactly those. Capstone
-decodes the generic PowerPC around them, and the paired-single words are
-decoded here by hand from the Gekko supplement's encodings.
+Ghidra's PowerPC decoder gives up on Gekko's paired-single opcodes (`psq_l`,
+`ps_merge*`, ...), and one of them inside a function turns the whole decompile
+into `halt_baddata()`. `Minimap::Tick` and `MinimapElement::GetWorldTelemetry`
+are among the functions that hit it. Here Capstone decodes the generic PowerPC,
+and the paired-single words are decoded by hand from the Gekko supplement's
+encodings.
 
 Usage:
     python tools/gc_disasm.py <symbol-or-0xADDR> [count]
@@ -22,6 +21,7 @@ ELF = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
 
 
 def load():
+    """(file bytes, section headers as dicts) of the ELF."""
     data = open(ELF, 'rb').read()
     # Big-endian ELF32.
     assert data[:4] == b'\x7fELF' and data[5] == 2, 'not a BE ELF32'
@@ -42,6 +42,7 @@ def load():
 
 
 def symbols(data, secs):
+    """{name: (address, size)} from the symbol table."""
     out = {}
     for s in secs:
         if s['type'] != 2:  # SHT_SYMTAB
@@ -59,6 +60,8 @@ def symbols(data, secs):
 
 
 def va_to_off(secs, va):
+    """File offset of a virtual address, or None if the file holds no bytes
+    for it (type 8 is SHT_NOBITS, i.e. .bss)."""
     for s in secs:
         if s['addr'] and s['addr'] <= va < s['addr'] + s['size'] and s['type'] != 8:
             return s['off'] + (va - s['addr'])
@@ -70,6 +73,8 @@ PSQ = {56: 'psq_l', 57: 'psq_lu', 60: 'psq_st', 61: 'psq_stu'}
 
 
 def gekko(word):
+    """Text for a paired-single instruction word, or None if it is not one.
+    Forms missing from the tables below come out as `ps_??`."""
     op = word >> 26
     if op in PSQ:
         d = (word >> 21) & 31
@@ -103,6 +108,7 @@ def gekko(word):
 
 
 def disasm(va, count=80):
+    """`count` instructions from `va` on, as text."""
     import capstone
     data, secs = load()
     off = va_to_off(secs, va)
@@ -159,6 +165,7 @@ if __name__ == '__main__':
             cands = [n for n in syms if arg in n]
             raise SystemExit('no exact symbol %r; candidates: %s' % (arg, cands[:20]))
         va, size = syms[arg]
+        # With no count given, do the whole function.
         if size and len(sys.argv) <= 2:
             cnt = size // 4
     print(disasm(va, cnt))

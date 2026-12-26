@@ -70,6 +70,7 @@ import car_pack  # noqa: E402
 import lightdb_pack  # noqa: E402
 import track_pack  # noqa: E402
 
+# Chunk tags and sizes of a flare pack (layout above), and WORLD.NFSF's header.
 PACK_TAG = 0x80135100
 HEADER_TAG = 0x135101
 FLARES_TAG = 0x135102
@@ -78,6 +79,7 @@ FLARE = 0x30
 VERSION = 2
 HDR = 0x30
 
+# A model's part record and its ePositionMarkers.
 PART_TAG = 0x134011
 MARKER_TAG = 0x13401a
 MARKER = 0x50
@@ -138,6 +140,7 @@ def read_packs(stream_path, sections, markers=None, scenery=None):
 
 
 def parse_pack(blob, base, kids, name):
+    """One flare pack as a dictionary: its section, box and flares."""
     ho, hs = lightdb_pack.payload(blob, base, HEADER_TAG, kids)
     if hs < HEADER:
         raise SystemExit("%s: flare pack header is %d bytes" % (name, hs))
@@ -194,6 +197,7 @@ def place_markers(scenery, markers, groups):
 
 
 def pack(packs, insts):
+    """Serialise WORLD.NFSF (layout above)."""
     flares = sum(len(p["flares"]) for p in packs)
     marks = sum(len(e[2]) + len(e[3]) for e in insts)
     po = HDR

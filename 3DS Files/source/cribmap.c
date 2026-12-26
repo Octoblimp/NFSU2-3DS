@@ -1,14 +1,16 @@
+// Model of the crib's WORLD MAP screen: the region and event lists, the icon strip's
+// scrolling and the map's zoom. main.c does the drawing. See cribmap.h.
 #include "cribmap.h"
 #include <math.h>
 #include <string.h>
 
-// The two DDAY records BuildEventList leaves out by id.
+// Two DDAY event records the list leaves out by id, as retail does.
 #define CRIBMAP_DDAY_A 0xDD60E402u
 #define CRIBMAP_DDAY_B 0xDD60E403u
 
-// StageMapInfoTable (SPEED2.EXE 0x7F4388, stride 0x14): what PlayableRegion
-// (0x4E0B50) shows for a region -- the window over the art, the map, and the
-// snap byte (zero on all six).
+// The map and the window over its 512-unit art that each region's own node shows
+// (retail StageMapInfoTable, SPEED2.EXE 0x7F4388, stride 0x14, read by
+// PlayableRegion 0x4E0B50). `snap` skips the zoom-in; it is zero on all six.
 typedef struct {
 	float cx, cy, zoom;
 	int trackId;
@@ -25,8 +27,8 @@ static const StageMapInfo STAGE_MAP_INFO[] = {
 };
 #define STAGE_MAP_INFO_COUNT ((int)(sizeof(STAGE_MAP_INFO) / sizeof(STAGE_MAP_INFO[0])))
 
-// HasCompletedEvent (Speed.elf 0x801271DC): the state record must exist and
-// read exactly 1.
+// Whether the save has the event won: its state record must exist and read exactly 1
+// (retail HasCompletedEvent, Speed.elf 0x801271DC).
 static bool eventCompleted(const NfsProfile* p, u32 eventId) {
 	if (!p || !p->isLoaded)
 		return false;
@@ -40,8 +42,8 @@ static bool stageCompleted(const NfsProfile* p, int s) {
 	return p && p->isLoaded && s >= 0 && s < PROFILE_NUM_STAGES && p->stageCompleted[s];
 }
 
-// The ramp MoveObjectsTo fades a node through at either end of the window:
-// 0 outside it, rising over `ramp` from each edge, 1 in between.
+// Fade factor for a node at `v` in the window centred on `c`: 0 outside, rising over
+// `ramp` from each edge, 1 in between.
 static float thumbScale(float v, float c, float ext, float ramp) {
 	const float lo = c - ext * 0.5f;
 	const float hi = c + ext * 0.5f;
@@ -54,10 +56,9 @@ static float thumbScale(float v, float c, float ext, float ramp) {
 	return 1.0f;
 }
 
-// MoveObjectsTo (0x52ED80): each node's centre from the strip position, shown
-// only inside the window and while the visibility byte is set. The fade byte
-// rewrites a shown node's alpha; a node outside the window is only hidden,
-// its colour left as it was (GC; PC's own arm zeroes it, see the RE doc).
+// Places every node from the strip position; one is shown only inside the window and
+// while the strip is visible. The fade only rewrites a shown node's alpha: a hidden one
+// keeps its last, as on GC (PC zeroes it, see the RE doc). (Retail MoveObjectsTo, 0x52ED80.)
 static void moveObjectsTo(CribMap* m, float pos) {
 	for (int k = 0; k < m->nodeCount; k++) {
 		CribMapNode* n = &m->nodes[k];
@@ -71,8 +72,8 @@ static void moveObjectsTo(CribMap* m, float pos) {
 	}
 }
 
-// SplineSeek (0x574E30): a cubic Hermite from the current position and
-// velocity to the target at rest, over 0.3 s.
+// Steps the strip's scroll animation: a cubic Hermite from the current position and
+// velocity to the target at rest, over 0.3 s (retail SplineSeek, 0x574E30).
 static void splineSeek(CribMap* m, float dt) {
 	if (m->splineState == 2) {
 		const float d = m->target - m->pos;
@@ -97,14 +98,14 @@ static void splineSeek(CribMap* m, float dt) {
 	}
 }
 
-// ThumbnailScroller::Update (0x538760): the nodes go where the strip is now,
-// then the spline steps -- so what draws is the pre-step position.
+// Per-frame strip update. The nodes are placed before the spline steps, so what draws is
+// the pre-step position, as in retail (ThumbnailScroller::Update, 0x538760).
 static void thumbUpdate(CribMap* m, float dt) {
 	moveObjectsTo(m, m->pos);
 	splineSeek(m, dt);
 }
 
-// SnapToHead (0x538740 -> 0x5386A0).
+// Puts the strip on its first node with no animation (retail SnapToHead, 0x538740).
 static void snapToHead(CribMap* m) {
 	m->current = 0;
 	m->target = 0.0f;
@@ -114,7 +115,8 @@ static void snapToHead(CribMap* m) {
 	moveObjectsTo(m, m->pos);
 }
 
-// Scroll (0x5437C0): one node along, the spline aimed at it.
+// Moves the selection one node along and aims the spline at it. False at either end
+// (retail Scroll, 0x5437C0).
 static bool scroll(CribMap* m, int dir) {
 	const int next = m->current + dir;
 	if (next < 0 || next >= m->nodeCount)
@@ -126,7 +128,9 @@ static bool scroll(CribMap* m, int dir) {
 	return true;
 }
 
-// The region item and BuildEventList (PC 0x4B1360), in table order.
+// Fills the strip for the current region: the region's own node, then its events in
+// table order once the stage is completed (retail BuildEventList, PC 0x4B1360). Region 1
+// also takes stage 0's events. Node alphas survive the rebuild.
 static void buildNodes(CribMap* m, const EventDb* events, const TrackDb* tracks,
 	const NfsProfile* p)
 {
@@ -168,6 +172,7 @@ static void buildNodes(CribMap* m, const EventDb* events, const TrackDb* tracks,
 		n->type = ev->type;
 		n->kind = ev->tracks[0].flags & 1;
 		n->completed = eventCompleted(p, ev->eventId);
+		// Best result: the profile's own if there is one, else the track's default.
 		if (ev->type == EVENT_TYPE_DRIFT) {
 			int s = p && p->isLoaded ? profile_best_score(p, r->trackId, n->kind) : 0;
 			n->best = s != 0 ? s : trackdb_best_score(r, n->kind);
@@ -187,7 +192,8 @@ static void buildNodes(CribMap* m, const EventDb* events, const TrackDb* tracks,
 	}
 }
 
-// SetupRegionEvents (0x4E0CE0).
+// Rebuilds the strip for a newly chosen region, back at its head
+// (retail SetupRegionEvents, 0x4E0CE0).
 static void setupRegionEvents(CribMap* m, const EventDb* events, const TrackDb* tracks,
 	const NfsProfile* p, float dt)
 {
@@ -197,7 +203,8 @@ static void setupRegionEvents(CribMap* m, const EventDb* events, const TrackDb* 
 	thumbUpdate(m, dt);
 }
 
-// ZoomIn (0x498630): the window eases from the whole art to the node's.
+// Sets the texture window for zoom progress `t`: 0 is the whole art, 1 the node's own
+// window, with a sine ease between (retail ZoomIn, 0x498630).
 static void zoomIn(CribMap* m, float t) {
 	const float s = sinf(t * 1.5707964f);
 	const float cx = m->mapCx * s;
@@ -209,7 +216,7 @@ static void zoomIn(CribMap* m, float t) {
 	m->v1 = (cy + z) / 512.0f;
 }
 
-// SetTrackMap: the node's map is the wanted one from here on.
+// Asks for the node's map; main.c loads it and calls cribmap_map_loaded().
 static void setTrackMap(CribMap* m, const CribMapNode* n) {
 	m->mapWanted = n->mapId;
 	m->mapCx = n->centreX;
@@ -218,7 +225,8 @@ static void setTrackMap(CribMap* m, const CribMapNode* n) {
 	m->mapSnap = n->snap;
 }
 
-// 0x577310: counts the timer down by the frame, true while it still runs.
+// Counts a timer (1/4000 s ticks) down by the frame, true while it still runs
+// (retail 0x577310). 0x7FFFFFFF is retail's "not running" value.
 static bool countdown(int* ticks, float dt) {
 	*ticks -= (int)(dt * 4000.0f);
 	if (*ticks < 0) {
@@ -228,7 +236,8 @@ static bool countdown(int* ticks, float dt) {
 	return *ticks != 0 && *ticks != 0x7FFFFFFF;
 }
 
-// TrackMapScroller::Update, once the wanted map is the resident one.
+// Runs the zoom-in once the wanted map is the loaded one: held for the timer's first
+// half, eased over the second (retail TrackMapScroller::Update).
 static void trackMapUpdate(CribMap* m, float dt) {
 	if (m->mapWanted < 0 || m->mapLoaded != m->mapWanted)
 		return;
@@ -251,8 +260,8 @@ void cribmap_init(CribMap* m, const EventDb* events, const TrackDb* tracks,
 	m->poolCount = poolCount;
 	for (int k = 0; k < CRIBMAP_MAX_NODES; k++)
 		m->nodes[k].alpha = alpha;
-	// buildRegions (0x4CBF80): stage 1 upwards while completed. The initial
-	// region byte is 1 whether or not anything was listed.
+	// List the regions: stage 1 upwards while completed. The screen opens on region 1
+	// even when none is (retail buildRegions, 0x4CBF80).
 	for (int s = 1; s < PROFILE_NUM_STAGES && stageCompleted(p, s); s++)
 		m->regionCount++;
 	m->region = 1;
@@ -327,9 +336,9 @@ void cribmap_tick(CribMap* m, u64 nowMs, float dt) {
 	trackMapUpdate(m, dt);
 }
 
-// The load callback and InitZoom (0x4B4B80): no window -> the whole art;
-// otherwise hold the whole art for 0.5 s and close in over the next 0.5 s, or
-// jump there when the track snaps.
+// Starts the zoom on a newly loaded map. A node with no window shows the whole art;
+// otherwise the whole art holds for 0.5 s and closes in over the next 0.5 s, or jumps
+// there if the track snaps (retail's load callback and InitZoom, 0x4B4B80).
 void cribmap_map_loaded(CribMap* m) {
 	m->mapLoaded = m->mapWanted;
 	if (m->mapZoom == 0.0f) {

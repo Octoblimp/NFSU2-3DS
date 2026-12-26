@@ -1,12 +1,13 @@
-// Retail EA AEMS sound modules -- see aems.h for what this is (TASKS.md #298).
+// Runtime for EA's AEMS sound modules: the bank loader, the Csis class layer,
+// the graph nodes and the small VM that runs them. aems.h explains what AEMS is.
 //
-// Every node below is ported from the PC build's own node table (SPEED2.EXE
-// 0x817FE0, 40 entries in sndaemsfuncs order), not from the GameCube's: the
-// banks the port converts are the PC's, and a GC node reads the low half of a
-// big-endian int where the PC reads the whole little-endian one. Rounding is
-// the x87's (fistp, round to nearest even), hence lrintf throughout.
+// Every node is ported from the PC build's node table (SPEED2.EXE 0x817FE0,
+// 40 entries in sndaemsfuncs order), not the GameCube's: the converted banks
+// are the PC's, and a GC node reads the low half of a big-endian int where the
+// PC reads the whole little-endian one. Rounding is the x87's (fistp, round to
+// nearest even), hence lrintf throughout.
 //
-// The graphs run on the 20 ms AEMS timer (SNDAEMSI_timerupdate, Speed.elf
+// The graphs run on a 20 ms timer (SNDAEMSI_timerupdate, Speed.elf
 // 0x802DA3AC): every live module instance, newest first, once per tick.
 
 #include "aems.h"
@@ -55,6 +56,7 @@ static inline uint32_t AO(const void* p)
 	return p ? (uint32_t)((const uint8_t*)p - (s_arena - 16)) : 0;
 }
 
+// Zeroed memory that a 32-bit word can point at.
 static void* aemAlloc(uint32_t n)
 {
 	if (!s_arena) s_arena = (uint8_t*)calloc(1, ARENA_BYTES);
@@ -80,7 +82,8 @@ static void  aemFreeLinear(void* p)         { linearFree(p); }
 static void  aemFlushDsp(void* p, uint32_t n) { DSP_FlushDataCache(p, n); }
 #endif
 
-// Unaligned-safe reads and writes into the image and the instances.
+// Unaligned-safe reads and writes of the image and the instances, all at byte
+// offset o. PTR/WPTR go through the 32-bit pointer words described above.
 static inline int32_t  R32(const uint8_t* p, int32_t o) { int32_t v; memcpy(&v, p + o, 4); return v; }
 static inline void     W32(uint8_t* p, int32_t o, int32_t v) { memcpy(p + o, &v, 4); }
 static inline float    RF(const uint8_t* p, int32_t o) { float v; memcpy(&v, p + o, 4); return v; }
@@ -99,7 +102,8 @@ static inline int32_t clampi(int32_t v, int32_t lo, int32_t hi) { return v < lo 
 
 // ---------------------------------------------------------------- the .aem
 
-// tools/abk3ds.py writes it; keep the two in lockstep.
+// The .aem file's header and records, written by tools/abk3ds.py; keep the two
+// in step. Offsets are from the file's start, except those named image/hdr.
 typedef struct {
 	char     magic[4];        // "AEM3"
 	uint32_t version;         // 1
@@ -111,8 +115,11 @@ typedef struct {
 	char     name[16];
 } AemFileHeader;
 
+// One Csis table entry: where in the image the class handle for `name` sits.
 typedef struct { uint32_t imageOff, kind; char name[24]; } AemCsisRec;
+// One module: its header (offset in the image) and its bytecode (in the file).
 typedef struct { uint32_t hdrOff, codeOff, words, pad; } AemModRec;
+// One DSPADPCM sample.
 typedef struct {
 	uint32_t dataOff, bytes, samples, rate, loop, pad;
 	uint16_t coefs[16];
@@ -121,6 +128,8 @@ typedef struct {
 	uint16_t pad2;
 } AemSampleRec;
 
+// Bytecode ops, one per x86 instruction form the PC graphs use. The low byte of
+// a word is the op; operands follow in the next words. vmRun has the semantics.
 enum { OP_END, OP_CALL, OP_LD, OP_LDC, OP_ST, OP_STB, OP_ADD, OP_SUB, OP_IMUL,
        OP_MOVAC, OP_CMP, OP_JG, OP_JL, OP_ESI, OP_COUNT };
 #define NODE_COUNT 40
@@ -139,8 +148,8 @@ typedef struct {
 
 struct AemsBank {
 	uint8_t*  file;         // the whole .aem, linear memory on the 3DS
-	uint8_t*  image;
-	int       bus;
+	uint8_t*  image;        // the module image inside it, pointers fixed up
+	int       bus;          // AudioBus its voices play on
 	char      name[16];
 	AemsClip* clips;
 	uint32_t  nclips;
@@ -150,8 +159,7 @@ struct AemsBank {
 
 // ---------------------------------------------------------------- PC SND
 
-// iSNDsin (SPEED2.EXE 0x7254CF): a quarter wave of 257 u16s (0x8181D8), one
-// full period over 0..1023, amplitude +-65535.
+// A quarter sine wave as 257 u16s (0x8181D8), read by isin.
 static const uint16_t s_sinTab[257] = {
 	    0,   402,   804,  1206,  1608,  2010,  2412,  2814,  3215,  3617,  4018,  4420,
 	 4821,  5222,  5622,  6023,  6423,  6823,  7223,  7623,  8022,  8421,  8819,  9218,
@@ -177,6 +185,8 @@ static const uint16_t s_sinTab[257] = {
 	65516, 65524, 65531, 65534, 65535,
 };
 
+// Sine with one full period over 0..1023, amplitude +-65535 (iSNDsin,
+// SPEED2.EXE 0x7254CF).
 static int32_t isin(int32_t i)
 {
 	int q = (i >> 8) & 3;
@@ -189,9 +199,9 @@ static int32_t isin(int32_t i)
 	}
 }
 
-// iSNDrandom (SPEED2.EXE 0x724903): six words of state (0x8B46F8..0x8B470C),
-// all zero at boot, carried through a chain of adds. Exactly the PC's, so a
-// graph's random picks come out in the PC's order.
+// The PC's sound random generator, kept exact so a graph's random picks come
+// out in the PC's order (iSNDrandom, SPEED2.EXE 0x724903). Six words of state
+// (0x8B46F8..0x8B470C), all zero at boot, carried through a chain of adds.
 static uint32_t s_rnd[6];
 
 static uint32_t isrand(void)
@@ -216,16 +226,11 @@ static uint32_t isrand(void)
 	return s[0];
 }
 
-// The stereo pan law. PC SND turns a mono voice's azimuth into speaker gains
-// through a 256-step table per speaker (SPEED2.EXE 0x7255C4, read by
-// 0x725878 with the azimuth's high byte), each step a constant-power pair
-// pan between the two speakers either side of it (0x72554C: t =
-// (a - s1) / (s0 - s1) * pi/2, gains sin t and cos t, stored * 255 as bytes).
-// Stereo puts its speakers at 90 and 270 degrees (0x725909). EA azimuth runs
-// clockwise -- the same setup places a stereo sample's own channels at 0xC000
-// (left) and 0x4000 (right) and the quad speakers at 0xE000 / 0x2000 for
-// front left / right (0x72599E-0x725A5C) -- so the 90-degree speaker is the
-// right one.
+// The stereo pan law: speaker gains for a mono voice, indexed by the high byte
+// of its azimuth (SPEED2.EXE 0x7255C4, read by 0x725878). Each step is a
+// constant-power pan between the two speakers either side of it (0x72554C),
+// stored as bytes. The stereo speakers stand at 90 and 270 degrees (0x725909);
+// EA azimuth runs clockwise, so 90 is the right one.
 static float s_panL[256], s_panR[256];
 static bool  s_panReady;
 
@@ -282,6 +287,8 @@ static void listUnlink(uint8_t* head, int32_t headOff, uint8_t* node)
 #define DESC_NAME 28
 #define DESC_MAX  512
 
+// Every class descriptor made so far. Kept for good: a name always gives the
+// same handle.
 static uint8_t* s_desc[DESC_MAX];
 static int      s_descCount;
 
@@ -296,6 +303,7 @@ static int      s_live;
 
 static void moduleCreate(uint8_t* cls, uint8_t* hdr);
 
+// The descriptor for a class name, made on first use.
 static uint8_t* descFind(const char* name)
 {
 	for (int i = 0; i < s_descCount; i++)
@@ -315,8 +323,8 @@ static void classUnref(uint8_t* cls)
 	if (r == 0) aemFree(cls);
 }
 
-// Csis::Class::SendParameters: every member-data client copies as many
-// fields as it has.
+// Hands member data to a class instance: every member-data client copies as
+// many fields as it has (Csis::Class::SendParameters).
 static void classSend(uint8_t* cls, const void* params)
 {
 	if (!params) return;
@@ -327,7 +335,7 @@ static void classSend(uint8_t* cls, const void* params)
 		}
 }
 
-// The game's own constructor and member-data clients (aemsWatch).
+// The game's own listeners on classes that graphs create (aemsWatch).
 #define WATCH_MAX 4
 static struct {
 	uint8_t*    desc;
@@ -335,6 +343,7 @@ static struct {
 	void*       user;
 } s_watch[WATCH_MAX];
 
+// Calls the game's listeners; `made` is true for a new instance.
 static void classTell(uint8_t* cls, const void* params, bool made)
 {
 	if (!params) return;
@@ -343,9 +352,9 @@ static void classTell(uint8_t* cls, const void* params, bool made)
 			s_watch[i].fn(cls, (const int32_t*)params, made, s_watch[i].user);
 }
 
-// Csis::Class::CreateInstance: one reference for the caller, then every
-// constructor client (one per module subscribed to the class) makes its
-// instance, and they all get the member data.
+// Makes a class instance: one reference for the caller, then every module
+// subscribed to the class makes its own instance, and they all get the member
+// data (Csis::Class::CreateInstance).
 static uint8_t* classCreate(uint8_t* desc, const void* params)
 {
 	if (!desc) return NULL;
@@ -360,8 +369,8 @@ static uint8_t* classCreate(uint8_t* desc, const void* params)
 	return cls;
 }
 
-// Csis::Class::Release: every destructor client is told (the graph's
-// ClassDestructor node reads the flag), and the caller's reference goes.
+// Drops the caller's reference and tells every destructor client, whose flag
+// the graph's ClassDestructor node reads (Csis::Class::Release).
 static void classRelease(uint8_t* cls)
 {
 	for (uint8_t* c = PTR(cls, 0xc); c; c = PTR(c, 0))
@@ -387,13 +396,14 @@ static void classRelease(uint8_t* cls)
 // SND's spatial-spread, effect-send, low-/high-pass and dry paths; the 3DS
 // voice has no such stages yet, so they are kept but not applied.
 
+// The bank a player node plays from; aemsLoad left it at image + 0x40.
 static AemsBank* playerBank(const uint8_t* s)
 {
 	const uint8_t* image = PTR(s, 0);
 	return image ? (AemsBank*)PTR(image, 0x40) : NULL;
 }
 
-// 0x720C5A: no voice; zero the outputs.
+// Marks the player as having no voice and zeroes its outputs (0x720C5A).
 static int32_t playerReset(uint8_t* s)
 {
 	W8(s, 0x10, 0xff);
@@ -405,6 +415,7 @@ static int32_t playerReset(uint8_t* s)
 	return 0;
 }
 
+// Left and right speaker gains for an azimuth.
 static void azimPan(int32_t azim, float* l, float* r)
 {
 	if (!s_panReady) panInit();
@@ -418,8 +429,8 @@ void aemsAzimPan(int32_t azim, float* l, float* r) { azimPan(azim, l, r); }
 static float q15Gain(int32_t v) { return (float)clampi(v, 0, 0x7fff) * 3.0518509e-05f; }
 static float q12Pitch(int32_t v) { return (float)clampi(v, 0, 0xffff) / 4096.0f; }
 
-// 0x720B5B: SNDplaysetdef, every param applied, then SNDplay from the bank.
-// The play-time volume is SNDplayoptions' byte (input >> 8, of 127).
+// Starts the voice for a sample-table entry with every param applied; returns
+// its handle or -1 (0x720B5B). The play-time volume is a byte, input >> 8 of 127.
 static int32_t playerPlay(uint8_t* s, const uint8_t* ent)
 {
 	int32_t pitch = 0x1000, vol = 0x7f, azim = 0;
@@ -443,8 +454,8 @@ static int32_t playerPlay(uint8_t* s, const uint8_t* ent)
 	return aemsVoicePlay(&b->clips[idx], b->bus, q12Pitch(pitch), (float)vol / 127.0f, l, r);
 }
 
-// 0x720C7C: a live voice follows its params; the outputs report where it is,
-// in ms of the clip's own rate.
+// Applies the params that changed to a live voice and reports where it is, in
+// ms of the clip's own rate (0x720C7C).
 static int32_t playerUpdate(uint8_t* s)
 {
 	int32_t h = R32(s, 8);
@@ -473,7 +484,8 @@ static int32_t playerUpdate(uint8_t* s)
 	return 1;
 }
 
-// 0x720BE7: pitch and volume back from the params (1.0 and full if absent).
+// Resumes a paused voice, with pitch and volume taken from the params again
+// (1.0 and full if absent; 0x720BE7).
 static void playerUnpause(uint8_t* s)
 {
 	int32_t h = R32(s, 8), pitch = 0x1000, vol = 0x7fff;
@@ -497,9 +509,12 @@ static void playerUnpause(uint8_t* s)
 //   +0x28 update (here: the AemsMod)        +0x2c instance template
 //   +0x30 instance size   +0x34 destroy-state offset   +0x38 instances
 //   +0x3c player state offsets, then control-class state offsets.
-// No PC bank has a global or a function (#298 survey), so those are not kept.
+// No PC bank has a global or a function, so those are not supported.
 
-// SNDAEMSI_CreateModuleInstance (Speed.elf 0x802D9A3C).
+// Makes one instance of a module for a class instance: copies the template,
+// links it to its module, the timer and the class's client lists. Does nothing
+// at the module's instance limit (SNDAEMSI_CreateModuleInstance, Speed.elf
+// 0x802D9A3C).
 static void moduleCreate(uint8_t* cls, uint8_t* hdr)
 {
 	if (S16(hdr, 0x1c) >= S16(hdr, 0x1e)) return;
@@ -534,14 +549,16 @@ static void moduleCreate(uint8_t* cls, uint8_t* hdr)
 	s_live++;
 }
 
+// Frees an instance, or defers it to the end of the tick (s_grave).
 static void instFree(uint8_t* inst)
 {
 	if (s_inTick) { WPTR(inst, 0, s_grave); s_grave = inst; }
 	else aemFree(inst);
 }
 
-// The destroy node's work (SPEED2.EXE 0x71FF15), on its state {header,
-// instance, class, trigger}.
+// Unlinks and frees an instance, stopping its voices and releasing the classes
+// it drives. `st` is the destroy node's state {header, instance, class,
+// trigger} (SPEED2.EXE 0x71FF15).
 static void moduleDestroy(uint8_t* st)
 {
 	uint8_t* hdr = PTR(st, 0);
@@ -575,19 +592,25 @@ static void moduleDestroy(uint8_t* st)
 
 // ---------------------------------------------------------------- nodes
 //
-// Each takes the graph's state pointer (esi) and returns eax. Offsets are the
-// PC node's own.
+// Each takes the graph's state pointer (esi) and returns eax. State offsets are
+// the PC node's own.
 
+// True for one tick after the game releases the class.
 static int32_t nClassDestructor(uint8_t* s) { int32_t v = R32(s, 0x10); W32(s, 0x10, 0); return v; }
+// The first member-data field; the graph reads the rest itself.
 static int32_t nClassData(uint8_t* s)       { return R32(s, 0x14); }
+// True on the instance's first tick only.
 static int32_t nCreate(uint8_t* s)          { int32_t v = R32(s, 0); W32(s, 0, 0); return v; }
 
+// Ends the instance when its trigger input is set.
 static int32_t nDestroy(uint8_t* s)
 {
 	if (R32(s, 0xc)) moduleDestroy(s);
 	return 0;
 }
 
+// Steps between lo and hi with wrap while +0x10 is set; an input already in
+// range passes straight through.
 static int32_t nCounter(uint8_t* s)
 {
 	int32_t in = R32(s, 0x14), lo = R32(s, 0), hi = R32(s, 4);
@@ -601,6 +624,7 @@ static int32_t nCounter(uint8_t* s)
 	return R32(s, 8);
 }
 
+// A new random value in [base, base + range) on each trigger, held between.
 static int32_t nRandom(uint8_t* s)
 {
 	if (R32(s, 0xc) == 0) return R32(s, 8);
@@ -610,6 +634,9 @@ static int32_t nRandom(uint8_t* s)
 	return v;
 }
 
+// Deals indices from a shuffled deck, one per trigger, so none repeats until
+// all are used. After a wrap +3 is set, which leaves the last-dealt card out of
+// the next draw.
 static int32_t nRandomShuffle(uint8_t* s)
 {
 	if (R32(s, U16(s, 0)) == 0) return R32(s, 0xc);
@@ -636,6 +663,7 @@ static int32_t nRandomShuffle(uint8_t* s)
 	return R32(s, 0xc);
 }
 
+// A random pick by percentage weights, on each trigger.
 static int32_t nRandomWeighted(uint8_t* s)
 {
 	if (R32(s, 0x10)) {
@@ -650,6 +678,8 @@ static int32_t nRandomWeighted(uint8_t* s)
 	return R32(s, 0xc);
 }
 
+// Fires once when the input enters [+0, +4]; re-arms once it has been in
+// [+8, +0xc].
 static int32_t nRangeTrig(uint8_t* s)
 {
 	int32_t in = R32(s, 0x14);
@@ -664,6 +694,7 @@ static int32_t nRangeTrig(uint8_t* s)
 
 #define AEMS_TICK_MS 20.0f   // the AEMS timer period (SPEED2.EXE 0x8B4054)
 
+// Fires once, +0xc ms after the trigger at +8.
 static int32_t nDelayTrig(uint8_t* s)
 {
 	if (R32(s, 8)) WF(s, 0, 0.0f);
@@ -676,6 +707,7 @@ static int32_t nDelayTrig(uint8_t* s)
 	return 0;
 }
 
+// Outputs the value paired with the first input that is set; holds it after.
 static int32_t nStateGen(uint8_t* s)
 {
 	const uint8_t* in = s + U16(s, 0);
@@ -685,6 +717,7 @@ static int32_t nStateGen(uint8_t* s)
 	return R32(s, 4);
 }
 
+// Logical OR of the inputs.
 static int32_t nMerge(uint8_t* s)
 {
 	int n = U8(s, 0);
@@ -697,6 +730,7 @@ static int32_t nMerge(uint8_t* s)
 // +4 f time left, +8 f step, +0xc f value, +0x10 u8 segments,
 // +0x12 s16 sustain segment, +0x14 f start, +0x18 {f time, f level}[].
 // Input 1 = attack/run, 3 = release, 2 = hold.
+// Loads the current segment's time and per-tick step.
 static void envProgram(uint8_t* s)
 {
 	int seg = U8(s, 3);
@@ -739,9 +773,9 @@ static int32_t nEnvelope(uint8_t* s)
 	return rnd(RF(s, 0xc));
 }
 
-// Table: state {table, last input, value, input}; the table is {u8 type
-// (1 s8, 2 s16, else s32), u16 count @2, s32 min @4, s32 max @8,
-// f step @0xc, data @0x10}.
+// Table lookup node: state {table, last input, value, input}; the table is
+// {u8 type (1 s8, 2 s16, else s32), u16 count @2, s32 min @4, s32 max @8,
+// f step @0xc, data @0x10}. A step other than 1 interpolates between entries.
 static int32_t tblElem(const uint8_t* t, int32_t i)
 {
 	switch (U8(t, 0)) {
@@ -798,12 +832,15 @@ static int32_t nDelayLine(uint8_t* s)
 	return v;
 }
 
+// Passes on input number `sel` (from 1), or 0 when out of range.
 static int32_t nMux(uint8_t* s)
 {
 	int32_t sel = R32(s, 4);
 	return (sel > 0 && sel <= U8(s, 0)) ? R32(s, 4 + 4 * sel) : 0;
 }
 
+// Routes the input to output number `sel` (from 1) and zeroes the one it wrote
+// last; returns the first output.
 static int32_t nDemux(uint8_t* s)
 {
 	W32(s, S16(s, 2) * 4 + 8, 0);
@@ -831,6 +868,7 @@ static int32_t nMax(uint8_t* s)
 	return v;
 }
 
+// Product of the inputs times a constant factor.
 static int32_t nScale(uint8_t* s)
 {
 	int n = U8(s, 0);
@@ -970,12 +1008,13 @@ static int32_t nMin2(uint8_t* s) { int32_t a = R32(s, 0), b = R32(s, 4); return 
 static int32_t nMax2(uint8_t* s) { int32_t a = R32(s, 0), b = R32(s, 4); return a > b ? a : b; }
 static int32_t nScale2(uint8_t* s) { return rnd((float)R32(s, 8) * (float)R32(s, 4) * RF(s, 0)); }
 static int32_t nAdd2(uint8_t* s) { return (int32_t)((uint32_t)R32(s, 4) + (uint32_t)R32(s, 0)); }
+// Result flag of a graph function, read once (no PC bank has functions).
 static int32_t nFunction(uint8_t* s) { int32_t v = U8(s, 0x19); W8(s, 0x19, 0); return v; }
 
-// Control class: a graph that drives another class (a car's sputter
-// outputs). +0 class handle, +8 instance, +0xc u8 clamped, +0xd u8 params,
-// then {min, max}[params] if clamped, then inputs {create, release,
-// params[]}.
+// Control class: a graph that creates, feeds and releases an instance of another
+// class (a car's sputter outputs). +0 class handle, +8 instance, +0xc u8
+// clamped, +0xd u8 params, then {min, max}[params] if clamped, then inputs
+// {create, release, params[]}.
 static void ctlClamp(uint8_t* s, uint8_t* params)
 {
 	if (!U8(s, 0xc)) return;
@@ -1007,12 +1046,13 @@ static int32_t nControlClass(uint8_t* s)
 	return inst ? R32(inst, 4) : 0;
 }
 
-// GlobalVariable, CallFunction and SetGlobalVariable read or call things no
-// PC bank declares (#298 survey); nothing calls them.
+// Stands in for GlobalVariable, CallFunction and SetGlobalVariable, which no PC
+// bank uses.
 static int32_t nUnused(uint8_t* s) { (void)s; return 0; }
 
 typedef int32_t (*AemsNode)(uint8_t*);
 
+// Indexed by the node number in OP_CALL; the order is the PC table's.
 static const AemsNode s_nodes[NODE_COUNT] = {
 	nClassDestructor, nClassData, nUnused, nCreate, nDestroy,
 	nUnused, nCounter, nRandom, nRandomShuffle, nRandomWeighted,
@@ -1026,6 +1066,8 @@ static const AemsNode s_nodes[NODE_COUNT] = {
 
 // ---------------------------------------------------------------- the VM
 
+// Runs one module's graph for one tick. eax, ecx and cmp mirror the x86
+// registers and flags of the code the bytecode was lifted from.
 static void vmRun(const AemsMod* m, uint8_t* esi)
 {
 	const uint32_t* w = m->code;
@@ -1059,7 +1101,7 @@ static void vmRun(const AemsMod* m, uint8_t* esi)
 	}
 }
 
-// Checked once at load, so the tick can trust the code.
+// Checks a module's bytecode once at load, so the tick can trust it.
 static bool vmVerify(const uint32_t* w, uint32_t words)
 {
 	static const uint8_t len[OP_COUNT] = { 1, 1, 2, 2, 2, 3, 2, 2, 2, 1, 1, 2, 2, 2 };
@@ -1077,6 +1119,7 @@ static bool vmVerify(const uint32_t* w, uint32_t words)
 
 // ---------------------------------------------------------------- API
 
+// One 20 ms step: every live graph, then the instances that ended in it.
 static void tick(void)
 {
 	s_inTick = true;
@@ -1094,7 +1137,7 @@ static void tick(void)
 	}
 }
 
-static float s_accumMs;
+static float s_accumMs;   // time not yet covered by a tick
 
 void aemsUpdate(float seconds)
 {
@@ -1109,8 +1152,8 @@ void aemsUpdate(float seconds)
 
 int aemsLiveInstances(void) { return s_live; }
 
-// #351: the voice of every player node of every graph still ticking. A voice
-// no graph holds has nothing left to stop it.
+// Lists the voice of every playing player node, so that audio.c can tell a voice
+// no graph holds any more: nothing is left to stop one of those.
 int aemsPlayerHandles(int32_t* out, int max)
 {
 	int n = 0;
@@ -1168,6 +1211,7 @@ void aemsRelease(AemsInst inst)
 
 int aemsRefCount(AemsInst inst) { return inst ? R32((uint8_t*)inst, 4) : 0; }
 
+// Reads a whole file into linear memory; NULL if missing or too short.
 static uint8_t* readFile(const char* path, uint32_t* outSize)
 {
 	FILE* f = fopen(path, "rb");
@@ -1182,6 +1226,7 @@ static uint8_t* readFile(const char* path, uint32_t* outSize)
 	return buf;
 }
 
+// True when [off, off + bytes) lies inside a file of `size` bytes.
 static bool inFile(uint32_t off, uint64_t bytes, uint32_t size)
 {
 	return off <= size && bytes <= size - off;
@@ -1215,12 +1260,14 @@ AemsBank* aemsLoad(const char* path, int bus)
 	memcpy(b->name, h.name, sizeof(b->name));
 	b->name[sizeof(b->name) - 1] = 0;
 
+	// Relocations: image offsets become addresses.
 	uint8_t* img = b->image;
 	for (uint32_t i = 0; i < h.relocCount; i++) {
 		uint32_t r = (uint32_t)R32(file, (int32_t)(h.relocOff + 4 * i));
 		if (r + 4 <= h.imageSize) W32(img, (int32_t)r, (int32_t)((uint32_t)R32(img, (int32_t)r) + AO(img)));
 	}
-	WPTR(img, 0x40, b);
+	WPTR(img, 0x40, b);   // so a player node finds its bank (playerBank)
+	// Class handles, resolved by name.
 	for (uint32_t i = 0; i < h.csisCount; i++) {
 		AemCsisRec c;
 		memcpy(&c, file + h.csisOff + i * sizeof(c), sizeof(c));
@@ -1229,6 +1276,7 @@ AemsBank* aemsLoad(const char* path, int bus)
 		WPTR(img, (int32_t)c.imageOff, descFind(c.name));
 		W32(img, (int32_t)c.imageOff + 4, 0);
 	}
+	// Modules: set up each header and subscribe it to its class.
 	for (uint32_t i = 0; i < h.modCount; i++) {
 		AemModRec mr;
 		memcpy(&mr, file + h.modOff + i * sizeof(mr), sizeof(mr));
@@ -1252,6 +1300,7 @@ AemsBank* aemsLoad(const char* path, int bus)
 		W16(hdr, 0x1c, 0);
 		uint8_t* desc = PTR(hdr, 4);
 		if (desc) listPush(desc, 0, hdr + 0xc);
+		// Every player's state template points at the image it plays from.
 		uint8_t* tmpl = PTR(hdr, 0x2c);
 		for (int p = 0; p < U8(hdr, 0x24); p++) WPTR(tmpl, R32(hdr, 0x3c + 4 * p), img);
 	}
@@ -1284,7 +1333,7 @@ void aemsUnload(AemsBank* b)
 		uint8_t* desc = PTR(hdr, 4);
 		if (desc) listUnlink(desc, 0, hdr + 0xc);
 	}
-	// Any voice still on these clips lost its player (#330): named, then cut.
+	// A voice still on these clips has lost its player: log it and cut it.
 	const int lost = aemsVoiceDropClips(b->clips, b->nclips);
 	if (lost) dlogf("%s: %d voice(s) still on its samples at unload -- cut (#330)", b->name, lost);
 	aemsVoiceCutFades();   // the voices just stopped still read this file

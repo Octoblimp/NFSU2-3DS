@@ -1,5 +1,5 @@
-// lanrace -- a LAN race: the racers' cars, the start and each car's state
-// as it races, the port's (TASKS #321c).
+// A LAN race: exchanging the racers' cars, starting together, and sending each car's
+// state while it races.
 //
 // The PC's LAN race (server.dll over UDP) sends each car's state to the
 // others, and each PC draws the others' cars from it; its game room's
@@ -12,8 +12,8 @@
 // After lanlobby's GO (LAN_EV_GO), a racer's console sends the server its
 // car: LanRaceCar, what the others need to build and dress it. Once every
 // racer's car is in, the server sends every racer the table, in grid order,
-// and each console loads the race (LANRACE_EV_CARS). With its race loaded
-// and on the grid, a console says so. Once every racer has, the server
+// and each console loads the race (LANRACE_EV_CARS). Once its race is loaded and it is
+// on the grid, a console says so. When every racer has, the server
 // starts the countdown on all of them (LANRACE_EV_START). From then on each
 // state goes to the server, unreliable, and the server sends it on to the
 // other racers. Finishes and leavers go reliably the same way.
@@ -23,9 +23,9 @@
 // One race runs at a time; lanlobby refuses another game's start while one
 // does (lanlobby_set_racing).
 //
-// A racer lost (its link gone, or the server's patience out while the cars
-// or the loads are waited for) leaves the race: the server tells the
-// others (LANRACE_EV_LEFT) and its car goes.
+// A racer who is lost (its link gone, or not ready within LANRACE_PATIENCE_MS while the
+// cars or the loads are waited for) leaves the race: the server tells the others
+// (LANRACE_EV_LEFT) and its car goes.
 //
 // No <3ds.h>: the link comes in through LanRaceNet, which main.c fills
 // from lannet.c, and the messages through lanlobby's "other" hook, so the
@@ -43,7 +43,7 @@
 #define LANRACE_CAR_WIRE_MAX (17 + 5 * LANRACE_RIDE_SLOTS)
 #define LANRACE_TABLE_MAX    (1 + LAN_CONSOLES + LAN_CONSOLES * (2 + LANRACE_CAR_WIRE_MAX))
 #define LANRACE_PATIENCE_MS  60000    // cars and loads waited for at most
-#define LANRACE_STATE_WIRE   76
+#define LANRACE_STATE_WIRE   76       // bytes of a state message, console id included
 #define LANRACE_EVENTS       16
 
 // Message types: 0x30.. are the race's (lanlobby passes them on).
@@ -89,6 +89,7 @@ typedef struct LanRaceState {
     uint8_t  lap;
 } LanRaceState;
 
+// The link the race needs, by console id.
 typedef struct LanRaceNet {
     void *ctx;
     // To a console (the server's own id 0 for a client); 1 when queued, 0
@@ -130,6 +131,14 @@ typedef struct LanRaceOut {     // a reliable message in pieces, under way
     const uint8_t *d;
 } LanRaceOut;
 
+// A short reliable message the link had no room for yet. A console can be owed at most
+// everyone's FINISH and LEFT, a START and a LOADED, or fewer.
+#define LANRACE_LATE_MAX  (2 * LAN_CONSOLES + 2)
+#define LANRACE_LATE_WIRE 5
+typedef struct LanRaceLate {
+    uint8_t type, n, d[LANRACE_LATE_WIRE];
+} LanRaceLate;
+
 typedef struct LanRace {
     const LanRaceNet *net;
     LanLogFn      log;
@@ -152,6 +161,8 @@ typedef struct LanRace {
     uint8_t       table[LANRACE_TABLE_MAX];
     uint16_t      tableLen, tableGot;
     LanRaceOut    out[LAN_CONSOLES];      // by console id
+    LanRaceLate   late[LAN_CONSOLES][LANRACE_LATE_MAX];   // oldest first
+    uint8_t       lateN[LAN_CONSOLES];
     uint8_t       loaded;                 // the server's: a bit per console
 
     LanRaceState  st[LAN_CONSOLES];       // the cars' last, by console
@@ -164,8 +175,7 @@ typedef struct LanRace {
     LanRaceEvent  ev[LANRACE_EVENTS];
     int           evHead, evCount;
 
-    // An Outrun (the room's mode 8, #488): the server's lead game, as the
-    // PC's (0x5F9CD0) is the server's.
+    // An Outrun (mode 8). The server decides it, as on the PC (0x5F9CD0).
     uint8_t       outrun;
     uint32_t      otrLimitMs;             // the room's time limit, 0 none
     uint32_t      otrStart;               // the server's START, ms
@@ -191,7 +201,8 @@ void lanrace_begin(LanRace *R, const LanGo *go, int self, int server,
 // lanlobby's "other" hook: a race message from `console`.
 void lanrace_message(LanRace *R, int console, uint8_t type,
                      const uint8_t *d, size_t n);
-// Once a frame, from the LAN screens and the race: pieces out, the waits.
+// Once a frame, from the LAN screens and the race: sends queued pieces and, on the
+// server, checks who is being waited for.
 void lanrace_frame(LanRace *R, uint32_t nowMs);
 
 // This console's race is loaded and its cars on the grid.
@@ -202,13 +213,16 @@ void lanrace_put_state(LanRace *R, const LanRaceState *s);
 void lanrace_finished(LanRace *R, uint32_t ms);
 // This console leaves the race (quit, or back to the lobby).
 void lanrace_leave(LanRace *R);
-// An Outrun's GetGetAwayDistance, m: 300 metric, else 1000 ft (the server's).
+// Sets an Outrun's get-away distance in metres (300 metric, else 1000 ft). Only the
+// server's counts.
 void lanrace_outrun_distance(LanRace *R, float m);
 
+// The next event into *out: 1, or 0 for none.
 int  lanrace_event(LanRace *R, LanRaceEvent *out);
 // A racer's place on the grid (0 pole), -1 not racing.
 int  lanrace_grid(const LanRace *R, int console);
 
+// Wire packing, exposed for the PC check. The decoders return 0 for a malformed message.
 void lanrace_encode_car(const LanRaceCar *c, uint8_t *b, uint16_t *n);
 int  lanrace_decode_car(LanRaceCar *c, const uint8_t *b, uint16_t n);
 void lanrace_encode_state(const LanRaceState *s, int console, uint8_t *b);

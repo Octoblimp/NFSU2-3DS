@@ -4,7 +4,7 @@ import ghidra.program.model.listing.Instruction;
 import ghidra.program.model.listing.InstructionIterator;
 import java.io.PrintWriter;
 
-// Env-driven disassembly dump, so a range can be pulled without editing a script.
+// Prints the disassembly of the ranges given in the environment, no script edit needed.
 //   ASM_RANGES  comma-separated "start-end" or "start+len" hex pairs, e.g. "0x4ce3c0-0x4ce4a0"
 //   ASM_OUT     output file (stdout if unset)
 public class DumpAsmRange extends GhidraScript {

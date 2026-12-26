@@ -1,14 +1,13 @@
+// The race options screen's rows: defaults, which rows each race type gets, their values
+// and how LEFT/RIGHT changes them. See modeopts.h.
 #include "modeopts.h"
 #include <string.h>
 
 #include "lanlobby.h"
 
 // ---------------------------------------------------------------------------
-// English.bin keys
-//
-// Every hash below was read straight out of the row class it belongs to and
-// then looked up in the shipped LANGUAGES/English.bin; the comment is that
-// lookup's result, not a guess at what the row ought to say.
+// English.bin keys, each read out of the row class it belongs to. The comment is the
+// shipped string.
 // ---------------------------------------------------------------------------
 
 #define LBL_TRACK_DIRECTION 0xA88FFEB4u // "Track Direction"  refresh 0x4B4150
@@ -35,7 +34,7 @@
 #define VAL_UNLIMITED 0x2F8344EAu    // "Unlimited"
 #define VAL_TIME_NONE 0x53B157FCu    // "None"
 #define VAL_MINUTES 0x542110C3u      // "Minutes"
-// The LAN rows' (FUN_004b41c0's row classes, TASKS #321b).
+// The LAN rows' own.
 #define VAL_YES 0x0000F770u          // "Yes"
 #define VAL_NO 0x0000061Cu           // "No"
 #define VAL_EVENLY 0xFABFC6DCu       // "Evenly Matched"
@@ -50,7 +49,7 @@
 #define LBL_LAN_RESTRICTION 0x96A1E80Fu // "Car Performance Restrictions"
 #define LBL_LAN_RACE_BREAKER 0xB82A976Eu // "Race Breaker"
 
-// The two value tables the Outrun rows index, .rdata as shipped.
+// The two value tables the Outrun rows index.
 // 0x7992CC, 7 entries; index 6 is 0xFF and prints as "Unlimited" instead.
 static const u8 kPointsToWin[7] = { 10, 20, 30, 40, 50, 100, 255 };
 // 0x7992D4, 5 entries; index 0 is 0 and prints as "None" instead.
@@ -60,9 +59,8 @@ static const u8 kTimeLimit[5] = { 0, 2, 5, 8, 10 };
 // The settings object -- SPEED2.EXE:0x83AAB4
 // ---------------------------------------------------------------------------
 
-// SPEED2.EXE:0x515800. The object lives in BSS, so this function is the only
-// record of the shipped defaults anywhere in the executable. Transcribed write
-// for write; the address of each override is in its comment.
+// SPEED2.EXE:0x515800, transcribed write for write; the address of each override is in
+// its comment.
 void raceset_init(RaceSettings* s) {
 	memset(s, 0, sizeof(*s));
 	s->raceType = 0; // 0x515809
@@ -76,13 +74,8 @@ void raceset_init(RaceSettings* s) {
 		s->mode[i].trafficLevel = 1; // Minimum
 		s->mode[i].catchUp = 1;      // On
 		s->mode[i].unk06 = 0;
-		// 0x515800 never writes a block's lap count, so the memset above would
-		// leave every record on 0 laps. Retail's records are TrackSettings, which
-		// start out as TrackSettings::Default (Speed.elf 0x80130D94, called per
-		// block from the UserProfile ctor 0x801319F0 before the Quick Race
-		// defaults): track 0, 3 laps, forward. The PC save carries the same --
-		// its Quick Race object (payload 0xC5A7) holds 3 laps in every block the
-		// overrides below leave alone.
+		// Retail starts the records from TrackSettings::Default (Speed.elf
+		// 0x80130D94): track 0, 3 laps, forward. 0x515800 itself never sets laps.
 		s->mode[i].record.laps = 3;
 	}
 
@@ -104,17 +97,10 @@ void raceset_init(RaceSettings* s) {
 	s->pointsToWinIdx = 2; // 0x515898 -> kPointsToWin[2] == 30
 	s->timeLimitIdx = 0;   // 0x5158A2 -> "None"
 
-	// 0x515954 tails into 0x515750, which initialises the race-type-0xC party
-	// playlist at +0x100. This port has no online playlist, and the 0xC block
-	// here is the plain 13th block, so there is nothing extra to transcribe:
-	// every value 0x515750 writes for a field this struct models (min 1,
-	// opponents 3, difficulty 1, traffic 1, catch up 1, laps 3) is already what
-	// the loop above put in mode[12], bar its per-queued-race records.
+	// Retail goes on to set up the online party playlist (0x515750), not used here.
 }
 
-// The blocks are indexed by the object's own race type. A type outside the
-// table cannot happen through any path this port has (the dispatcher bounds it
-// at 0xA first), but the accessors are the load-bearing ones, so they clamp.
+// The current race type as an index into mode[], clamped to be safe.
 static int blockIndex(const RaceSettings* s) {
 	int t = s->raceType;
 	if (t < 0 || t >= RACESET_MODES)
@@ -137,6 +123,7 @@ const RaceRecord* raceset_record_const(const RaceSettings* s) {
 // Row building -- SPEED2.EXE:0x4E2C70 and the eight builders behind it
 // ---------------------------------------------------------------------------
 
+// Where the builders append their rows.
 typedef struct {
 	ModeOptRow* rows;
 	int n;
@@ -151,12 +138,9 @@ static void addRow(RowSink* sink, ModeOptKind kind, u32 labelHash) {
 	sink->n++;
 }
 
-// SPEED2.EXE:0x4B3793 -- the Opponents row's own constructor, not its handler.
-// Creating the row on the quick-race drag strip 4402 with more than two
-// opponents already selected writes the count back down to two before anything
-// is drawn, so a car count carried over from another track cannot survive into
-// a race the strip cannot hold. modeopts_adjust() enforces the same ceiling
-// from 0x4B3837; this is the other half of it.
+// Adds the Opponents row. On drag strip 4402 a quick race holds two opponents at most,
+// so a higher count carried over from another track is cut down first (0x4B3793).
+// modeopts_adjust() enforces the same ceiling.
 static void addOpponents(RowSink* sink, RaceSettings* s, int ctx) {
 	if (ctx == MODEOPTS_CTX_QUICKRACE && s->raceType == 2 &&
 			raceset_record(s)->trackId == 0x1132 && raceset_opponents(s) > 2)
@@ -164,12 +148,9 @@ static void addOpponents(RowSink* sink, RaceSettings* s, int ctx) {
 	addRow(sink, MODEOPT_OPPONENTS, LBL_OPPONENTS);
 }
 
-// The Track Direction row every builder opens with. The engine allocates it
-// (new(0x54) -> 0x4B40B0) only when the selected track record's reverse flag is
-// 1; every builder but the circuit's (0x4CCF60) -- sprint 0x4CD2D0, drag
-// 0x4CD530, drift 0x4CD7A0, URL / Street X 0x4B47B0, type 7 0x4CDB40, Free Run
-// 0x4B4A10 -- also asks the unlock check 0x5156F0(1, record +0x8A, 1, 0)
-// (#517), `gated` here.
+// Adds the Track Direction row, on a track that can be run in reverse. `gated`: only when
+// the career has unlocked the track too (retail 0x5156F0), as every builder but the
+// circuit's asks.
 static void addTrackDirection(RowSink* sink, const ModeOptTrack* trk, bool gated) {
 	if (trk && trk->allowsReverse && (!gated || trk->unlocked))
 		addRow(sink, MODEOPT_TRACK_DIRECTION, LBL_TRACK_DIRECTION);
@@ -177,13 +158,9 @@ static void addTrackDirection(RowSink* sink, const ModeOptTrack* trk, bool gated
 
 // SPEED2.EXE:0x4CCF60 -- race type 0, Circuit.
 static void buildCircuit(RaceSettings* s, int ctx, const ModeOptTrack* trk, RowSink* sink) {
-	// 0x4CCF99: split-screen cannot run Lap KO, so a flag left over from a
-	// previous quick race is cleared before the list is built.
-	// PORT (#419, the user 2026-11-07: "DO NOT IMPLEMENT LAP KO AND HIDE IT,
-	// IT IS NOT ENABLED IN RETAIL"): the shipped game never offers Lap KO, so
-	// the flag is cleared in every context -- a save or an older build that
-	// set it would otherwise lock the Laps row (modeopts_row_disabled) -- and
-	// the row 0x4CD03B allocates is not listed.
+	// PORT: Lap KO is never offered, as the shipped game has it switched off. The flag
+	// is cleared in every context (retail 0x4CCF99 only does so in split-screen), as
+	// an old save with it set would lock the Laps row.
 	if (raceset_record(s)->lapKO)
 		raceset_record(s)->lapKO = 0;
 
@@ -223,9 +200,8 @@ static void buildDrag(RaceSettings* s, int ctx, const ModeOptTrack* trk, RowSink
 	addRow(sink, MODEOPT_CATCH_UP, LBL_CATCH_UP);
 }
 
-// SPEED2.EXE:0x4CD7A0 -- race type 3, Drift. The only builder that ends on
-// Traffic instead of Catch Up, and the only one whose Traffic row is gated:
-// 0x4CD7EE tests the track record's +0x80 flag before allocating 0x4B3AA0.
+// SPEED2.EXE:0x4CD7A0 -- race type 3, Drift. No Catch Up, and Traffic shows only on
+// a track that allows it (0x4CD7EE).
 static void buildDrift(RaceSettings* s, int ctx, const ModeOptTrack* trk, RowSink* sink) {
 	(void)s;
 	addTrackDirection(sink, trk, true);
@@ -261,9 +237,8 @@ static void buildType7(RaceSettings* s, int ctx, const ModeOptTrack* trk, RowSin
 	addRow(sink, MODEOPT_CATCH_UP, LBL_CATCH_UP);
 }
 
-// SPEED2.EXE:0x4CDA20 -- race type 8, Outrun. Two rows, neither of them a track
-// or opponent setting: this is the only mode whose options come out of the
-// object's +0x108/+0x10C indices.
+// SPEED2.EXE:0x4CDA20 -- race type 8, Outrun. Two rows of its own, not track or opponent
+// settings.
 static void buildOutrun(RaceSettings* s, int ctx, const ModeOptTrack* trk, RowSink* sink) {
 	(void)s;
 	(void)ctx;
@@ -281,10 +256,8 @@ static void buildFreeRun(RaceSettings* s, int ctx, const ModeOptTrack* trk, RowS
 	addRow(sink, MODEOPT_TRAFFIC, LBL_TRAFFIC);
 }
 
-// SPEED2.EXE:0x4E2C70. The LAN/Online arms (context 8 and 0x200) read the race
-// type from 0x850088 and dispatch through table 0x4E2D94 instead; this port has
-// neither, so only the 0x4E2D68 table is transcribed. Race type 6 has no arm in
-// that table -- it falls through to the shared tail with no rows of its own.
+// SPEED2.EXE:0x4E2C70, the Quick Race and Split-Screen arm; LAN has
+// modeopts_lan_build_rows(). Race type 6 has no rows.
 int modeopts_build_rows(RaceSettings* s, int ctx, const ModeOptTrack* trk,
 		ModeOptRow* rows, int maxRows) {
 	RowSink sink = { rows, 0, maxRows };
@@ -307,10 +280,8 @@ int modeopts_build_rows(RaceSettings* s, int ctx, const ModeOptTrack* trk,
 	case 0xA: buildUrl(s, ctx, trk, &sink); break;
 	default: break;
 	}
-	// Every arm then falls into the shared tail 0x4B41C0. Its three password
-	// rows hide themselves whenever 0x8500C8 is 0, and its points/time rows are
-	// built only when 0x850088 == 8, so outside a hosted online game the tail
-	// contributes nothing visible. Nothing to add here.
+	// Retail's shared tail (0x4B41C0) adds rows only in a hosted game, so there is
+	// nothing more to add here.
 	return sink.n;
 }
 
@@ -318,14 +289,7 @@ int modeopts_build_rows(RaceSettings* s, int ctx, const ModeOptTrack* trk,
 // Row values -- vtable slot 3 (refresh) of each row class
 // ---------------------------------------------------------------------------
 
-// SPEED2.EXE:0x4B3DD0's tail (0x4B3E02..0x4B3E32). Every refresh writes its
-// label and value first, and the Laps row then compares the settings object's
-// Lap KO flag against its own +0x28 "enabled" byte: with Lap KO on it takes
-// vtable slot +0x20 (0x51E3E0 -- clears +0x28 and plays the row widgets'
-// "Disable" script), and with Lap KO off slot +0x1C (0x51E270 -- sets +0x28 and
-// plays "UnHighlight"). That is the whole of it: switching Lap KO on forces a
-// three-lap race (0x4B406A), so the Laps row stops being adjustable. No other
-// row class has this tail -- the eight others end at their second 0x50C900.
+// Lap KO forces a three-lap race, so Laps stops being adjustable (0x4B3DD0's tail).
 bool modeopts_row_disabled(const RaceSettings* s, ModeOptKind kind) {
 	if (kind != MODEOPT_LAPS)
 		return false;
@@ -402,12 +366,8 @@ void modeopts_row_value(const RaceSettings* s, ModeOptKind kind, ModeOptValue* o
 }
 
 // ---------------------------------------------------------------------------
-// Change handlers -- vtable slot 1 of each row class
-//
-// The engine drives these with two message hashes, LEFT 0x9120409E and RIGHT
-// 0xB5971BF1, and every handler ends by calling its own refresh (vtable +0x40)
-// and redraw (+0x0C). Here the caller re-reads the value instead, which is the
-// same thing without the vtable.
+// Change handlers -- vtable slot 1 of each row class. The caller re-reads the value
+// afterwards to redraw the row.
 // ---------------------------------------------------------------------------
 
 void modeopts_adjust(RaceSettings* s, int ctx, ModeOptKind kind, bool right) {
@@ -421,9 +381,7 @@ void modeopts_adjust(RaceSettings* s, int ctx, ModeOptKind kind, bool right) {
 
 	case MODEOPT_LAP_KO: // 0x4B4020 -- toggles either way
 		rec->lapKO = rec->lapKO ? 0 : 1;
-		// 0x4B406A: switching Lap KO on forces a three-lap, three-opponent
-		// race, then broadcasts 0x92B703B5 so the Laps and Opponents rows
-		// refresh too.
+		// 0x4B406A: Lap KO forces a three-lap, three-opponent race.
 		if (rec->lapKO) {
 			rec->laps = 3;
 			blk->opponents = 3;
@@ -464,7 +422,7 @@ void modeopts_adjust(RaceSettings* s, int ctx, ModeOptKind kind, bool right) {
 		int lo = raceset_min_opponents(s);   // 0x5026F0, the block's +0x00
 		int v = raceset_opponents(s);        // 0x502710
 		int hi = (s->raceType == 4) ? 5 : 3; // 0x4B382B: lea ecx,[ecx+ecx+3]
-		// 0x4B3837: quick race on drag strip 4402 tops out two cars lower.
+		// 0x4B3837: a quick race on drag strip 4402 holds two opponents at most.
 		if (ctx == MODEOPTS_CTX_QUICKRACE && s->raceType == 2 && rec->trackId == 0x1132)
 			hi = 2;
 		// 0x4B385B: quick race may run with no opponents at all; every other
@@ -539,7 +497,8 @@ void modeopts_adjust(RaceSettings* s, int ctx, ModeOptKind kind, bool right) {
 }
 
 // ---------------------------------------------------------------------------
-// The value-string key table, for callers that resolve English.bin once.
+// The value strings, for callers that look them up in English.bin once
+// ---------------------------------------------------------------------------
 
 static const u32 kValueHashes[MODEOPTS_VALUE_HASH_COUNT] = {
 	VAL_ON, VAL_OFF, VAL_FORWARD, VAL_REVERSE, VAL_EASY, VAL_MEDIUM, VAL_HARD,
@@ -561,9 +520,10 @@ int modeopts_value_index(u32 hash) {
 }
 
 // ---------------------------------------------------------------------------
-// The LAN create-game rows -- FUN_004b41c0 in context 0x200 (TASKS #321b)
+// The LAN create-game rows -- FUN_004b41c0 in context 0x200
 // ---------------------------------------------------------------------------
 
+// Steps `v` by one within lo..hi, wrapping at either end.
 static int wrapStep(int v, int lo, int hi, bool right) {
 	v += right ? 1 : -1;
 	if (v < lo)
@@ -584,8 +544,7 @@ void modeopts_lan_init(ModeOptsLan* l, u8 mode, u16 track, bool pointToPoint,
 	lanlobby_lap_range(mode, pointToPoint, &lo, &hi);
 	l->laps = (u8)lo;
 	l->pointsIdx = 2; // 0x515898, as the QR rows: 30 points
-	// PORT (the user 2026-11-09, "six in every mode"): Max Players 2..6 for
-	// every race type; the PC's are 2..4 (URL 2..6).
+	// PORT: up to six players in every race type; the PC allows 2..4 (URL 2..6).
 	l->maxPlayers = LAN_CONSOLES;
 	l->collision = 1;
 }
@@ -633,6 +592,7 @@ int modeopts_lan_build_rows(ModeOptsLan* l, ModeOptRow* rows, int maxRows) {
 	return n;
 }
 
+// One star per typed character, cut to fit.
 static void lanStars(const char* pw, char* out, size_t cap) {
 	size_t k = strlen(pw);
 	if (k >= cap)

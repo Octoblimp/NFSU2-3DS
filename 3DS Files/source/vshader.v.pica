@@ -1,8 +1,6 @@
-; Minimal unlit textured vertex shader for the NFSU2 POC mesh renderer.
-; CPU side precomputes a single combined model-view-projection matrix and
-; uploads it as the "mvp" uniform, so this shader is a straight transform +
-; texcoord passthrough -- no per-vertex lighting (car/scenery vertex color
-; and normal data isn't used for shading yet, see docs/formats/geometry-bin.md).
+; Minimal unlit textured vertex shader: transform plus texcoord passthrough,
+; white vertex colour. A leftover from the first mesh renderer: the Makefile
+; still builds it, but no code loads it.
 
 .fvec mvp
 

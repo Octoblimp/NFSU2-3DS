@@ -1,6 +1,6 @@
-; The in-world car's lighting (TASKS.md #166): the GameCube's per-vertex
-; harmonics pass, epCalculateSphericalHarmonicsPOS16 (Speed.elf 0x801e1c90),
-; moved from the CPU into the vertex stage.
+; The in-world car's lighting: spherical harmonics evaluated per vertex. It is
+; the GameCube's CPU pass (epCalculateSphericalHarmonicsPOS16, Speed.elf
+; 0x801e1c90) moved into the vertex stage.
 ;
 ; Retail works out two colours per vertex and its combiner (ps_Model mode 7,
 ; 0x801e6d3c) takes both in one draw:
@@ -13,15 +13,17 @@
 ; with V = normalize(eye - P), d = N.V, R = 2dN - V, every value stored as a
 ; byte of sat(v * 128).
 ;
-; PORT (#312): the specular is SPEED2.EXE's, car_fixed_envmap's vs_1_1 (file
+; PORT: the specular is SPEED2.EXE's, car_fixed_envmap's vs_1_1 (file
 ; 0x43b264), which is twice the GameCube's: I = pow(sat(SH(R).a), Ps) with no
 ; 0.5, F(P) is d^P, and d is floored at 0.01. Ps is the material's times 1.1
-; (the setter at 0x5bda53; model3d.c shSetMaterial). The diffuse is the
-; same on both. The PICA200 has one colour out of the vertex stage, so
-; the port draws a lit batch twice: `gloss` off hands the TEV CLR0 (the batch
-; as it always was, at x2), `gloss` on hands it CLR0.a * CLR1 for an additive
-; tex.a x4 pass on top. The position is worked out by the same instructions
-; either way, so the second pass lands on exactly the depth of the first.
+; (the setter at 0x5bda53; model3d.c shSetMaterial). The diffuse is the same on
+; both.
+;
+; The PICA200 has one colour out of the vertex stage, so the port draws a lit
+; batch twice: `gloss` off hands the TEV CLR0 for the base pass (x2), `gloss` on
+; hands it CLR0.a * CLR1 for an additive tex.a x4 pass on top. The position is
+; worked out by the same instructions either way, so the second pass lands on
+; exactly the depth of the first.
 ;
 ; CPU side (model3d.c) uploads, all in the car's model space:
 ;   mvp          projection * view * model
@@ -36,11 +38,9 @@
 ;                TEXMTX1, carWorld x hack_man (elSetupEnvMap 0x800cb054)
 ;   envk0/envk1  the material's K0 and K1 (platinfo +0x48/+0x4c) / 255
 ;
-; The reflection, the rest of mode 7's S2-S5 (the sphere map at the env-space
-; normal, times lerp(K1, K0, CLR1.a), times A0 = tex.a CLR0.a, at x4; since
-; #312 the PC's lerp(K0, K1, d^Pe) at x8), is carenv.v.pica. It was an `envp` branch inside `gloss` here, and the 3DS GPU
-; hung on it (#309). envm and envk0/envk1 stay declared so that the two
-; programs' registers match; this one does not read them.
+; The reflection, the rest of mode 7, is carenv.v.pica; carge.v.pica does the
+; gloss and the reflection in one draw. envm and envk0/envk1 are not read here:
+; they stay declared so that all three programs' registers match.
 
 .fvec mvp[4]
 .fvec sh[10]
@@ -61,8 +61,8 @@
 ; and the floor of d and of SH(R).a. Only .w is read now.
 .constf kl(0.6666667, 0.4, 0.2857143, 0.01)
 ; The GameCube's F(P) = 1 / (1 + x/4 + 0.03126x^2 + 0.00259x^3)^4 at
-; x = P l(d), highest power first. Unread since #312, kept so that carenv's
-; registers stay the same.
+; x = P l(d), highest power first. Not read, but kept so that the registers of
+; carenv and carge stay the same.
 .constf kf(0.00259, 0.03126, 0.25, 1.0)
 .alias  zeros kc.xxxx
 .alias  ones  kc.yyyy
@@ -174,6 +174,6 @@
 	mad r11, r10.zzzz, sh[9], r11
 .end
 
-; #352: one of the shared worldsh blob's programs (shaders.h); its
-; main has the file's name so the blob can hold them all.
+; One of the programs in the shared worldsh blob (shaders.h); main has the
+; file's name so the blob can hold them all.
 .entry main_carsh

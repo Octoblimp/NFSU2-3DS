@@ -1,16 +1,18 @@
-// cacheflush.c -- see cacheflush.h (TASKS.md #565).
+// Data cache write-back without the GSP round trip. See cacheflush.h.
 #include <3ds.h>
 
 #include "cacheflush.h"
 
+// The linker's --wrap names (see the Makefile): __real_ is libctru's own flush,
+// and every GSPGPU_FlushDataCache() call in the program lands in __wrap_ below.
 Result __real_GSPGPU_FlushDataCache(const void* adr, u32 size);
 
 // After this many refusals the kernel is not asked again.
 #define REFUSED_MAX 8
 
-static bool s_gsp;
-static u32  s_refused;
-static u32  s_calls;
+static bool s_gsp;       // debug: always use GSP
+static u32  s_refused;   // kernel calls that failed since boot
+static u32  s_calls;     // main thread only, since the last cacheflush_take()
 static u64  s_ticks, s_worst;
 
 Result __wrap_GSPGPU_FlushDataCache(const void* adr, u32 size)
@@ -26,8 +28,8 @@ Result __wrap_GSPGPU_FlushDataCache(const void* adr, u32 size)
 	}
 	if (R_FAILED(r))
 		r = __real_GSPGPU_FlushDataCache(adr, size);
-	// The main thread's only: the counters are its own, and the others' time
-	// is not in its frame.
+	// Only the main thread is counted: other threads' flushes are not part of
+	// its frame time, and the counters are not locked.
 	if (!threadGetCurrent()) {
 		const u64 t = svcGetSystemTick() - t0;
 		s_calls++;

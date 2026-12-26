@@ -1,24 +1,14 @@
-// The debug log, written off the main thread into a file that does not grow.
-// See dbglog.h for why; TASKS.md #233 for the measurement.
+// The debug log, written off the main thread into a file that keeps its size.
+// See dbglog.h.
 //
-// The evidence, from the user's 10-23 hardware log: the two "few-second
-// freezes" are the two 120-frame profiler windows reading `sim 21.6` and
-// `sim 18.1` against a usual 2-5, ~2 s of extra time each, and the log line
-// that closed each window is the one that took nfsu2_debug.txt past 32,768
-// and past 65,536 bytes. Crossing 49,152 cost nothing (`sim 4.5`). So the
-// card's clusters are 32 KB, and every time the file needed a new one, the
-// main thread's fopen("a")/fprintf/fclose sat in the FS while the FAT was
-// searched for a free cluster. `sim` caught it because the per-second
-// telemetry lines are logged from worldInput().
-//
-// Two separate fixes, because either alone leaves something behind:
+// Growing a file on the SD card can hold the FS for seconds while the FAT is
+// searched for a free cluster (32 KB each). Two separate measures, because
+// either alone leaves something behind:
 //  * The writer thread means a slow card never stops a frame. But FS requests
-//    from every thread queue behind a two-second allocation, so the music
-//    stream (670 ms of slack, audio.c) and the section loader would still
-//    stall.
-//  * Keeping the file's size from run to run means there is no allocation to
-//    stall on. The first run after this change grows the file once; every run
-//    after that overwrites clusters the file already owns.
+//    from every thread queue behind a long allocation, so the music stream and
+//    the section loader would still stall.
+//  * Keeping the file's size from run to run means there is normally no
+//    allocation to stall on: each run overwrites clusters the file already owns.
 
 #include "dbglog.h"
 #include <3ds.h>
@@ -26,21 +16,18 @@
 #include <string.h>
 
 #define LOG_PATH     "/nfsu2_debug.txt"
-// A free-roam hour logs a little over a megabyte (a section load a second,
-// the telemetry for the first ten minutes), so one step covers a long session
-// and growing mid-run is the exception. Growing is one SetSize however many
-// clusters it adds; whether the user's card makes that one FAT search or one
-// per cluster is not known yet, and is what the "[log] ... grown" line times.
-#define LOG_STEP     (2u * 1024u * 1024u)   // the file's size is whole steps of this
-// #522 (the user, 2026-11-11: "remove the 2 MB cap on logging"): the file
-// grows a step at a time with no cap of its own (it was 8 steps, 16 MB); the
-// only limit left is FAT32's 4 GB file, the last whole step under it.
+// The file's size is always whole steps of this. A free-roam hour logs a little
+// over a megabyte, so growing mid-run is the exception.
+#define LOG_STEP     (2u * 1024u * 1024u)
+// The only limit is FAT32's 4 GB file: the last whole step under it.
 #define LOG_MAX      (0xFFFFFFFFull - 0xFFFFFFFFull % LOG_STEP)
 #define RING_BYTES   (128u * 1024u)    // a power of two: the indices wrap with u32
 #define STAGE_BYTES  (16u * 1024u)     // the most the writer takes in one write
 #define BLANK_BYTES  (32u * 1024u)     // one blanking pass, read then (maybe) written
 #define BLANK_LINE   64                // 63 spaces and a newline
 
+// Lines waiting for the writer. head and tail count bytes and never reset; the
+// position in the ring is the count modulo RING_BYTES.
 static char s_ring[RING_BYTES];
 static u32 s_head;      // bytes ever queued
 static u32 s_tail;      // bytes ever taken by the writer
@@ -54,7 +41,7 @@ static Thread s_thread;
 static s32 s_prio;        // the writer's, one below the main thread
 static volatile bool s_run;
 static bool s_inited;
-static bool s_started;   // dbglog_start(true) opened the file (#533)
+static bool s_started;   // dbglog_start(true) opened the file
 static bool s_disabled;  // dbglog_start(false), or the file would not open
 
 static FS_Archive s_arch;
@@ -64,8 +51,8 @@ static u64 s_off;     // where this run's next byte goes
 static u64 s_cap;     // the file's size, i.e. what it has clusters for
 static u64 s_blank;   // [s_blank, s_cap) may still hold an earlier run's text
 
-static char s_stage[STAGE_BYTES];
-static char s_pattern[BLANK_BYTES + BLANK_LINE];
+static char s_stage[STAGE_BYTES];                 // text on its way from the ring to the card
+static char s_pattern[BLANK_BYTES + BLANK_LINE];  // blank lines, with room to start at any column
 static char s_readBack[BLANK_BYTES];
 static char s_note[128];   // a line the writer has to say about itself
 
@@ -73,9 +60,8 @@ static u32 msSince(u64 t0) {
 	return (u32)((svcGetSystemTick() - t0) / (SYSCLOCK_ARM11 / 1000));
 }
 
-// Makes the file at least `need` bytes, in whole LOG_STEPs. This is the
-// allocation the whole module exists to keep off the main thread, so it says
-// how long it took.
+// Makes the file at least `need` bytes, in whole LOG_STEPs. This is the slow
+// allocation the module keeps off the main thread, so it logs how long it took.
 static bool grow(u64 need) {
 	if (need <= s_cap)
 		return true;
@@ -104,6 +90,7 @@ static void put(const char* p, u32 n) {
 		s_blank = s_off;
 }
 
+// Writes the writer's own pending line, if any. Caller holds s_io.
 static void putNote(void) {
 	if (!s_note[0])
 		return;
@@ -113,11 +100,10 @@ static void putNote(void) {
 	put(line, (u32)strlen(line));
 }
 
-// One pass of blanking an earlier run's text past where this run has got to.
-// Read first: after the first few runs the region is already blank, and a
-// read costs the card nothing. The pattern is aligned to the file, so the
-// tail reads as whole lines wherever this run's text happens to stop. Caller
-// holds s_io.
+// Blanks one block of an earlier run's text past where this run has got to. Reads
+// first, since the region is usually blank already and a read is cheaper than a
+// write. The pattern is aligned to the file, so the tail reads as whole lines
+// wherever this run's text stops. Caller holds s_io.
 static void blankStep(void) {
 	u64 at = s_blank;
 	u32 n = (u32)(s_cap - at < BLANK_BYTES ? s_cap - at : BLANK_BYTES);
@@ -131,10 +117,9 @@ static void blankStep(void) {
 	s_blank = at + n;
 }
 
-// Sizes the file for this run: a whole number of steps, never smaller than
-// one. A file between steps is from before this module and is rounded down
-// (freeing clusters is cheap) unless that would leave nothing, in which case
-// it is grown -- once, on the first run after the change.
+// Sizes the file for this run: a whole number of steps, never less than one. An
+// odd size is rounded down (freeing clusters is cheap) unless that would leave
+// nothing, in which case it is grown.
 static void prepare(void) {
 	u64 size = 0;
 	FSFILE_GetSize(s_file, &size);
@@ -177,6 +162,8 @@ static void drain(void) {
 	}
 }
 
+// Sizes the file, then writes lines as they arrive. While there is nothing to
+// write it blanks the old text a block at a time, and sleeps once that is done.
 static void writerThread(void* arg) {
 	(void)arg;
 	LightLock_Lock(&s_io);
@@ -200,7 +187,7 @@ static void writerThread(void* arg) {
 	}
 }
 
-// Caller holds s_lock.
+// Copies text into the ring; the caller has checked it fits and holds s_lock.
 static void ringPut(const char* p, u32 n) {
 	u32 at = s_head % RING_BYTES;
 	u32 first = RING_BYTES - at < n ? RING_BYTES - at : n;
@@ -209,7 +196,7 @@ static void ringPut(const char* p, u32 n) {
 	s_head += n;
 }
 
-static u64 s_mainTicks;   // the main thread's own
+static u64 s_mainTicks;   // time the main thread has spent logging
 
 unsigned long long dbglog_take_ticks(void) {
 	const u64 t = s_mainTicks;
@@ -219,6 +206,7 @@ unsigned long long dbglog_take_ticks(void) {
 
 static void submitLine(const char* a, u32 na, const char* b, u32 nb, bool newline);
 
+// submitLine(), with the main thread's time in it counted.
 static void submit(const char* a, u32 na, const char* b, u32 nb, bool newline) {
 	const u64 t0 = svcGetSystemTick();
 	submitLine(a, na, b, nb, newline);
@@ -226,11 +214,13 @@ static void submit(const char* a, u32 na, const char* b, u32 nb, bool newline) {
 		s_mainTicks += svcGetSystemTick() - t0;
 }
 
+// Queues a + b (and a newline) as one piece, or counts it as dropped if the ring
+// is full, and wakes the writer.
 static void submitLine(const char* a, u32 na, const char* b, u32 nb, bool newline) {
 	if (!s_inited)
 		dbglog_init();
 	if (s_disabled)
-		return;   // DebugLogging is off (#533)
+		return;   // DebugLogging is off
 	u32 n = na + nb + (newline ? 1 : 0);
 	LightLock_Lock(&s_lock);
 	if (s_dropped) {
@@ -252,7 +242,7 @@ static void submitLine(const char* a, u32 na, const char* b, u32 nb, bool newlin
 	}
 	LightLock_Unlock(&s_lock);
 	if (!s_started)
-		return;   // held in the ring until dbglog_start() (#533)
+		return;   // held in the ring until dbglog_start()
 	if (s_thread) {
 		LightEvent_Signal(&s_wake);
 	} else {
@@ -320,8 +310,8 @@ void dbglog_start(bool on) {
 	s_prio = prio;
 	s_thread = threadCreate(writerThread, NULL, 16 * 1024, prio, -1, false);
 	if (!s_thread) {
-		// No thread: every line is written by its caller, as before, but the
-		// file still keeps its size, which is the half that removes the stall.
+		// No thread: every line is written by its caller. The file still keeps its
+		// size, which is the half that removes the stall.
 		s_run = false;
 		LightLock_Lock(&s_io);
 		prepare();

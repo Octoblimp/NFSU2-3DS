@@ -1,6 +1,5 @@
-// See profile_save.h for the format citation and scope, and
-// docs/formats/savefile.md Part 2 for the full derivation. Implementation
-// notes specific to this file are inline below.
+// Save files: reading, writing, listing and deleting them. See profile_save.h, and
+// docs/formats/savefile.md Part 2 for the format.
 #include "profile_save.h"
 #include "dbglog.h"
 
@@ -13,7 +12,7 @@
 #include <unistd.h>
 #include <3ds.h>
 
-// The same debug log main.c uses (sdmc:/nfsu2_debug.txt), through dbglog.c.
+// Log helpers; lines go to the debug log through dbglog.c.
 static void pslog(const char* msg) {
 	dbglog_line(NULL, msg);
 }
@@ -29,9 +28,8 @@ static void pslogf(const char* fmt, ...) {
 }
 
 // ---------------------------------------------------------------------------
-// block-B field offsets (docs/formats/savefile.md Part 2, "Block B -- full
-// field map"). Named constants rather than inline literals so every read
-// below is traceable back to one table row.
+// Payload offsets (savefile.md Part 2, "Block B -- full field map"; block B is the
+// payload)
 // ---------------------------------------------------------------------------
 #define OFF_STOCKCARS      0x000000 // FEStockCar[48],  stride 0x18
 #define OFF_NUM_STOCKCARS  0x000480
@@ -53,48 +51,29 @@ static void pslogf(const char* fmt, ...) {
 #define STAGE_COMPLETED    0x0FC    // u8, 1 = completed
 #define OFF_CAREERBODY     0x00A146 // PlayerCareerState body (after the 8 stage-info records)
 #define OFF_SMSQUEUE       0x00AE76 // SMSMessageQueue, 0x1409 (FUN_005014f0)
-#define OFF_CAREERTAIL     0x00C27F // the world map's 16 filter bytes come first
+#define OFF_CAREERTAIL     0x00C27F // the world map's filter bytes
 #define CAREERTAIL_FILTERS 16
-// CareerSpeech's 0x190 bytes follow the filters (PlayerCareerState +0x887C,
-// SaveToBuffer SPEED2.EXE 0x514530); the active career event's handle comes
-// after it, at 0xC41F.
+// CareerSpeech's block, right after the filters. The active career event's handle follows
+// it, at 0xC41F.
 #define OFF_CAREERSPEECH   (OFF_CAREERTAIL + CAREERTAIL_FILTERS)
-// The EA Trax song table, UserProfile +0x2D8, 27 x {u32 song, u8 play, pad}
-// (options.h), saved whole just before the options.
+// The EA Trax song table, 27 x {u32 song, u8 play, pad} (options.h).
 #define OFF_TRAX_SONGS     0x00C423
-// OptionsSettings, saved block by block in this order by
-// UserProfile::SaveToBuffer: AudioSettings 0x3C, GameplaySettings 0x10,
-// PlayerSettings[2] 0x50, VideoSettings 0x10, each a raw copy of the
-// in-memory block (options.h).
+// OptionsSettings: four blocks, one after the other, each a raw copy of the PC's struct
+// (options.h).
 #define OFF_OPT_AUDIO      0x00C4FB
 #define OFF_OPT_GAMEPLAY   0x00C537
 #define OFF_OPT_PLAYER     0x00C547
 #define OFF_OPT_VIDEO      0x00C597
 #define OFF_CAREERSETTINGS 0x00C723
-// HighScoresDatabase, 0xA50 bytes; the first 320 x 8 are the records
-// profile_best_time()/profile_best_score() scan (profile_save.h).
+// HighScoresDatabase, 0xA50 bytes: 320 records of 8, then the career totals.
 #define OFF_HIGHSCORES     0x00C731
-// The two bytes of the pause menu's Autosave option, UserProfile +0xA0F9 and
-// +0xA0F8 on PC (the GameCube's +0x8894 and +0x8890). GOAutoSave's handler
-// (SPEED2.EXE 0x49B170; SetToAutosave/SetToPromptSave/SetToNoSave, Speed.elf
-// 0x800EC28C..) cycles them through Auto 1/1, Prompt 1/0 and Off 0/0.
+// The Autosave option's two bytes (Profile.autosave, autosaveNoPrompt).
 #define OFF_AUTOSAVE_NOPROMPT 0x00C72B
 #define OFF_AUTOSAVE          0x00C72C
 #define OFF_PROFILENAME    0x00D201 // char[32]
 
-// SMSMessageQueue: 256 slots of 0x14, then u32 queued, u32 unread, u8. The
-// four flag bytes were read out of the GameCube build, each from the one
-// function that writes it:
-//   +0x04 read      NotifyReadMessage   0x8012c588 stores 1, and decrements
-//                                       the cached unread count at +0x1404
-//   +0x05 popped    MarkAllAutoPopupsSeen 0x8012bcc4 stores 1 for the
-//                                       messages whose data record says
-//                                       auto-popup (AnyUnseenAutoPopups)
-//   +0x06 deleted   NotifyDeleteMessage 0x8012c610 stores 1 (and sets +0x04)
-//   +0x07 sortable  MarkAllReadMessagesSortable 0x8012c3f4 stores 1 once read
-// GetNumMessagesUnread (0x8012c36c) counts a slot when +0x04 == 0 and
-// +0x06 != 1, which is the test below. +0x00 is a message name hash on disk,
-// resolved through GetSMSMessageDataByNameHash at load; 0 marks an empty slot.
+// The SMS queue: 256 slots, then the summary fields. ProfileSmsSlot in profile_save.h
+// describes a slot.
 #define SMS_SLOTS       256
 #define SMS_SLOT_STRIDE 0x14
 #define SMS_SLOT_ID     0x00
@@ -105,9 +84,7 @@ static void pslogf(const char* fmt, ...) {
 #define SMS_SLOT_BODYFRAME 0x08
 #define SMS_SLOT_ARG      0x0C
 #define SMS_SLOT_SUBJFRAME 0x10
-// The queue's own fields, after the 256 slots: the number queued, the number
-// unread, then a byte. SaveToBuffer writes a word for the third too; the PC
-// build's block is 0x1409 bytes, so there it is the one byte.
+// After the slots: the number queued and the number unread, then one more byte.
 #define SMS_QUEUE_COUNT  0x1400
 #define SMS_QUEUE_UNREAD 0x1404
 
@@ -116,7 +93,7 @@ static void pslogf(const char* fmt, ...) {
 #define STRIDE_CAREER 0x7F2
 #define STRIDE_ONLINE 0x434
 
-// FECarRecord/FEStockCar/FECarConfig field offsets within one record.
+// Field offsets within one car record.
 #define REC_NAMEHASH    0x04
 #define REC_PERF        0x08
 #define REC_INUSE       0x0C
@@ -125,16 +102,11 @@ static void pslogf(const char* fmt, ...) {
 #define REC_CARTYPEHASH 0x1C // FECarConfig/FECareerCar: EA hash of the car name
 #define REC_CAREER_LOCKED 0x430 // FECareerCar only, u8 (ProfileCarRecord.locked)
 #define REC_CAREER_CHOSEN 0x431 // FECareerCar only, u8
-// FECarConfig/FECareerCar: PresetCarSlot +0x00, set by FillWithRide.
+// Tuned, career and online: PresetCarSlot's first word, 1 once a car is in the record.
 #define REC_HASRIDE     0x14
-// The rest of an FECareerCar that FillFromStockCar and CareerCarTrade reset
-// (profile_save.h, PROFILE_CAREER_WRITE_*): PresetCarSlot +0x2B4, the
-// PhysicsUpgradeSpecification FillWithRide copies out of the RideInfo
-// (0x25 words); +0x348, the five 0x29-byte CustomPhysicsTunings
-// DefaultCustomTuningSpecs resets to 100 each; and the OwnedPartInventory
-// after the two flag bytes. Every one of them is visible in the user's save:
-// the open slot carries 0x94 zero bytes, 0xCD bytes of 0x64 and 0x3C0 zero
-// bytes at exactly these offsets.
+// The parts of a career or tuned record that are reset when a new car goes in it
+// (PROFILE_CAREER_WRITE_*): the performance spec, the five tuning blocks and, on career
+// records only, the inventory of owned parts.
 #define REC_CAREER_PERF_SPEC   0x2C8
 #define REC_CAREER_PERF_SPEC_N 0x94
 #define REC_CAREER_TUNING      0x35C
@@ -146,38 +118,22 @@ _Static_assert(REC_CAREER_TUNING_N == PROFILE_NUM_TUNING_SETTINGS * PROFILE_TUNI
 #define REC_CAREER_INVENTORY   0x432
 #define REC_CAREER_INVENTORY_N 0x3C0
 
-// Inside those two blocks, the performance state Profile keeps (see
-// profile_save.h). The inventory offsets are OwnedPartInventory::SaveToBuffer's
-// own write order (Speed.elf 0x80135AE8), which is not the object's order: the
-// brand list at object +0x2AC is written at +0x2A0 and the spend at object
-// +0x3BC at +0x294.
+// Offsets inside the inventory and the performance spec (see careerOwnedParts and the
+// fields after it in profile_save.h).
 #define INV_OWNED_BITS  0x15C // 16 bytes
 #define INV_SPEND       0x294 // u32
 #define INV_BRANDS      0x2A0 // 68 u32
-// PhysicsUpgradeSpecification: 20 path floats, then one byte an
-// ePhysicsPerformanceParts (IsPerfPartInstalled, 0x801C4270).
+// PhysicsUpgradeSpecification: 20 path floats, then one byte per performance part.
 #define SPEC_UPGRADES   0x00
 #define SPEC_INSTALLED  0x50
 
 // ---------------------------------------------------------------------------
-// PresetCarSlot: the customisation array a tuned/career/online record carries.
+// The part array of a tuned, career or online record (PresetCarSlot).
 //
-// It starts at REC_CARTYPEHASH and is indexed directly by CarSlotId, so the
-// car-name hash that field already reads *is* slot 0. Everything a player
-// changes about a car -- every body part, every paint, every vinyl layer and
-// colour, every decal -- is one u32 in here, and each u32 is the bStringHash of
-// a part name rather than a value.
-//
-// CarSlotId itself is not guesswork: SPEED2.EXE .rdata 0x402e1c is a table of
-// { const char* name, u32 id } with 163 entries running from WIDE_BODY = 7 to
-// WHEEL_MANUFACTURER = 0xa9, and a second table beside it supplies ids 0..6.
-// The ids below are read straight off it. The alignment was then checked
-// against a real save from four directions that cannot all be coincidence:
-// FRONT_BRAKE/REAR_BRAKE hold one identical hash and FRONT_WHEEL/REAR_WHEEL
-// another (brakes and wheels are bought in pairs); the sixteen
-// VINYL_COLOUR<layer>_<n> slots hold exactly sixteen VINYL_L*_COLOR* parts;
-// the four *_CARBON slots hold four copies of one carbon part; and BASE_PAINT
-// holds a GLOSS_* part, which is what a body colour is called.
+// It starts at the car name hash and is indexed by CarSlotId, that hash being entry 0.
+// Every body part, paint, vinyl, decal and neon of the car is one u32 in it: the hash of
+// a part name. The ids come from the CarSlotId name table in SPEED2.EXE (.rdata 0x402e1c,
+// { const char* name, u32 id }).
 #define REC_SLOTARRAY   REC_CARTYPEHASH
 
 #define PROFILE_SLOT_BASE_PAINT    0x40
@@ -188,19 +144,15 @@ _Static_assert(REC_CAREER_TUNING_N == PROFILE_NUM_TUNING_SETTINGS * PROFILE_TUNI
 #define PROFILE_SLOT_PAINT_ROOF    0x4C
 #define PROFILE_SLOT_PAINT_MIRROR  0x4D
 
-// Neon, past the 56 DECAL_<surface>_TEX<n> slots and WINDOW_TINT. Read off the
-// CarSlotId enum table in SPEED2.EXE's .rdata (file offset 0x402e1c, 8-byte
-// { const char*, u32 } pairs). Take the *first* of the two adjacent tables
-// there: it is indices 0..162 and is this enum, while the second reuses the
-// low ids for a different one.
+// Neon. There are two tables side by side at 0x402e1c: these ids are from the first; the
+// second belongs to another enum and reuses the low ids.
 #define PROFILE_SLOT_NEON          0x9B
 #define PROFILE_SLOT_NEON_ENGINE   0x9C
 #define PROFILE_SLOT_NEON_CABIN    0x9D
 #define PROFILE_SLOT_NEON_TRUNK    0x9E
 #define PROFILE_SLOT_CABIN_NEON_FRAME 0x9F
 
-// The highest slot any of the above reads, used to check a record is long
-// enough to have one at all -- FEStockCar's 0x18 bytes are not.
+// The highest slot read above. FEStockCar records are too short to have any.
 #define PROFILE_SLOT_MAX           PROFILE_SLOT_CABIN_NEON_FRAME
 
 // PlayerCareerState body, relative to OFF_CAREERBODY.
@@ -213,7 +165,7 @@ _Static_assert(REC_CAREER_TUNING_N == PROFILE_NUM_TUNING_SETTINGS * PROFILE_TUNI
 #define B_NUM_RECORDS     0x00F // u32
 #define B_STATE_RECORDS   0x013 // StateRecord[384], 8 bytes each
 #define B_CAREER_STARTED  0xC13 // u8, see Profile.careerStarted
-#define B_HAS_CAREER_CAR  0xC14 // u8, see ProfileData.hasCareerCar
+#define B_HAS_CAREER_CAR  0xC14 // u8, see Profile.hasCareerCar
 #define B_CURRENT_CAR     0xC15 // u32 career-car record hash
 #define B_RESPAWN_VALID   0xC19 // u8, see Profile.respawnValid
 #define B_RESPAWN_POS     0xC1A // bVector3 + pad
@@ -222,11 +174,9 @@ _Static_assert(REC_CAREER_TUNING_N == PROFILE_NUM_TUNING_SETTINGS * PROFILE_TUNI
 #define B_BANK_FLAGS      0xC30 // u8[256]
 
 // ---------------------------------------------------------------------------
-// MC02 checksum. FUN_006fcd1c -> FUN_006fe173 @ 0x6fe173. The table at
-// 0x8145e0 is the standard MSB-first CRC-32 table for poly 0x04C11DB7, so it
-// is generated here rather than embedded -- but note the unusual
-// first-four-bytes-preload formulation: a stock CRC-32 will NOT reproduce
-// these values.
+// MC02 checksum (FUN_006fe173): the standard table for polynomial 0x04C11DB7, but the
+// first four bytes of the data are the initial value, so an ordinary CRC-32 gives a
+// different result.
 // ---------------------------------------------------------------------------
 static unsigned int s_crcTable[256];
 static bool s_crcTableReady = false;
@@ -253,10 +203,7 @@ static unsigned int mcCrc(const unsigned char* p, size_t len) {
 }
 
 // ---------------------------------------------------------------------------
-// little-endian scalar reads. The payload is little-endian on PC and the 3DS
-// is little-endian too, but these go byte-by-byte anyway: nothing in the
-// payload is guaranteed aligned (the profile name sits at 0xD201, an odd
-// offset), and an unaligned u32 load faults on ARM11.
+// Little-endian reads and writes, a byte at a time: fields in the payload are not aligned.
 // ---------------------------------------------------------------------------
 static unsigned int rdU32(const unsigned char* b, size_t o) {
 	return (unsigned int)b[o] | ((unsigned int)b[o + 1] << 8) |
@@ -308,8 +255,8 @@ void profile_set_save_root(const char* sdmcSaveRoot) {
 
 const char* profile_save_root(void) { return s_saveRoot; }
 
-// Creates every component of the save root, then the per-profile directory.
-// The sdmc devoptab has no mkdir -p, and EEXIST is not an error here.
+// Creates a directory and every missing one above it. Errors are ignored: most of them
+// exist already.
 static void mkdirChain(const char* path) {
 	char tmp[PROFILE_PATH_MAX];
 	strncpy(tmp, path, sizeof(tmp) - 1);
@@ -331,11 +278,9 @@ static void mkdirChain(const char* path) {
 // container
 // ---------------------------------------------------------------------------
 
-// Validates an MC02 file exactly as FUN_006fd2f6 does and returns the
-// payload. `data`/`len` is the whole file. Returns NULL (having logged the
-// specific reason) if the real game would have rejected it -- error 8
-// "corrupt" in its own terms. `wantB` is the payload size the caller's load
-// asks for (the MemoryCard op's own size), `kind` what it is called in the log.
+// Checks a whole MC02 file (sizes and all three checksums, as FUN_006fd2f6 does) and
+// returns its payload, or NULL with the reason logged. `what` names the file in the log,
+// `wantB` is the payload size expected and `kind` what such a payload is called.
 static const unsigned char* mc02PayloadSized(const unsigned char* data, size_t len,
 		const char* what, unsigned int wantB, const char* kind) {
 	if (len < PROFILE_MC02_DATA_OFF) {
@@ -379,22 +324,24 @@ static const unsigned char* mc02PayloadSized(const unsigned char* data, size_t l
 	return data + PROFILE_MC02_HDR_SIZE + sizeA;
 }
 
+// The same for a profile save.
 static const unsigned char* mc02Payload(const unsigned char* data, size_t len, const char* what) {
 	return mc02PayloadSized(data, len, what, PROFILE_PAYLOAD_SIZE, "a UserProfile save");
 }
 
 // ---------------------------------------------------------------------------
-// block-B parsing
+// Payload parsing
 // ---------------------------------------------------------------------------
+// One entry of the part array of the car record at `rec`.
 static unsigned int rdSlot(const unsigned char* b, size_t rec, unsigned int slot) {
 	return rdU32(b, rec + REC_SLOTARRAY + (size_t)slot * 4);
 }
 
+// Reads `count` car records. `carTypeIsHash` is false only for stock cars, which store a
+// car index and have no part array.
 static void readRecords(const unsigned char* b, size_t base, size_t stride, int count,
                         ProfileCarRecord* out, bool carTypeIsHash) {
-	// Only the records that are a whole PresetCarSlot longer than FECarRecord
-	// carry the customisation array; FEStockCar's 0x18 bytes stop well short of
-	// it, and reading a slot out of one would just be reading the next record.
+	// Only records long enough to hold the part array have one.
 	const bool hasSlots = carTypeIsHash &&
 		stride >= REC_SLOTARRAY + (PROFILE_SLOT_MAX + 1) * 4;
 	for (int i = 0; i < count; i++) {
@@ -424,8 +371,8 @@ static void readRecords(const unsigned char* b, size_t base, size_t stride, int 
 	}
 }
 
-// The four settings blocks are raw little-endian copies of the PC structs, the
-// same byte order and float format as the 3DS, so they are copied whole.
+// The settings blocks have the same layout on the PC and the 3DS, so they are copied
+// whole.
 static void writeOptions(unsigned char* b, const ProfileOptions* o) {
 	memcpy(b + OFF_OPT_AUDIO, &o->audio, sizeof(o->audio));
 	memcpy(b + OFF_OPT_GAMEPLAY, &o->gameplay, sizeof(o->gameplay));
@@ -446,11 +393,8 @@ static void readOptions(const unsigned char* b, ProfileOptions* o) {
 	memcpy(o->player, b + OFF_OPT_PLAYER, sizeof(o->player));
 	memcpy(&o->video, b + OFF_OPT_VIDEO, sizeof(o->video));
 
-	// PORT: saves created by this port before the options were decoded carry
-	// all four blocks as zeros -- every volume at 0, no camera. Retail can
-	// never write that (Default puts Stereo, Far and a dozen 1s in them and no
-	// row can clear those), so a block range that is zero end to end is one of
-	// those saves and gets the shipped defaults instead of silence.
+	// PORT: early saves of this port hold zeros in all four blocks, which would mean
+	// every volume at 0. Retail never writes that, so such a save gets the defaults.
 	bool allZero = true;
 	for (size_t i = OFF_OPT_AUDIO; i < OFF_OPT_VIDEO + sizeof(OptVideo); i++) {
 		if (b[i]) {
@@ -463,9 +407,8 @@ static void readOptions(const unsigned char* b, ProfileOptions* o) {
 		pslog("profile options: all four blocks are zero (an early port save) -- using the defaults");
 	}
 
-	// The same for the EA Trax table, which this port's saves carried as zeros
-	// until it was decoded -- and any table that is not a permutation of the
-	// 27 songs, which retail cannot write either (options_trax_valid).
+	// The same for the EA Trax table: zeros, or anything that is not a permutation of
+	// the 27 songs, is replaced by the default one.
 	memcpy(o->trax, b + OFF_TRAX_SONGS, sizeof(o->trax));
 	if (!options_trax_valid(o->trax)) {
 		options_default_trax(o->trax);
@@ -490,11 +433,10 @@ void profile_career_choose(NfsProfile* p, int slot, const unsigned int parts[PRO
 	c->inUse = 1;
 	c->filter = PROFILE_FILTER_CAREER;
 	c->chosen = 1;
-	// FillWithRide's PresetCarSlot +0x00 and its slot 0, which is the field
-	// the record's car is joined to the car table by.
+	// The record has a car now, and entry 0 of the part array says which.
 	c->hasRide = 1;
 	c->carTypeHash = parts[0];
-	// What readRecords() keeps out of the same array.
+	// The parts ProfileCarRecord keeps, as readRecords() does.
 	c->basePaint    = parts[PROFILE_SLOT_BASE_PAINT];
 	c->paintRoof    = parts[PROFILE_SLOT_PAINT_ROOF];
 	c->paintSpoiler = parts[PROFILE_SLOT_PAINT_SPOILER];
@@ -508,13 +450,13 @@ void profile_career_choose(NfsProfile* p, int slot, const unsigned int parts[PRO
 	c->neonCabin      = parts[PROFILE_SLOT_NEON_CABIN];
 	c->neonTrunk      = parts[PROFILE_SLOT_NEON_TRUNK];
 	c->cabinNeonFrame = parts[PROFILE_SLOT_CABIN_NEON_FRAME];
-	// FillFromStockCar's DefaultCustomTuningSpecs (0x80135004).
+	// A new car starts with default tunings.
 	memset(p->careerTuning[slot], PROFILE_TUNING_DEFAULT, sizeof(p->careerTuning[slot]));
 	p->careerCarWrite[slot] |= PROFILE_CAREER_WRITE_FILLED |
 		(traded ? PROFILE_CAREER_WRITE_TRADED : 0);
 }
 
-// What readRecords() keeps of a record's slot array, refreshed from `parts`.
+// Refreshes the fields ProfileCarRecord keeps out of a part array.
 static void recordFromParts(ProfileCarRecord* c, const unsigned int* parts) {
 	c->carTypeHash  = parts[0];
 	c->basePaint    = parts[PROFILE_SLOT_BASE_PAINT];
@@ -532,8 +474,7 @@ static void recordFromParts(ProfileCarRecord* c, const unsigned int* parts) {
 	c->cabinNeonFrame = parts[PROFILE_SLOT_CABIN_NEON_FRAME];
 }
 
-// FindEmptyTunedCarSlot (Speed.elf 0x8013427C): the first record whose name
-// hash (+4) is 0.
+// FindEmptyTunedCarSlot (Speed.elf 0x8013427C): a slot is free while its name hash is 0.
 int profile_tuned_free_slot(const NfsProfile* p) {
 	if (!p)
 		return -1;
@@ -543,9 +484,7 @@ int profile_tuned_free_slot(const NfsProfile* p) {
 	return -1;
 }
 
-// AddNewTunedCar (0x80134314): FillFromStockCar on the empty slot, named
-// FEngHashString("TUNED_CAR_%d", index). The record is the stock car's slot
-// array with a fresh PhysicsUpgradeSpecification and default tunings.
+// The slot becomes TUNED_CAR_<slot>, a stock-performance car with default tunings.
 bool profile_tuned_add(NfsProfile* p, int slot, const unsigned int parts[PROFILE_CAR_SLOTS],
 	float perf)
 {
@@ -569,7 +508,6 @@ bool profile_tuned_add(NfsProfile* p, int slot, const unsigned int parts[PROFILE
 	return true;
 }
 
-// DeleteTunedCar: the record back to an empty one.
 void profile_tuned_delete(NfsProfile* p, int slot) {
 	if (!p || slot < 0 || slot >= PROFILE_NUM_TUNED_SLOTS)
 		return;
@@ -577,8 +515,7 @@ void profile_tuned_delete(NfsProfile* p, int slot) {
 	memset(p->tunedParts[slot], 0, sizeof(p->tunedParts[slot]));
 	memset(p->tunedInstalledParts[slot], 0, sizeof(p->tunedInstalledParts[slot]));
 	memset(p->tunedUpgradePath[slot], 0, sizeof(p->tunedUpgradePath[slot]));
-	// The empty record's tunings are DefaultCustomTuningSpecs' 100s, as the
-	// FILLED reset writes them and every unused tuned record in a save holds.
+	// 100 on every slider, as in an unused record of a retail save.
 	memset(p->tunedTuning[slot], PROFILE_TUNING_DEFAULT, sizeof(p->tunedTuning[slot]));
 	p->tunedCarWrite[slot] |= PROFILE_CAREER_WRITE_FILLED;
 }
@@ -633,15 +570,9 @@ void profile_work_to_tuned(NfsProfile* p, int slot) {
 	recordFromParts(&p->tunedCar[slot], p->tunedParts[slot]);
 }
 
-// Default__17PlayerCareerState (Speed.elf 0x80123934)'s share of the career
-// cars, applied to a Profile: DefaultCareerCars (0x801340A4) makes five
-// records named CAREER_SLOT_<n>, filter 4 and in use, every one locked and
-// none chosen, with OwnedPartInventory::Default on each; then
-// CommitUnlockCareerCarSlot's UnlockACareerCarSlot (0x80134048) opens the
-// first locked one, slot 0. The current car is FEHashUpper("CAREER_0") (the
-// string at 0x8032934C), a name no slot carries, and hasCareerCar is clear --
-// so a fresh career has no car, one open slot, and the car lot's buy to fill
-// it.
+// The career cars of a new career (PlayerCareerState::Default, Speed.elf 0x80123934):
+// five empty records named CAREER_SLOT_<n>, all locked but the first. The current car is
+// "CAREER_0", a name no slot has, so the player has no car until they buy one.
 static void defaultCareerCars(NfsProfile* p) {
 	for (int i = 0; i < PROFILE_NUM_CAREER_SLOTS; i++) {
 		ProfileCarRecord* c = &p->careerCar[i];
@@ -659,8 +590,7 @@ static void defaultCareerCars(NfsProfile* p) {
 		c->filter = PROFILE_FILTER_CAREER;
 		c->locked = i != 0;
 		c->chosen = 0;
-		// The record's tuning bytes as a retail save carries them on a slot that
-		// has never held a car, and the inventory Default leaves.
+		// Have the next save write the default tunings and an empty inventory too.
 		p->careerCarWrite[i] = PROFILE_CAREER_WRITE_FILLED | PROFILE_CAREER_WRITE_TRADED;
 	}
 	p->numCareerCars = PROFILE_NUM_CAREER_SLOTS;
@@ -668,6 +598,7 @@ static void defaultCareerCars(NfsProfile* p) {
 	p->hasCareerCar = false;
 }
 
+// Decodes a whole payload into `p`.
 static void parsePayload(const unsigned char* b, NfsProfile* p) {
 	memset(p, 0, sizeof(*p));
 
@@ -687,9 +618,8 @@ static void parsePayload(const unsigned char* b, NfsProfile* p) {
 			p->careerParts[i][s] = rdSlot(b, rec, s);
 		p->careerCar[i].locked = b[rec + REC_CAREER_LOCKED];
 		p->careerCar[i].chosen = b[rec + REC_CAREER_CHOSEN];
-		// The performance half of the record: the fitted parts and upgrade
-		// paths out of the PhysicsUpgradeSpecification, the owned parts,
-		// brands and spend out of the OwnedPartInventory.
+		// The performance half: upgrade levels and fitted parts from the spec; owned
+		// parts, brands and money spent from the inventory.
 		const size_t spec = rec + REC_CAREER_PERF_SPEC;
 		const size_t inv = rec + REC_CAREER_INVENTORY;
 		for (int u = 0; u < PROFILE_NUM_UPGRADE_PATHS; u++) {
@@ -706,8 +636,7 @@ static void parsePayload(const unsigned char* b, NfsProfile* p) {
 			p->careerOwnedBrands[i][k] = rdU32(b, inv + INV_BRANDS + (size_t)k * 4);
 		memcpy(p->careerVisualInv[i], b + inv, PROFILE_INV_BLOCK_SIZE);
 	}
-	// The tuned cars' slot arrays and performance specs (#379), at the same
-	// record offsets as a career car's.
+	// The tuned cars' part arrays and performance specs, at the same record offsets.
 	_Static_assert(STRIDE_TUNED >= REC_CAREER_TUNING + REC_CAREER_TUNING_N,
 	               "a tuned record holds the slot array, the spec and the tunings");
 	for (int i = 0; i < PROFILE_NUM_TUNED_SLOTS; i++) {
@@ -741,9 +670,8 @@ static void parsePayload(const unsigned char* b, NfsProfile* p) {
 	p->respawnPos[1]   = rdF32(b, body + B_RESPAWN_POS + 4);
 	p->respawnPos[2]   = rdF32(b, body + B_RESPAWN_POS + 8);
 	p->respawnHeading  = rdU16(b, body + B_RESPAWN_HEADING);
-	// PORT: saves the port wrote before #366 never stored the flag, and each
-	// port path that wrote a respawn is one where retail sets it, so a respawn
-	// point other than the origin counts as set too.
+	// PORT: early saves of this port stored a respawn point without setting the flag, so
+	// any point other than the origin counts as valid.
 	p->respawnValid    = b[body + B_RESPAWN_VALID] != 0 ||
 		p->respawnPos[0] != 0.0f || p->respawnPos[1] != 0.0f || p->respawnPos[2] != 0.0f;
 	p->careerTime      = rdF32(b, body + B_CAREER_TIME);
@@ -754,14 +682,9 @@ static void parsePayload(const unsigned char* b, NfsProfile* p) {
 	p->autosaveNoPrompt = b[OFF_AUTOSAVE_NOPROMPT] != 0;
 	readOptions(b, &p->options);
 
-	// StateRecord[384], 8 bytes each: {u32 eventNameHash, u8, u8, u8 completionState, u8}.
-	// The count field at +0x7afc is the game's own tally; the independent
-	// scan here is what gets logged beside it, because a disagreement is the
-	// cheapest possible signal that the record stride is wrong.
-	//
-	// The records are kept as well as counted. `stateRecCount` is the game's
-	// own tally clamped to the array, because that is how far GetStateRecord
-	// searches; anything past it is stale file bytes.
+	// The event progress table. `stateRecCount` is the file's own count, limited to the
+	// array: entries past it are stale. numCompleted counts every non-empty entry and is
+	// only logged beside it; if the two disagree, suspect the layout.
 	p->stateRecCount = p->numStateRecords > PROFILE_NUM_STATE_RECORDS
 		? PROFILE_NUM_STATE_RECORDS : p->numStateRecords;
 	for (int i = 0; i < PROFILE_NUM_STATE_RECORDS; i++) {
@@ -803,10 +726,8 @@ static void parsePayload(const unsigned char* b, NfsProfile* p) {
 		p->highScores[i].value    = (int)rdU32(b, r + 4);
 	}
 
-	// The loader's own compaction pass (savefile.md): the 256 slots are read
-	// in order, the empty ones dropped, and the two summary fields recomputed
-	// rather than taken from the file -- which is why both counts come out of
-	// this loop and not out of the block's trailing u32s.
+	// The SMS queue: empty slots are dropped and both counts redone, as retail's loader
+	// does.
 	for (int i = 0; i < SMS_SLOTS; i++) {
 		const size_t s = OFF_SMSQUEUE + (size_t)i * SMS_SLOT_STRIDE;
 		const unsigned int id = rdU32(b, s + SMS_SLOT_ID);
@@ -831,11 +752,8 @@ static void parsePayload(const unsigned char* b, NfsProfile* p) {
 	if (p->smsCount > PROFILE_MAX_SMS)
 		p->smsCount = PROFILE_MAX_SMS;
 
-	// PORT: saves this port created before the career cars were decoded carry
-	// none -- the count and all five records zero. Retail cannot write that
-	// (Default always leaves five, and nothing removes one), so such a save
-	// gets the fresh-career records Default would have given it, and keeps
-	// them with its next write.
+	// PORT: early saves of this port have no career car records at all, which retail
+	// never writes. They get a new career's five.
 	bool noCareerCars = p->numCareerCars == 0;
 	for (int i = 0; i < PROFILE_NUM_CAREER_SLOTS && noCareerCars; i++)
 		if (p->careerCar[i].nameHash != 0)
@@ -855,7 +773,8 @@ static void parsePayload(const unsigned char* b, NfsProfile* p) {
 	}
 }
 
-bool profile_load_file(const char* path, NfsProfile* out) {
+// Loads the one file at `path`, with no fallback to its mirror.
+static bool loadSaveFile(const char* path, NfsProfile* out) {
 	FILE* f = fopen(path, "rb");
 	if (!f) {
 		pslogf("profile_load_file: fopen(%s) failed", path);
@@ -886,16 +805,7 @@ bool profile_load_file(const char* path, NfsProfile* out) {
 	const unsigned char* payload = mc02Payload(data, (size_t)len, path);
 	if (!payload) {
 		free(data);
-		// #235: the save is rewritten in place, its mirror first. A save torn
-		// by a power cut mid-write still has a whole mirror beside it.
-		char mirror[PROFILE_PATH_MAX + 8];
-		snprintf(mirror, sizeof(mirror), "%s" PROFILE_MIRROR_EXT, path);
-		if (strstr(path, PROFILE_MIRROR_EXT) || !profile_load_file(mirror, out))
-			return false;
-		pslogf("profile_load_file: %s failed its checks -- loaded its mirror instead", path);
-		strncpy(out->sourcePath, path, sizeof(out->sourcePath) - 1);
-		out->sourcePath[sizeof(out->sourcePath) - 1] = '\0';
-		return true;
+		return false;
 	}
 
 	parsePayload(payload, out);
@@ -921,48 +831,36 @@ bool profile_load_file(const char* path, NfsProfile* out) {
 	return true;
 }
 
+bool profile_load_file(const char* path, NfsProfile* out) {
+	if (loadSaveFile(path, out))
+		return true;
+	// A save cut short by a power loss still has its whole mirror beside it. The profile
+	// keeps the main file's path, so the next save repairs it (profile_save_career()).
+	char mirror[PROFILE_PATH_MAX + 8];
+	snprintf(mirror, sizeof(mirror), "%s" PROFILE_MIRROR_EXT, path);
+	if (!loadSaveFile(mirror, out))
+		return false;
+	pslogf("profile_load_file: %s failed its checks -- loaded its mirror instead", path);
+	strncpy(out->sourcePath, path, sizeof(out->sourcePath) - 1);
+	out->sourcePath[sizeof(out->sourcePath) - 1] = '\0';
+	return true;
+}
+
 // ---------------------------------------------------------------------------
-// enumeration
+// Listing
 // ---------------------------------------------------------------------------
 
-// Legacy pre-C1 profiles this port wrote: a bare 48,018-byte GameCube-layout
-// buffer with no container. Kept readable so an existing on-card profile still
-// appears in the list rather than silently vanishing.
-//
-// **These files carry no name in the payload at all.** Verified against both
-// files on the test card: `Player.sav` and `profile.sav` are byte-identical
-// and hold exactly three non-zero bytes -- 0x01 at 0xB09A, 0x01 at 0xB09E and
-// 0x01 at 0xBB76 -- with every other byte zero. The build that wrote them is
-// no longer in this tree, and the only identity they carry is the file name.
-//
-// The previous reader seeked a hand-summed GameCube name offset of 47,990 and
-// then required a full 32-byte read. That is four bytes past the end of a
-// 48,018-byte file, so `fread` returned 28 and **every** legacy profile was
-// silently dropped (TASKS.md #161). 47,990 is 0xBB76 besides -- one of those
-// three flag bytes, not a name field. Both halves of that offset were wrong,
-// so it is gone rather than adjusted.
+// Early builds of this port saved a bare GameCube-layout buffer of this size, with no
+// container and no profile name inside; the file name is the only name it has.
 #define LEGACY_TOTAL_SIZE 48018
 
-// An all-but-empty legacy buffer is not a profile and must not enter the list.
-// Both files on the test card hold exactly three non-zero bytes in 48,018, so
-// loading one produced a profile byte-identical to profile_default_player1()
-// but labelled with the file name -- and, worse, their mere presence pushed
-// profile_list() past 1, which is the arm of ListDone__18MemoryCardMainMenu
-// (Speed.elf 0x800F0200) that shows MC_List.fng instead of loading the single
-// real save. That is what left the session on "Player 1" with the real save
-// sitting right there on the card.
-//
-// The threshold is deliberately far from both ends of the measured range: a
-// real GameCube UserProfile spends up to 31 non-zero bytes on the name alone
-// and thousands more on its car and event-record arrays, while these
-// placeholders carry three. Nothing between 3 and 64 has ever been observed.
+// Most of those files are empty but for three flag bytes. Listing them would add a blank
+// profile, and with more than one entry the boot flow shows the profile list instead of
+// loading the only real save. A real UserProfile has far more non-zero bytes than this.
 #define LEGACY_MIN_NONZERO 64
 
-// Takes the name from the file-name stem (`Player.sav` -> "Player") after
-// confirming the file is exactly the size that writer produced and that it
-// actually holds something. Nothing inside the payload is decoded, because
-// there is nothing in it to decode -- and per this project's rule, a field
-// with no recoverable value is not invented.
+// Checks that `path` is a legacy file with something in it and takes the profile's name
+// from the file name ("Player.sav" -> "Player").
 static bool readLegacyName(const char* path, char out[32]) {
 	FILE* f = fopen(path, "rb");
 	if (!f) return false;
@@ -970,8 +868,7 @@ static bool readLegacyName(const char* path, char out[32]) {
 	const long len = ftell(f);
 	if (len != (long)LEGACY_TOTAL_SIZE) { fclose(f); return false; }
 
-	// Counted in 4 KiB chunks rather than by slurping 48 KiB, since this runs
-	// once per candidate file during the boot scan.
+	// Read in small pieces, stopping as soon as there is enough.
 	fseek(f, 0, SEEK_SET);
 	unsigned char chunk[4096];
 	long nonZero = 0;
@@ -997,9 +894,8 @@ static bool readLegacyName(const char* path, char out[32]) {
 	return true;
 }
 
-// Reads just the name field out of a real save without decoding the rest --
-// the container is still fully validated first, so a corrupt file never
-// reaches the list.
+// Reads the profile name out of a save. The container is checked first, so a corrupt file
+// is never listed.
 static bool readRealName(const char* path, char out[32]) {
 	FILE* f = fopen(path, "rb");
 	if (!f) return false;
@@ -1030,16 +926,14 @@ int profile_list(ProfileEntry* out, int maxEntries) {
 		struct dirent* ent;
 		while (count < maxEntries && (ent = readdir(d)) != NULL) {
 			if (ent->d_name[0] == '.') continue;
-			// Collectibles are sibling directories named "<Profile> Magazine <N>"
-			// / "<Profile> DVD <N>" holding a 1 MiB cover image, not profiles.
-			// They are skipped by the container check below (their payload is
-			// 0x100000, not 0xD692) rather than by name matching, so an odd
-			// profile name can never knock one out of -- or into -- this list.
+			// Covers are sibling folders ("<Profile> Magazine <N>", "<Profile> DVD
+			// <N>"). Their payload size differs, so the check below skips them
+			// whatever the profile is called.
 			char path[PROFILE_PATH_MAX];
 			snprintf(path, sizeof(path), "%s/%s/%s", s_saveRoot, ent->d_name, ent->d_name);
 			char name[32];
 			if (!readRealName(path, name)) {
-				// #235: a save torn mid-write lists by its whole mirror.
+				// A save cut short is listed by its mirror.
 				char mirror[PROFILE_PATH_MAX + 8];
 				snprintf(mirror, sizeof(mirror), "%s" PROFILE_MIRROR_EXT, path);
 				if (!readRealName(mirror, name)) continue;
@@ -1056,7 +950,7 @@ int profile_list(ProfileEntry* out, int maxEntries) {
 		pslogf("profile_list: %s doesn't exist yet", s_saveRoot);
 	}
 
-	// 2. legacy files this port wrote before the real format was decoded
+	// 2. files left by early builds of this port
 	d = opendir(LEGACY_PROFILE_DIR);
 	if (d) {
 		struct dirent* ent;
@@ -1085,7 +979,7 @@ int profile_list(ProfileEntry* out, int maxEntries) {
 }
 
 // ---------------------------------------------------------------------------
-// delete
+// Delete
 // ---------------------------------------------------------------------------
 
 // Removes every file in `dir`, then `dir` itself. Profile and cover
@@ -1108,8 +1002,7 @@ static bool removeDirFiles(const char* dir) {
 	return true;
 }
 
-// True for "<name> Magazine <N>" / "<name> DVD <N>": a cover the profile
-// collected (main.c's showcase saves; see profile_save_cover).
+// True for "<name> Magazine <N>" and "<name> DVD <N>", the covers of profile `name`.
 static bool isCoverOf(const char* ent, const char* name) {
 	const size_t n = strlen(name);
 	if (strncmp(ent, name, n) != 0 || ent[n] != ' ') return false;
@@ -1123,12 +1016,9 @@ static bool isCoverOf(const char* ent, const char* name) {
 	return true;
 }
 
-// MemoryCard::Delete (SpeedPS.elf 0x8010607C): the profile's save and, via
-// FEPkgMemcardScreen::BuildDeleteList (0x800F07F4), every memory card file
-// whose name starts with the profile's -- its collected covers. Here: the
-// <root>/<Name> directory (the save, its .bak, .mirror and .display) and the
-// "<Name> Magazine N" / "<Name> DVD N" directories; a legacy entry is its one
-// .sav file.
+// Retail deletes the save and every memory card file whose name starts with the profile's
+// (MemoryCard::Delete, SpeedPS.elf 0x8010607C; BuildDeleteList, 0x800F07F4). Here that is
+// the profile's folder and its cover folders; a legacy entry is a single file.
 bool profile_delete(const ProfileEntry* e) {
 	if (!e || !e->name[0]) return false;
 	if (e->legacy) {
@@ -1142,8 +1032,8 @@ bool profile_delete(const ProfileEntry* e) {
 	int covers = 0;
 	DIR* d = opendir(s_saveRoot);
 	if (d) {
-		// Collected first: removing entries while readdir walks the same
-		// directory is not safe on every devoptab.
+		// Collect the names first: removing entries while readdir walks the same
+		// directory isn't safe.
 		char found[32][64];
 		int nf = 0;
 		struct dirent* ent;
@@ -1163,31 +1053,27 @@ bool profile_delete(const ProfileEntry* e) {
 }
 
 // ---------------------------------------------------------------------------
-// defaults / creation
+// Defaults and creation
 // ---------------------------------------------------------------------------
 void profile_default_player1(NfsProfile* out) {
 	memset(out, 0, sizeof(*out));
 	strcpy(out->name, "Player 1");
 	out->currentCarSlot = -1;
 	out->isLoaded = false;
-	// Default__11UserProfile (SPEED2.EXE 0x515AA0): OptionsSettings::Default
-	// (0x5025B0, English), CareerSettings 1, Autosave on Prompt. Everything
-	// else but the career car records below stays zero: a brand-new
-	// UserProfile has no car, no cash and no career progress.
+	// UserProfile::Default (SPEED2.EXE 0x515AA0): default options, career settings 1,
+	// Autosave on Prompt. What isn't set below is zero in a new profile.
 	options_default(&out->options, 0);
 	out->careerSettings = 1;
 	out->autosave = true;
 	out->autosaveNoPrompt = false;
-	// And PlayerCareerState::Default's career cars, the one part of a new
-	// profile's career that is not zero.
+	// The five empty career slots. currentCarSlot stays -1: no car yet.
 	defaultCareerCars(out);
 	out->currentCarSlot = -1;
-	// And the tuned-car records' CustomPhysicsTunings, 100 each, as every
-	// unused tuned record in a save holds them.
+	// Unused tuned records hold 100 on every slider too.
 	memset(out->tunedTuning, PROFILE_TUNING_DEFAULT, sizeof(out->tunedTuning));
-	// And its world map filters, every zone type shown.
+	// Every zone type shown on the world map.
 	memset(out->mapFilter, 1, sizeof(out->mapFilter));
-	// And its career clock, -1 (SPEED2.EXE 0x53283D).
+	// The career clock starts at -1 (SPEED2.EXE 0x53283D).
 	out->careerTime = -1.0f;
 }
 
@@ -1205,19 +1091,15 @@ bool profile_save_create(const char* name, unsigned startCash) {
 		pslog("profile_save_create: calloc failed");
 		return false;
 	}
-	// SetProfileName__11UserProfilePCcb: zero the 32-byte field, copy the
-	// name in. The rest is Default__11UserProfile's as profile_default_player1
-	// has it: the options blocks and the EA Trax table, CareerSettings 1,
-	// Autosave on Prompt (0x515AFB: +0xA0F8 = 1, +0xA0F9 = 0) and the career
-	// car records. Every other field of a fresh profile stays at zero.
+	// The same new profile as profile_default_player1(), written straight into the
+	// payload; anything not set stays zero.
 	memcpy(payload + OFF_PROFILENAME, nameBuf, 32);
 	ProfileOptions opts;
 	options_default(&opts, 0);
 	writeOptions(payload, &opts);
 	wrU32(payload, OFF_CAREERSETTINGS, 1);
 	payload[OFF_AUTOSAVE] = 1;
-	// PlayerCareerState::Default's career cars (defaultCareerCars above),
-	// written the way profile_save_career() writes them.
+	// The five career slots, as defaultCareerCars() sets them up.
 	for (int i = 0; i < PROFILE_NUM_CAREER_SLOTS; i++) {
 		const size_t rec = OFF_CAREERCARS + (size_t)i * STRIDE_CAREER;
 		wrU32(payload, rec + REC_NAMEHASH, profile_career_slot_hash(i));
@@ -1228,14 +1110,14 @@ bool profile_save_create(const char* name, unsigned startCash) {
 	}
 	wrU32(payload, OFF_NUM_CAREERCARS, PROFILE_NUM_CAREER_SLOTS);
 	wrU32(payload, OFF_CAREERBODY + B_CURRENT_CAR, profile_ea_hash("CAREER_0"));
-	// PlayerCareerState::Default's wallet: the cheat codes' bonus (#446).
+	// The wallet: nothing but the cheat codes' bonus.
 	wrU32(payload, OFF_CAREERBODY + B_CASH, startCash);
-	// PlayerCareerState::Default's world map filters: every type shown.
+	// Every zone type shown on the world map.
 	memset(payload + OFF_CAREERTAIL, 1, CAREERTAIL_FILTERS);
-	// And its career clock, -1.0f (SPEED2.EXE 0x53283D).
+	// The career clock, -1.0f.
 	wrU32(payload, OFF_CAREERBODY + B_CAREER_TIME, 0xBF800000u);
 
-	// MC02 container (the inverse of FUN_006fc226).
+	// The MC02 container around it (FUN_006fc226).
 	unsigned char blockA[PROFILE_MC02_BLOCKA];
 	wrU32(blockA, 0, 0x10D);
 	wrU32(blockA, 4, PROFILE_PAYLOAD_SIZE);
@@ -1279,10 +1161,10 @@ bool profile_save_create(const char* name, unsigned startCash) {
 }
 
 // ---------------------------------------------------------------------------
-// write-back
+// Writing the career back
 // ---------------------------------------------------------------------------
 
-// Whole-file read for the write-back; NULL on any failure, having logged it.
+// Reads a whole file into a new buffer; NULL, with the reason logged, on any failure.
 static unsigned char* readWhole(const char* path, size_t* outLen) {
 	FILE* f = fopen(path, "rb");
 	if (!f) {
@@ -1305,6 +1187,7 @@ static unsigned char* readWhole(const char* path, size_t* outLen) {
 	return data;
 }
 
+// Creates or replaces a file. False when it was not written whole.
 static bool writeWhole(const char* path, const unsigned char* data, size_t len) {
 	FILE* f = fopen(path, "wb");
 	if (!f)
@@ -1313,10 +1196,9 @@ static bool writeWhole(const char* path, const unsigned char* data, size_t len) 
 	return fclose(f) == 0 && ok;
 }
 
-// #235: rewrite a file of the same size where it lies, so the card's FAT
-// hands out no new clusters (a fresh file searched ~2 s per 32 KB cluster on
-// the user's card in #233). Only a missing file, or one of another size, is
-// created / truncated -- once.
+// Overwrites a file of the same size where it lies, so that the card has no new space to
+// allocate, which can take seconds on a full or slow one. A missing file, or one of
+// another size, is created afresh.
 static bool writeInPlace(const char* path, const unsigned char* data, size_t len) {
 	FILE* f = fopen(path, "r+b");
 	if (f) {
@@ -1340,21 +1222,26 @@ bool profile_save_career(NfsProfile* p) {
 		pslog("profile_save_career: no loaded save to write back to");
 		return false;
 	}
+	char path[PROFILE_PATH_MAX + 8];
 	size_t len = 0;
 	unsigned char* data = readWhole(p->sourcePath, &len);
-	if (!data)
-		return false;
-	// The file on the card has to still be the save this profile came from:
-	// anything mc02Payload() would refuse is left exactly as it is.
-	const unsigned char* payloadC = mc02Payload(data, len, p->sourcePath);
-	if (!payloadC) {
+	// The new save is built on a valid old one: the main file, or its mirror when a power
+	// loss tore the main file.
+	const unsigned char* payloadC = data ? mc02Payload(data, len, p->sourcePath) : NULL;
+	const bool torn = !payloadC;
+	if (torn) {
 		free(data);
-		return false;
+		snprintf(path, sizeof(path), "%s" PROFILE_MIRROR_EXT, p->sourcePath);
+		data = readWhole(path, &len);
+		payloadC = data ? mc02Payload(data, len, path) : NULL;
+		if (!payloadC) {
+			free(data);
+			return false;
+		}
+		pslogf("profile_save_career: %s is damaged -- saving from its mirror", p->sourcePath);
 	}
 
-	// One copy of the save as it was before the port first wrote to it, kept
-	// beside it and never overwritten.
-	char path[PROFILE_PATH_MAX + 8];
+	// Keep a copy of the save as it was before the port first wrote to it.
 	snprintf(path, sizeof(path), "%s.bak", p->sourcePath);
 	FILE* probe = fopen(path, "rb");
 	if (probe) {
@@ -1365,9 +1252,7 @@ bool profile_save_career(NfsProfile* p) {
 		return false;
 	}
 
-	// The fields the career writes as it plays: the wallet, the state
-	// records and the spawn point (PlayerCareerState +0x7E40, which
-	// NotifyEnterEvent and SaveSpawnPosition both set).
+	// The career's progress: wallet, event records, respawn point, counters and flags.
 	unsigned char* b = data + (payloadC - data);
 	const size_t body = OFF_CAREERBODY;
 	wrU32(b, body + B_CASH, p->cash);
@@ -1386,11 +1271,12 @@ bool profile_save_career(NfsProfile* p) {
 		wrU32(b, body + B_RESPAWN_POS + (size_t)k * 4, v);
 	}
 	wrU32(b, body + B_RACES_ENTERED, p->racesEntered);
-	// ClaimBankReward's flags (#293).
+	// The bank pickups claimed.
 	memcpy(b + body + B_BANK_FLAGS, p->bankFlags, PROFILE_NUM_BANK_FLAGS);
-	// The stage 0 flags BuildListOfEvents gates the prologue's races on.
+	// The flags that open and close stage 0's races.
 	b[body + B_STAGE0_TIMEOUT] = p->stage0Timeout ? 1 : 0;
 	b[body + B_CS_SEE_EVENTS]  = p->csCanSeeEvents ? 1 : 0;
+	b[body + B_JUMP_TO_GARAGE] = p->jumpToGarage ? 1 : 0;
 	b[body + B_RESPAWN_VALID]       = p->respawnValid ? 1 : 0;
 	b[body + B_RESPAWN_HEADING]     = (unsigned char)(p->respawnHeading & 0xFF);
 	b[body + B_RESPAWN_HEADING + 1] = (unsigned char)(p->respawnHeading >> 8);
@@ -1399,19 +1285,15 @@ bool profile_save_career(NfsProfile* p) {
 		memcpy(&v, &p->careerTime, 4);
 		wrU32(b, body + B_CAREER_TIME, v);
 	}
-	// The car the career drives. CommitSwitchToOwnedCar (Speed.elf 0x801272A8),
-	// the crib car select's OK, stores the record's name hash and sets the
-	// has-a-car flag beside it; nothing else in the port changes either.
+	// The car the career drives.
 	b[body + B_HAS_CAREER_CAR] = p->hasCareerCar ? 1 : 0;
 	wrU32(b, body + B_CURRENT_CAR, p->currentCarHash);
-	// DoWhatNext's flag, set when the first career movie has played.
+	// The first career movie has played.
 	b[body + B_CAREER_STARTED] = p->careerStarted ? 1 : 0;
-	// The stage the career is on: NotifyStageCleared (0x80125FB0) moves it
-	// one on when the stage it is on clears.
+	// The current stage.
 	wrU32(b, body + B_CAREER_STAGE, p->careerStage);
 
-	// The tuned cars (#379): the main menu's CUSTOMIZE adds, edits and deletes
-	// them (AddNewTunedCar, the garage at entry point 3, DeleteCurrentCar).
+	// The tuned cars. An emptied slot is zeroed; one that was never used is left alone.
 	for (int i = 0; i < PROFILE_NUM_TUNED_SLOTS; i++) {
 		const size_t rec = OFF_TUNEDCARS + (size_t)i * STRIDE_TUNED;
 		const ProfileCarRecord* c = &p->tunedCar[i];
@@ -1443,11 +1325,7 @@ bool profile_save_career(NfsProfile* p) {
 		memcpy(b + spec + SPEC_INSTALLED, p->tunedInstalledParts[i], PROFILE_NUM_PERF_PARTS);
 	}
 
-	// The career cars, whole. Each slot's locked byte is NotifyChooseSponsor's
-	// UnlockACareerCarSlot (0x80134048), which clears the first one set; the
-	// rest of a record is the car lot's -- CommitChooseCar (0x801272B8) and
-	// CareerCarTrade (0x80133FF4) both end in ChooseCarForSlot (0x801348D8),
-	// which is FillFromStockCar and then chosen = 1, filter 4.
+	// The career cars.
 	wrU32(b, OFF_NUM_CAREERCARS, p->numCareerCars);
 	for (int i = 0; i < PROFILE_NUM_CAREER_SLOTS; i++) {
 		const size_t rec = OFF_CAREERCARS + (size_t)i * STRIDE_CAREER;
@@ -1469,10 +1347,8 @@ bool profile_save_career(NfsProfile* p) {
 		}
 		if (p->careerCarWrite[i] & PROFILE_CAREER_WRITE_TRADED)
 			memset(b + rec + REC_CAREER_INVENTORY, 0, REC_CAREER_INVENTORY_N);
-		// The performance half, after those two resets so that a slot the car
-		// lot has just filled or traded is cleared first and then written from
-		// what the profile holds -- which for such a slot is zeros (and 100s
-		// for the tunings), so the reset stands.
+		// The performance half goes after the resets, which only clear what is not
+		// written here.
 		memcpy(b + rec + REC_CAREER_TUNING, p->careerTuning[i], REC_CAREER_TUNING_N);
 		const size_t spec = rec + REC_CAREER_PERF_SPEC;
 		const size_t inv = rec + REC_CAREER_INVENTORY;
@@ -1488,7 +1364,7 @@ bool profile_save_career(NfsProfile* p) {
 		wrU32(b, inv + INV_SPEND, p->careerPartsSpend[i]);
 		for (int k = 0; k < PROFILE_NUM_PERF_PARTS; k++)
 			wrU32(b, inv + INV_BRANDS + (size_t)k * 4, p->careerOwnedBrands[i][k]);
-		// The visual runs, as read (careerVisualInv).
+		// The visual parts of the inventory, around the performance fields above.
 		static const size_t kVis[4][2] = { { 0x000, 0x15C }, { 0x16C, 0x294 },
 			{ 0x298, 0x2A0 }, { 0x3B0, 0x3C0 } };
 		for (int k = 0; k < 4; k++)
@@ -1496,11 +1372,7 @@ bool profile_save_career(NfsProfile* p) {
 				kVis[k][1] - kVis[k][0]);
 	}
 
-	// Each stage's record: its completed byte (CheckIfClearedStage,
-	// 0x80124CE8, sets +0xFC), its showcases (+0xC4), its outrun wins (+0xDC,
-	// RuntimeCareerStageInfo::NotifyRandomEncounterFinished 0x80124700) and
-	// its sponsor record. The stage number is not written: nothing in the
-	// port changes it, so the file's own stands.
+	// The stage records, all but the stage number, which never changes.
 	for (int s = 0; s < PROFILE_NUM_STAGES; s++) {
 		const size_t r = OFF_STAGEINFO + (size_t)s * STRIDE_STAGEINFO;
 		const ProfileStageInfo* st = &p->stage[s];
@@ -1522,16 +1394,8 @@ bool profile_save_career(NfsProfile* p) {
 			wrU32(b, r + STAGE_SPONSORS + (size_t)i * 4, st->sponsor[i]);
 	}
 
-	// The SMS queue, each message back in the slot it came from, which is why
-	// ProfileSmsSlot carries the disk index it was read from: p->sms[] is
-	// compacted and the file's 256 slots are not.
-	//
-	// For a message the file already held only the four flag bytes move:
-	// NotifyReadMessage (Speed.elf 0x8012C588) sets read, NotifyDeleteMessage
-	// (0x8012C610) sets deleted, MarkAllReadMessagesSortable (0x8012C3F4) sets
-	// sortable, and MarkAllAutoPopupsSeen (0x8012BCC4) sets popped. The id and
-	// frame words are written as well for the ones AddMessage queued since
-	// (sms_add_external_message()), and are the file's own for the rest.
+	// The SMS queue, each message in the slot it came from. The id and frames only differ
+	// from the file's for messages added since the load.
 	unsigned int smsQueued = 0, smsUnread = 0;
 	for (unsigned int i = 0; i < p->smsCount && i < PROFILE_MAX_SMS; i++) {
 		const ProfileSmsSlot* m = &p->sms[i];
@@ -1550,17 +1414,12 @@ bool profile_save_career(NfsProfile* p) {
 		if (m->read == 0 && m->deleted != 1)
 			smsUnread++;
 	}
-	// The two counts after the slot array. LoadFromBuffer (0x8012CC30) throws
-	// the file's values away and recomputes both, so they are advisory -- they
-	// are kept right anyway so a save this port wrote reads the same in the
-	// retail game.
+	// The file's two totals. The loader recounts them, but they are kept right all the
+	// same.
 	wrU32(b, OFF_SMSQUEUE + SMS_QUEUE_COUNT, smsQueued);
 	wrU32(b, OFF_SMSQUEUE + SMS_QUEUE_UNREAD, smsUnread);
 
-	// The HighScoresDatabase records, all 320, exactly as they were loaded
-	// except where profile_commit_high_score() changed one. The 0x50 bytes of
-	// career totals after them (+0xA00) are left as the file has them -- the
-	// port does not keep them yet (profile_save.h).
+	// The high score records. The career totals after them are left as they are.
 	for (int i = 0; i < PROFILE_NUM_HIGHSCORES; i++) {
 		const ProfileHighScore* h = &p->highScores[i];
 		const size_t r = OFF_HIGHSCORES + (size_t)i * 8;
@@ -1571,42 +1430,44 @@ bool profile_save_career(NfsProfile* p) {
 		wrU32(b, r + 4, (unsigned int)h->value);
 	}
 
-	// The options: everything the Options screens can change.
+	// The options and the autosave setting.
 	writeOptions(b, &p->options);
 	wrU32(b, OFF_CAREERSETTINGS, p->careerSettings);
 	b[OFF_AUTOSAVE]          = p->autosave ? 1 : 0;
 	b[OFF_AUTOSAVE_NOPROMPT] = p->autosaveNoPrompt ? 1 : 0;
-	// The world map's filters (GameWorldMapScreen::ToggleFilter).
+	// The world map's filters.
 	memcpy(b + OFF_CAREERTAIL, p->mapFilter, CAREERTAIL_FILTERS);
-	// CareerSpeech, as main.c last stored it.
+	// The speech state, as main.c last packed it.
 	memcpy(b + OFF_CAREERSPEECH, p->speechBlock, PROFILE_SPEECH_BLOCK);
 
-	// Block B's checksum, then the header's over it.
+	// The payload's checksum, then the header's, which covers it.
 	const unsigned int sizeA = rdU32(data, 0x08), sizeB = rdU32(data, 0x0C);
 	wrU32(data, 0x14, mcCrc(data + PROFILE_MC02_HDR_SIZE + sizeA, sizeB));
 	wrU32(data, 0x18, mcCrc(data, 0x18));
 
-	// #235: both files rewritten in place, the mirror first, so the card
-	// allocates nothing after the first save and a write torn by a power cut
-	// leaves one whole copy (profile_load_file falls back to the mirror).
-	const u64 t0 = osGetTime();
+	// The mirror first, then the save: if the power goes during either write, the other
+	// file is whole (see profile_load_file()). A torn save goes first instead, since its
+	// mirror is then the only good copy.
 	snprintf(path, sizeof(path), "%s" PROFILE_MIRROR_EXT, p->sourcePath);
-	if (!writeInPlace(path, data, len)) {
-		pslogf("profile_save_career: could not write %s -- not saving", path);
+	const char* first  = torn ? p->sourcePath : path;
+	const char* second = torn ? path : p->sourcePath;
+	const u64 t0 = osGetTime();
+	if (!writeInPlace(first, data, len)) {
+		pslogf("profile_save_career: could not write %s -- not saving", first);
 		free(data);
 		return false;
 	}
 	const u64 t1 = osGetTime();
-	bool ok = writeInPlace(p->sourcePath, data, len);
+	bool ok = writeInPlace(second, data, len);
 	free(data);
 	if (!ok) {
-		pslogf("profile_save_career: could not write %s (its mirror is whole)", p->sourcePath);
+		pslogf("profile_save_career: could not write %s (%s is whole)", second, first);
 		return false;
 	}
-	pslogf("profile_save_career: in place, mirror %u ms + save %u ms (#235)",
-		(unsigned)(t1 - t0), (unsigned)(osGetTime() - t1));
-	// The resets are on the card now. Kept, they would wipe whatever a later
-	// save had to say about the same slot's tuning or bought parts.
+	pslogf("profile_save_career: in place, %s %u ms + %s %u ms (#235)",
+		torn ? "save" : "mirror", (unsigned)(t1 - t0),
+		torn ? "mirror" : "save", (unsigned)(osGetTime() - t1));
+	// The resets are done. Kept, they would wipe later changes to the same slots.
 	memset(p->careerCarWrite, 0, sizeof(p->careerCarWrite));
 	memset(p->tunedCarWrite, 0, sizeof(p->tunedCarWrite));
 	pslogf("profile_save_career: wrote %s -- cash=$%u, %u state records, respawn %.1f,%.1f,%.1f",
@@ -1620,7 +1481,7 @@ bool profile_save_cover(const char* title, const unsigned char* bgra) {
 		pslog("profile_save_cover: no title or no picture");
 		return false;
 	}
-	// FUN_004D9C60's block A: 0x10D and the payload's size.
+	// Block A: 0x10D and the payload's size (FUN_004D9C60).
 	unsigned char blockA[PROFILE_MC02_BLOCKA];
 	wrU32(blockA, 0, 0x10D);
 	wrU32(blockA, 4, PROFILE_COVER_SIZE);
@@ -1641,8 +1502,7 @@ bool profile_save_cover(const char* title, const unsigned char* bgra) {
 	snprintf(path, sizeof(path), "%s/%s", dir, title);
 	snprintf(tmp, sizeof(tmp), "%s.tmp", path);
 
-	// Beside it first, as profile_save_career() writes, so a failed write
-	// leaves a cover already there as it was.
+	// Write a temporary file first, so that a failure leaves the old cover alone.
 	FILE* f = fopen(tmp, "wb");
 	if (!f) {
 		pslogf("profile_save_cover: fopen(%s) failed", tmp);
@@ -1697,16 +1557,14 @@ unsigned char* profile_load_cover(const char* title) {
 		free(data);
 		return NULL;
 	}
-	// The payload to the front of the buffer the file was read into, which
-	// the caller then owns: a second megabyte is not to be had beside it.
+	// Move the payload to the front and hand over the same buffer: there is no memory for
+	// a second megabyte.
 	memmove(data, payload, PROFILE_COVER_SIZE);
 	pslogf("profile_load_cover: read %s (%ld bytes, MC02)", path, len);
 	return data;
 }
 
-// The two loops below are SPEED2.EXE's, unrolled ten records at a time there
-// (0x20 passes): a record counts when its s16 at +0x00 is the track and its
-// byte at +0x03 the kind.
+// Both lookups ignore the lap count, as retail's do.
 bool profile_best_time(const NfsProfile* p, int trackId, int kind, int* out) {
 	bool found = false;
 	int best = 0x7FFFFFFF;
@@ -1731,7 +1589,6 @@ int profile_best_score(const NfsProfile* p, int trackId, int kind) {
 	return best;
 }
 
-// CalcRaceTypeForHighScores (0x801322FC): the first bit set, in this order.
 int profile_high_score_race_type(unsigned int mask) {
 	if (mask & 0x1u) return PROFILE_HS_CIRCUIT;
 	if (mask & 0x2u) return PROFILE_HS_DRAG;
@@ -1740,9 +1597,8 @@ int profile_high_score_race_type(unsigned int mask) {
 	return PROFILE_HS_NONE;
 }
 
-// FindHighScore (0x8013127C): the record for this exact key, or NULL. Unlike
-// the two scans above it reads the category byte as well, so a six-lap best
-// and a three-lap best on the same track live in their own records.
+// The record for this exact track, direction and lap count, or NULL (FindHighScore,
+// 0x8013127C).
 static ProfileHighScore* findHighScore(NfsProfile* p, int trackId, int kind, int category) {
 	for (int i = 0; i < PROFILE_NUM_HIGHSCORES; i++) {
 		ProfileHighScore* h = &p->highScores[i];
@@ -1753,7 +1609,7 @@ static ProfileHighScore* findHighScore(NfsProfile* p, int trackId, int kind, int
 	return NULL;
 }
 
-// GetEmptyHighScore (0x80131434): the first record with no track in it.
+// The first unused record, or NULL when the table is full (GetEmptyHighScore, 0x80131434).
 static ProfileHighScore* emptyHighScore(NfsProfile* p) {
 	for (int i = 0; i < PROFILE_NUM_HIGHSCORES; i++)
 		if (p->highScores[i].trackId == 0)
@@ -1761,14 +1617,13 @@ static ProfileHighScore* emptyHighScore(NfsProfile* p) {
 	return NULL;
 }
 
-// The validity test retail runs on a lap time before it will store or compare
-// one: not zero and not the "never set" sentinel.
+// False for 0 and for the "never set" value.
 static bool lapTimeUsable(int ticks) {
 	return ticks != 0 && ticks != 0x7FFFFFFF;
 }
 
-// DidPlayerBreakRecord (0x80131464). Drift wants a bigger number, everything
-// else a smaller one; an unusable time beats nothing.
+// Whether this run beats the record: more points in drift, less time in anything else
+// (DidPlayerBreakRecord, 0x80131464).
 static bool brokeRecord(int raceType, const ProfileHighScore* rec, int bestLapTicks,
 		int driftScore) {
 	if (raceType == PROFILE_HS_DRIFT)
@@ -1788,9 +1643,8 @@ int profile_commit_high_score(NfsProfile* p, int raceType, int trackId, int kind
 		rec = emptyHighScore(p);
 		if (!rec)
 			return 0;
-		// Retail checks the value is worth a record before it claims a slot:
-		// a lap time has to be usable and has to still read as non-zero once
-		// it is in seconds (x 1/4000), and a drift score may not be negative.
+		// Only a usable value starts a record: a lap time that isn't 0 in seconds,
+		// or a drift score that isn't negative.
 		bool ok = true;
 		if (raceType != PROFILE_HS_DRIFT) {
 			if (!lapTimeUsable(bestLapTicks) || (float)bestLapTicks * 0.00025f == 0.0f)

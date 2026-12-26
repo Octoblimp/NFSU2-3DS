@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """Convert a retail EA AEMS module bank (PC `.abk`, "ABKC") into the 3DS port's
-`.aem` bank, which `3DS Files/source/aems.c` loads and runs (TASKS.md #298).
+`.aem` bank, which `3DS Files/source/aems.c` loads and runs. AEMS is the sound
+engine behind the cars, traffic and world effects: small compiled graphs that
+choose, pitch and mix samples. HANDOFF.md ("#298 full audio") has the full trace.
 
-What an .abk is (HANDOFF.md, "#298 full audio: retail's AEMS/Csis traced"):
+What an .abk is:
     * a module image: module headers, instance templates, tables, sample tables,
       and each module's x86 update function -- the compiled sound graph;
     * pointer relocations, Csis interface fixups (which class each module
@@ -68,8 +70,9 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import toolbin  # noqa: E402  (dspenc / vgmstream-cli / ffmpeg on any system)
 DSPENC = toolbin.find("dspenc")
 VGMSTREAM = toolbin.find("vgmstream-cli")
+# dspenc is a Cygwin-linked build on some setups and needs these DLLs on PATH.
 CYGWIN_BIN = r"C:\devkitPro\msys2\usr\bin"
-FRAME_SAMPLES = 14
+FRAME_SAMPLES = 14      # samples in one 8-byte DSPADPCM frame
 
 # sndaemsfuncs, in order (Speed.elf; the PC's function fixups index the same table).
 FUNCS = ["ClassDestructor", "ClassData", "GlobalVariable", "create", "destroy",
@@ -80,6 +83,7 @@ FUNCS = ["ClassDestructor", "ClassData", "GlobalVariable", "create", "destroy",
          "subtractmin", "multiplymax", "min2", "max2", "scale2", "add2", "Function",
          "ControlClass", "SetGlobalVariable"]
 
+# Bytecode ops; the values are the file format, shared with aems.c.
 OP_END, OP_CALL, OP_LD, OP_LDC, OP_ST, OP_STB, OP_ADD, OP_SUB, OP_IMUL, \
     OP_MOVAC, OP_CMP, OP_JG, OP_JL, OP_ESI = range(14)
 OPNAMES = ["END", "CALL", "LD", "LDC", "ST", "STB", "ADD", "SUB", "IMUL",
@@ -105,11 +109,13 @@ class Abk:
         self.nmod = struct.unpack_from("<H", d, 0x0a)[0]
         self.size, self.codesz, self.mod0 = u32(d, 0x14), u32(d, 0x18), u32(d, 0x1c)
         self.banks = [(u32(d, 0x20), u32(d, 0x24)), (u32(d, 0x28), u32(d, 0x2c))]
+        # Call fixups: image offset of a call's operand -> index into FUNCS.
         fix = u32(d, 0x30)
         self.fixups = {}
         for i in range(u32(d, fix)):
             o = u32(d, fix + 4 + 4 * i)
             self.fixups[o] = u32(d, o)
+        # Pointer relocations: image offsets whose u32 gets the image base added.
         rel = u32(d, 0x34)
         self.relocs = [u32(d, rel + 4 + 4 * i) for i in range(u32(d, rel))]
         cs = u32(d, 0x38)
@@ -134,7 +140,8 @@ class Abk:
                 raise ValueError("%s: relocation at %#x points outside the image" % (path, r))
 
     def code_range(self, m):
-        """A module's update function runs from its entry to its `ret`."""
+        """(entry, end of image) of module m's update function; lift() stops at
+        its `ret`."""
         return self.mods[m]["fn"], self.image_end
 
 
@@ -155,12 +162,15 @@ def lift(abk, m):
         raise ValueError("module %d: no ret" % m)
 
     def mem(op):
+        """The displacement of an [esi+disp] operand, or None for any other."""
         if op.type != X.X86_OP_MEM:
             return None
         if op.mem.base != X.X86_REG_ESI or op.mem.index != 0:
             return None
         return op.mem.disp
 
+    # addr2word maps x86 addresses to word indices; branch targets are filled in
+    # from it at the end, since a branch can go forwards.
     words, addr2word, branches = [], {}, []
     pending_push = False
     for k, ins in enumerate(insns):
@@ -237,6 +247,7 @@ def lift(abk, m):
 
 
 def disasm_words(words):
+    """The bytecode as printable lines, for --dump."""
     out, i = [], 0
     while i < len(words):
         op = words[i] & 0xff
@@ -254,7 +265,7 @@ def disasm_words(words):
 
 
 def bnk_entries(d, base):
-    """{index: tags} for an embedded EA SND bank. The offset table is at +0x14, each
+    """(slot count, {index: tags}) for an embedded EA SND bank. The offset table is at +0x14, each
     entry relative to its own address; 0 is an empty slot. Patch tags are the EA
     "PT" set: 0x84 rate, 0x85 samples, 0x86 / 0x87 loop start / end (inclusive)."""
     if d[base:base + 4] != b"BNKl":
@@ -284,6 +295,7 @@ def bnk_entries(d, base):
 
 
 def run(cmd, **kw):
+    """Run a tool and return its stdout; raise with its output if it fails."""
     r = subprocess.run(cmd, capture_output=True, text=True, **kw)
     if r.returncode != 0:
         raise RuntimeError("%s failed:\n%s%s" % (os.path.basename(cmd[0]), r.stdout, r.stderr))
@@ -321,7 +333,7 @@ def rate_patched_copy(abk, base, idx, path):
 
 
 def encode_samples(abk, tmpdir):
-    """{bnk index: (rec fields, frames)} for the module image's first bank."""
+    """(slot count, {bnk index: fields and DSPADPCM frames}) for the first bank."""
     base, _ = abk.banks[0]
     if not base:
         return 0, {}
@@ -377,14 +389,16 @@ def encode_samples(abk, tmpdir):
         coefs = img[0x28:0x48]
         ps, h0, h1 = struct.unpack_from("<Hhh", img, 0x48)
         data = img[doff:doff + frames * 8]
-        # A loop retail starts a few samples in (2 banks of 176, by 2-3 samples)
-        # is played from 0: the 0.1 ms before it is not worth a second waveBuf.
+        # A few samples loop from 2-3 samples in; they are played from 0
+        # instead, since 0.1 ms is not worth a second waveBuf.
         out[idx] = dict(rate=rate, nsamples=nsamp, loop=1 if loops else 0,
                         coefs=coefs, ps=ps, h0=h0, h1=h1, data=data)
     return cnt, out
 
 
 def build(abk, out_path, dump=False):
+    """Lift every module, encode the samples and write the .aem (layout in the
+    module docstring); with `dump`, print the lift and write nothing."""
     lifted = [lift(abk, m) for m in range(abk.nmod)]
     if dump:
         for m, w in enumerate(lifted):
@@ -407,6 +421,7 @@ def build(abk, out_path, dump=False):
     def align(n, a=32):
         return (n + a - 1) & ~(a - 1)
 
+    # Lay the file out first: every table's offset is needed by the header.
     hdr_size = 0x40
     reloc_off = hdr_size
     csis_off = reloc_off + 4 * len(abk.relocs)
@@ -466,6 +481,7 @@ def build(abk, out_path, dump=False):
 
 
 def survey():
+    """Lift every PC .abk, count node calls and report anything refused."""
     import collections
     calls = collections.Counter()
     bad = 0

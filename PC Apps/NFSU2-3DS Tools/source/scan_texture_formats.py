@@ -54,6 +54,7 @@ def iter_table_entries(data):
 
 
 def _find_speed2_exe(root):
+    """SPEED2.EXE's path under `root`, or None. The HUFF decoder is run out of it."""
     candidate = os.path.join(root, "SPEED2.EXE")
     if os.path.isfile(candidate):
         return candidate
@@ -104,6 +105,8 @@ def main():
                 else:
                     errors.append(f"{path} hash={h:#x} off={off:#x}: unrecognized magic {magic!r}")
                     continue
+                # The last 156 bytes are the texture's trailer; +144 is its format,
+                # a fourCC ("DXT1") or a plain D3DFORMAT number.
                 if len(out) < 156:
                     errors.append(f"{path} hash={h:#x} off={off:#x}: decompressed output too short for a trailer")
                     continue

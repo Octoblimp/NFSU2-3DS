@@ -1,32 +1,16 @@
 /*
- * vp6_display.c -- see vp6_display.h.
+ * vp6_display.c -- plays an EA VP6 movie on the GPU: demux, decode, colour
+ * conversion, texture. See vp6_display.h.
  *
- * Texture upload uses the real PICA200 8x8-tile swizzle format documented
- * on 3dbrew.org's "Texture Format" page (standard, publicly-documented GPU
- * hardware layout, not proprietary): within each 8x8 tile the 64 texels are
- * addressed by a Z-order (Morton) interleave of the low 3 bits of the
- * tile-local x/y coordinate, LSB first:
+ * The PICA200 samples textures stored as 8x8 tiles (3dbrew.org, "Texture
+ * Format"). Tiles are row-major, top row of the image first, and the 64 texels
+ * in a tile are in Z-order (Morton), the low bits of x and y interleaved:
  *   index = x0 | (y0<<1) | (x1<<2) | (y1<<3) | (x2<<4) | (y2<<5)
- * (x0/x1/x2 = bits 0/1/2 of x, y0/y1/y2 = bits 0/1/2 of y). Tiles themselves
- * are stored row-major, top row of the image first.
+ * (x0/x1/x2 = bits 0/1/2 of x, y0/y1/y2 = bits 0/1/2 of y).
  *
- * C3D_TexUpload()/C3D_TexLoadImage() does NOT re-tile a linear source for
- * you -- a same-session experiment that fed a plain row-major RGBA buffer
- * straight to C3D_TexUpload (skipping the manual swizzle below) produced
- * WORSE on-hardware corruption than this (repeated/tiled ghost copies of
- * the frame across the screen), confirming the GPU reads texture memory
- * pre-tiled and this manual swizzle is required. Do not remove it again
- * without on-hardware (not just Azahar) verification.
- *
- * An earlier version of this file had the bit order scrambled
- * (x0|x2<<1|y1<<2|x1<<3|y0<<4|y2<<5) -- a host-side round-trip test (encode
- * with this formula, decode with the same formula) came back "clean" since
- * it only proves internal self-consistency, not a match to what the real
- * PICA200 texture unit expects. On real hardware/Azahar this produced a
- * fine blocky/interleaved corruption pattern across every video (worse on
- * higher-detail content like PSA.vp6, subtle but present on ealogo/THX),
- * because whole sub-blocks of each 8x8 tile were being read from the wrong
- * source pixel.
+ * C3D_TexUpload() does not tile a linear source, so the swizzle here is required.
+ * A wrong bit order shows as fine blocky corruption, and a round trip through the
+ * same formula cannot catch it: check changes on the console.
  */
 #include "vp6_display.h"
 #include "../dbglog.h"
@@ -50,6 +34,7 @@ void vp6_set_decode_core(int coreId) {
     perflog(b);
 }
 
+/* Whether players may use the y2r:u hardware for colour; see vp6_set_hw_colour(). */
 static bool g_hw_colour = true;
 
 void vp6_set_hw_colour(bool enable) {
@@ -59,6 +44,7 @@ void vp6_set_hw_colour(bool enable) {
 #define VP6_DECODE_THREAD_STACK_SIZE (64 * 1024)
 #define VP6_DECODE_THREAD_PRIO 0x30
 
+/* AVCodecContext.execute2 for the decoder: runs the jobs one after another. */
 static int execute2_single_thread(AVCodecContext *avctx,
                                    int (*func)(AVCodecContext *c2, void *arg, int jobnr, int threadnr),
                                    void *arg, int *ret, int count) {
@@ -69,9 +55,9 @@ static int execute2_single_thread(AVCodecContext *avctx,
     return 0;
 }
 
-/* Strictly greater than v, not just >= -- see the #57 fix note in
- * ensure_texture() for why a POT input (e.g. 512, which is exactly one of
- * our boot clips' real decoded heights) must still get padding above it. */
+/* The next power of two strictly above v, at least 8. Never v itself, so a frame
+ * always has padding above it in its texture for the bilinear filter; without it a
+ * 512-line clip showed a noise band along its top edge. */
 static int next_pow2(int v) {
     int p = 1;
     while (p <= v) p <<= 1;
@@ -102,55 +88,26 @@ static inline uint8_t clip_u8(int v) {
     return g_clip_lut[idx];
 }
 
-/* BT.601 YUV420P -> RGBA8 (linear, row-major, top row first).
- *
- * Integer fixed-point (16.16) instead of per-pixel double math: the 3DS's
- * ARM11 VFP handles double precision very slowly, and this function runs
- * over every pixel of every frame, so the original floating-point version
- * (1.402 * V, etc.) was costing ~100ms/frame on real hardware -- by far the
- * single biggest cost in the whole decode+display pipeline, badly starving
- * frame throughput and making 30fps video play back at ~5fps. */
+/* BT.601 YUV -> RGB factors in 16.16 fixed point. The ARM11 is very slow at double
+ * precision, and this runs for every pixel of every frame. */
 #define FP_SHIFT 16
 #define FP_R_V   91881   /* round(1.402    * 65536) */
 #define FP_G_U   22554   /* round(0.344136 * 65536) */
 #define FP_G_V   46802   /* round(0.714136 * 65536) */
 #define FP_B_U  116130   /* round(1.772    * 65536) */
 
-/* Combined YUV420P->RGBA8 convert + PICA200 8x8-tile swizzle, in one pass.
- * Doing these as two separate full-frame passes (convert to a linear RGBA
- * scratch buffer, then re-read that whole buffer to swizzle it) means every
- * pixel is written once and read+written again -- a full extra frame's worth
- * of memory traffic and loop/index-math overhead for no reason, since the
- * swizzled destination address is just as cheap to compute per-source-pixel
- * as the linear one. Fusing them removes that whole second pass. */
-/* out_w/out_h are the real decoded frame size divided by `div` (2 or 4, see
- * the #63 perf fix note in ensure_texture() and vp6_display.h's
- * downscaleDiv doc) -- every output pixel is a nearest-neighbor downsample,
- * sampled at the source luma's (px*div, py*div). Chroma is already
- * 2x2-subsampled relative to luma, so at div==2 out_w x out_h is exactly the
- * chroma plane's own resolution (chromaStep==1, urow[px]/vrow[px] directly,
- * same as the original #63 code); at div==4 chroma still needs a further 2x
- * nearest-neighbor step (chromaStep==2, urow[px*2]/vrow[px*2]). */
+/* The CPU colour path: YUV420P -> RGBA8 and the 8x8-tile swizzle in one pass, so each
+ * pixel is written only once.
+ *
+ * out_w/out_h are the decoded size divided by `div` (2 or 4), sampled nearest-neighbour
+ * at the source's (px*div, py*div). Chroma is already half the luma's resolution, so it
+ * is stepped by div/2. */
 static void yuv420p_to_tiled_rgba(const AVFrame *f, int out_w, int out_h, int div,
                                    uint8_t *tiled, int tex_w, int tex_h) {
     int chromaStep = div / 2;
     const uint8_t *y_plane = f->data[0];
-    /* Plain BT.601, standard ffmpeg data[1]=U/data[2]=V plane convention, no
-     * swap or sign inversion. An earlier version of this function swapped
-     * AND negated both chroma planes based on a comparison against the boot
-     * logo's near-neutral badge, which "looked plausible either way" and
-     * masked the real bug. A later, pixel-exact check (pinning the actual
-     * "EA"/"GAMES" letter pixels -- the only part of the frame with strongly
-     * differing chroma -- against ffmpeg's own from-scratch decode of the
-     * same real ealogo.vp6 file, then trying all 8 swap/negate combinations
-     * against those pinned raw Y/U/V samples) showed the swap+negate
-     * transform reproduces almost exactly the *wrong*, teal/blue-swapped
-     * colors this port was actually displaying, while plain/unswapped
-     * BT.601 reproduces the correct blue-EA/teal-GAMES split to within a few
-     * intensity units. So the vendored VP6 decoder's data[1]/data[2] planes
-     * already match ffmpeg's own convention -- the swap+negate "fix" was a
-     * misdiagnosis of a bug that lived elsewhere (see git history around
-     * this comment for the exact host-side A/B script). */
+    /* Plain BT.601 with data[1] = U and data[2] = V, as ffmpeg has them. Do not swap
+     * or negate the chroma to fix a tint: these planes match ffmpeg's own decode. */
     const uint8_t *u_plane = f->data[1];
     const uint8_t *v_plane = f->data[2];
     int y_stride = f->linesize[0];
@@ -158,13 +115,8 @@ static void yuv420p_to_tiled_rgba(const AVFrame *f, int out_w, int out_h, int di
     int v_stride = f->linesize[2];
     int blocks_x = tex_w >> 3;
 
-    /* No per-frame clear here: every tile cell inside [0,out_w)x[0,out_h) is
-     * fully overwritten by the loop below every single frame (out_w/out_h
-     * are exact multiples of 8 for all three boot clips, so no partial-tile
-     * remainder is ever left stale), and the POT-padding region outside that
-     * is cleared once in ensure_texture() and never touched again. Clearing
-     * the whole (possibly 4x larger, post-#57-fix) tex_w*tex_h buffer here
-     * every frame was pure wasted memory bandwidth. */
+    /* No clear here: the loop overwrites the whole frame area every time, and the
+     * padding around it is cleared once, when the buffer is allocated. */
 
     for (int py = 0; py < out_h; py++) {
         const uint8_t *yrow = y_plane + (py * div) * y_stride;
@@ -184,16 +136,8 @@ static void yuv420p_to_tiled_rgba(const AVFrame *f, int out_w, int out_h, int di
             int local = (lx & 1) | ((ly & 1) << 1) | (((lx >> 1) & 1) << 2) |
                         (((ly >> 1) & 1) << 3) | (((lx >> 2) & 1) << 4) | (((ly >> 2) & 1) << 5);
             uint8_t *dest = tiled + ((size_t)(ty_block * blocks_x + tx_block) * 64 + local) * 4;
-            /* PICA200's GPU_RGBA8 format stores each texel in memory as
-             * bytes [A,B,G,R], not [R,G,B,A] -- a well-documented 3DS GPU
-             * quirk (the format name describes the bit-packed word read
-             * MSB-first, but bytes land in memory in the reverse order).
-             * Writing naive RGBA byte order here uploads fine but
-             * displays with R/A swapped and G/B shifted, which is what
-             * was producing the red/pink cast even after the chroma
-             * decode fix above was verified correct in isolation (that
-             * fix was checked against a raw PPM dump, which never goes
-             * through this GPU texture format at all). */
+            /* GPU_RGBA8 names the 32-bit word from its top byte down, so in memory
+             * the bytes are A, B, G, R. */
             dest[0] = 255;
             dest[1] = clip_u8(Y + db);
             dest[2] = clip_u8(Y + dg);
@@ -202,13 +146,11 @@ static void yuv420p_to_tiled_rgba(const AVFrame *f, int out_w, int out_h, int di
     }
 }
 
-/* ------------------------------------------------------------------ #197
- * Hardware colour conversion on the y2r:u block (present on every 3DS model,
- * and emulated by Azahar). Y2R reads the decoder's three YUV420 planes by
- * DMA and writes RGB565 in the GPU's 8x8-tile (Z-order) layout straight into
- * tex[], which replaces yuv420p_to_tiled_rgba(), the tiled_rgba[] buffers and
- * C3D_TexUpload's memcpy. Of the per-frame work, only the VP6 bitstream decode
- * is left on the ARM11.
+/* Hardware colour conversion on the y2r:u block (on every 3DS model, and emulated by
+ * Azahar). Y2R reads the decoder's three YUV420 planes by DMA and writes RGB565 in the
+ * GPU's 8x8-tile layout straight into tex[]. That replaces yuv420p_to_tiled_rgba(), the
+ * tiled_rgba[] buffers and C3D_TexUpload's copy, so only the VP6 bitstream decode is
+ * left on the ARM11.
  *
  * COEFFICIENT_ITU_R_BT_601 is BT.601 with PC (full) range, the same formula
  * as the CPU path's FP_* constants (Y used as-is, R = Y + 1.402 V, ...), so
@@ -318,9 +260,9 @@ static bool y2r_configure(Vp6Player *p) {
     }
     p->vid_w = w;
     p->vid_h = h;
-    /* next_pow2() pads strictly above (the #57 rule), but a 1024 frame must
-     * still fit the GPU's 1024 limit. The output gap is then at most
-     * 1024*8*2 bytes, inside Y2R's 32 KB unit+gap ceiling. */
+    /* next_pow2() always pads, but a 1024 frame must still fit the GPU's 1024 limit.
+     * The output gap is then at most 1024*8*2 bytes, inside Y2R's 32 KB unit+gap
+     * ceiling. */
     p->tex_w = next_pow2(w) > 1024 ? 1024 : next_pow2(w);
     p->tex_h = next_pow2(h) > 1024 ? 1024 : next_pow2(h);
     snprintf(b, sizeof(b), "y2r: converting %dx%d into a %dx%d RGB565 texture in hardware",
@@ -364,13 +306,10 @@ bool vp6_player_open(Vp6Player *p, const char *path, int downscaleDiv) {
         return false;
     }
 
-    /* #197: connect to y2r:u now, so movie.c's open log already names the
-     * colour path; y2r_configure() confirms it once the size is known. Not
-     * listed as an app.rsf dependency: y2r:u lives in the camera module,
-     * which has a separate New 3DS title, and pm matches a running module by
-     * exact title ID -- naming the Old 3DS one could start a second camera
-     * module on a New 3DS. If it is not running, this fails and the CPU
-     * path runs. */
+    /* Connect to y2r:u now, so movie.c's open log already names the colour path;
+     * y2r_configure() confirms it once the size is known. If the service is not
+     * running this fails and the CPU path is used. y2r:u is not a dependency in
+     * app.rsf, which says why. */
     if (g_hw_colour) {
         Result rc = y2rInit();
         p->y2r = R_SUCCEEDED(rc);
@@ -383,11 +322,8 @@ bool vp6_player_open(Vp6Player *p, const char *path, int downscaleDiv) {
 
     p->dispBuf = 0;
     p->workBuf = 0;
-    /* Actual thread creation is deferred to vp6_player_advance()'s first
-     * call, after the first frame's synchronous decode has determined
-     * vid_w/vid_h and allocated both tiled_rgba[] buffers via
-     * ensure_texture() -- threadCreate() itself is cheap and fine to call
-     * per-clip rather than once globally. */
+    /* The decode thread starts in the first vp6_player_advance(), once the first
+     * frame has given the size and ensure_texture() has made the buffers. */
     p->threaded = false;
     p->pipelineStarted = false;
     p->decodeInFlight = false;
@@ -399,55 +335,20 @@ bool vp6_player_open(Vp6Player *p, const char *path, int downscaleDiv) {
 /* CPU colour path: sizes the downscaled frame and allocates the tiled_rgba[]
  * buffers yuv420p_to_tiled_rgba() writes and C3D_TexUpload() reads. */
 static bool cpu_configure(Vp6Player *p) {
-    /* #63 perf fix (session 24): decode at the real bitstream resolution
-     * (needed -- VP6 can't be told to decode at half-res) but only convert
-     * +tile+display at a FRACTION of it in each dimension (nearest-neighbor
-     * downsample, fused into yuv420p_to_tiled_rgba() below). All three boot
-     * clips are 768x512 decoded but only ever drawn scaled down to fit the
-     * 400x240 top screen (~360x240 at most) -- the full 768x512 conversion
-     * was quality wasted on downscaling anyway. Dividing each dimension by
-     * p->downscaleDiv (2, or 4 for clips that still ran behind their own
-     * audio at 2 -- see the EA logo note in main.c's kVideoStages[] handling)
-     * cuts the conversion loop's pixel count 4x/16x (by far the biggest
-     * per-frame CPU cost after the VP6 bitstream decode itself) and the GPU
-     * texture/upload size the same factor (1024x1024x4=4MB at div=2 ->
-     * 512x512x4=1MB, or 256x256x4=256KB at div=4), which was suspected of
-     * contributing to PSA's reported slow/desynced playback -- PSA is the
-     * only one of the three clips long/heavy enough (709 frames vs 94/148)
-     * for a real per-frame CPU decode-throughput shortfall to be visible as
-     * sustained slow motion rather than a one-off hitch. Requires
-     * ctx.width/height to be evenly divisible by downscaleDiv, true of all
-     * three real boot clips (768x512) for both 2 and 4. */
+    /* VP6 always decodes at full size, but the clips are drawn smaller than that on
+     * the 400x240 top screen. Converting only every downscaleDiv-th pixel each way
+     * cuts the conversion (the largest CPU cost after the decode) and the texture
+     * upload by 4 or 16. The decoded size must divide evenly; the boot clips'
+     * 768x512 does for both 2 and 4. */
     p->vid_w = p->ctx.width / p->downscaleDiv;
     p->vid_h = p->ctx.height / p->downscaleDiv;
-    /* #57 fix: next_pow2() now always leaves at least one POT step of
-     * padding above vid_w/vid_h, even when vid_w/vid_h is itself already a
-     * power of two (true of all three boot clips' 512px height). Before this
-     * fix, THX/PSA's tex_h==vid_h==512 meant the subtexture's V range spanned
-     * the GPU texture's *entire* height with zero slack at the top edge --
-     * the leading suspect for #57's top-of-frame noise band (see TASKS.md),
-     * since the horizontal case (tex_w=1024 > vid_w=768) never had this
-     * exact-match condition and never showed the artifact. tex_w/tex_h are
-     * now always strictly larger than vid_w/vid_h. */
+    /* Always larger than the frame; see next_pow2(). */
     p->tex_w = next_pow2(p->vid_w);
     p->tex_h = next_pow2(p->vid_h);
 
-    /* #57/#55 fix: this buffer is handed straight to GSPGPU_FlushDataCache +
-     * C3D_TexUpload, i.e. it's read by the GPU's transfer engine via a
-     * physical address, not just CPU-side. Regular av_malloc()/malloc()
-     * comes from the normal application heap, which is NOT guaranteed
-     * physically contiguous or suitably aligned for GPU DMA on 3DS -- only
-     * the dedicated "linear heap" (linearAlloc/linearMemAlign) is. A
-     * host-side dump of this exact buffer's *pre-upload* bytes (a one-shot
-     * debug hook, since removed) proved the CPU-side YUV->RGBA+tile
-     * conversion was already byte-perfect for a corrupted THX frame, so the
-     * bug had to be downstream of this allocation choice -- the GPU reading
-     * a bad/misaligned physical address for a malloc'd buffer is the
-     * textbook explanation for exactly this "garbage band"/"garbage frame"
-     * signature, and switching this one allocation to linearMemAlign fixed
-     * both #57 (THX top band) and #55 (PSA full-frame static) at once,
-     * confirming they were the same bug. 128-byte alignment matches what
-     * citro3d's own examples use for texture source buffers. */
+    /* Linear heap, not malloc: C3D_TexUpload's source is read by its physical address,
+     * and only the linear heap is physically contiguous. A malloc'd buffer shows
+     * garbage bands or whole garbage frames. */
     size_t bufBytes = (size_t)p->tex_w * p->tex_h * 4;
     p->tiled_rgba[0] = (uint8_t *)linearMemAlign(bufBytes, 128);
     p->tiled_rgba[1] = (uint8_t *)linearMemAlign(bufBytes, 128);
@@ -457,10 +358,7 @@ static bool cpu_configure(Vp6Player *p) {
         p->tiled_rgba[0] = p->tiled_rgba[1] = NULL;
         return false;
     }
-    /* One-time clear of the padding region outside [0,vid_w)x[0,vid_h) --
-     * see the comment in yuv420p_to_tiled_rgba() for why this doesn't need
-     * to happen again every frame. Both buffers need it since either can
-     * end up bound to the GPU texture. */
+    /* Clears the padding outside the frame, once: the conversion never writes there. */
     memset(p->tiled_rgba[0], 0, bufBytes);
     memset(p->tiled_rgba[1], 0, bufBytes);
     return true;
@@ -491,13 +389,7 @@ static bool ensure_texture(Vp6Player *p) {
             memset(p->tex[i].data, 0, bytes);
             GSPGPU_FlushDataCache(p->tex[i].data, (u32)bytes);
         }
-        /* GPU_LINEAR was previously blamed for a "noise band" when
-         * downscaling was added, and reverted to GPU_NEAREST (blockier, but
-         * clean). That band was actually the #57/#55 malloc'd-texture-buffer
-         * bug above -- once the source buffer moved to linearMemAlign(), the
-         * real cause was gone, so GPU_LINEAR is safe to use again and gives
-         * smooth (not blocky/pixelated) scaling for these clips, which are
-         * always drawn downscaled to fit the 400x240 top screen. */
+        /* The clips are always drawn scaled, and nearest looks blocky. */
         C3D_TexSetFilter(&p->tex[i], GPU_LINEAR, GPU_LINEAR);
         C3D_TexSetWrap(&p->tex[i], GPU_CLAMP_TO_EDGE, GPU_CLAMP_TO_EDGE);
 
@@ -516,13 +408,11 @@ static bool ensure_texture(Vp6Player *p) {
     return true;
 }
 
-/* Decodes one EA video packet's VP6 bitstream into p->frame. Touches only
- * p->demux/p->ctx/p->frame -- never a tiled_rgba[] buffer or anything
- * GPU-facing -- so it's safe to run off the main thread, and safe to call
- * before ensure_texture() (i.e. before vid_w/vid_h/tex_w/tex_h are even
- * known) for the very first frame. Returns false on real EOF/decode error;
- * on success, sets *wroteFrame to false for a duplicate/empty EA chunk
- * (nothing new to convert/display) or true for a real decoded frame. */
+/* Decodes the next video packet's VP6 bitstream into p->frame. It touches only the
+ * demuxer, the codec and p->frame, never a buffer or anything the GPU sees, so it can
+ * run on the worker, or before ensure_texture() for the first frame. False at the end
+ * of the clip or on an error. *wroteFrame is false for a duplicate (empty) chunk, which
+ * leaves nothing new to show. */
 static bool decode_bitstream_frame(Vp6Player *p, bool *wroteFrame) {
     *wroteFrame = false;
 
@@ -567,12 +457,9 @@ static void upload_frame(Vp6Player *p, int buf) {
     C3D_TexUpload(&p->tex[buf], p->tiled_rgba[buf]);
 }
 
-/* Full per-frame step used once ensure_texture() has run: decodes the
- * bitstream, and (if it produced a real frame) converts it into buffer
- * `buf`. Safe to run on the decode worker thread -- see
- * decode_bitstream_frame()'s comment; convert_frame() touches only p->frame
- * (read) and buffer `buf` (write), which is never the one being drawn. A
- * failed Y2R conversion reports no new frame, so the last one stays up. */
+/* One whole frame: decodes it and, if it is a new one, converts it into buffer `buf`.
+ * Safe on the worker thread, since `buf` is never the buffer being drawn. A failed Y2R
+ * conversion reports no new frame, so the last one stays up. */
 static bool decode_one_frame(Vp6Player *p, int buf, bool *wroteFrame) {
     if (!decode_bitstream_frame(p, wroteFrame))
         return false;
@@ -581,14 +468,10 @@ static bool decode_one_frame(Vp6Player *p, int buf, bool *wroteFrame) {
     return true;
 }
 
-/* Decode worker thread body. Waits for the main thread to hand it a buffer
- * (via evStart), decodes exactly one frame into it, and reports back (via
- * evDone) -- one request/response pair per real frame, giving a strict
- * single-frame lookahead pipeline with no queue/ring-buffer bookkeeping
- * needed. Pinned to g_decode_core_id (New3DS core2, or Old3DS's system core0
- * given extra time via APT_SetAppCpuTimeLimit -- see main.c) so this
- * genuinely overlaps with the main thread's render/display/audio/input work
- * on its own core instead of time-slicing it. */
+/* The decode worker's thread body. Each evStart asks for one frame into p->workBuf and
+ * evDone reports it finished, so the decoder runs exactly one frame ahead and needs no
+ * queue. Pinned to g_decode_core_id, so it overlaps the main thread's work instead of
+ * sharing its core. */
 static void vp6_decode_worker(void *arg) {
     Vp6Player *p = (Vp6Player *)arg;
     for (;;) {
@@ -605,6 +488,8 @@ static void vp6_decode_worker(void *arg) {
     }
 }
 
+/* Starts the worker. False if the thread could not be made; decoding is then
+ * synchronous. */
 static bool start_decode_thread(Vp6Player *p) {
     LightEvent_Init(&p->evStart, RESET_ONESHOT);
     LightEvent_Init(&p->evDone, RESET_ONESHOT);
@@ -625,9 +510,8 @@ static bool start_decode_thread(Vp6Player *p) {
     return true;
 }
 
-/* Kicks off a decode into p->workBuf on the worker thread; caller must
- * LightEvent_Wait(&p->evDone) before reading p->decodeOk/decodeWroteFrame or
- * touching p->tiled_rgba[p->workBuf]. */
+/* Starts the worker on p->workBuf. Wait on p->evDone before reading decodeOk or
+ * decodeWroteFrame, or touching that buffer. */
 static void request_decode(Vp6Player *p) {
     p->decodeInFlight = true;
     LightEvent_Signal(&p->evStart);
@@ -637,21 +521,17 @@ bool vp6_player_advance(Vp6Player *p) {
     if (!p->pipelineStarted) {
         p->pipelineStarted = true;
 
-        /* First frame is always decoded synchronously on the calling
-         * (main) thread: vid_w/vid_h/tex_w/tex_h/the tiled_rgba[] buffers
-         * aren't known/allocated until after the first successful decode
-         * (ensure_texture(), called below, needs p->ctx.width/height which
-         * the VP6 bitstream itself supplies) -- there is nothing yet for a
-         * worker thread to safely write into before that point. */
+        /* The first frame is always decoded here, on the calling thread: the bitstream
+         * gives the size, and until ensure_texture() has used it there are no buffers
+         * for a worker to write into. */
         bool wroteFrame = false;
         p->dispBuf = 0;
         p->workBuf = 0;
         if (!decode_bitstream_frame(p, &wroteFrame))
             return false;
         if (!wroteFrame) {
-            /* Extremely unlikely (a duplicate chunk before any real frame
-             * has ever been decoded), but handle it: nothing to display or
-             * pipeline yet, just report "no progress" for this tick. */
+            /* A duplicate chunk before any real frame: nothing to show yet, so try
+             * again on the next call. */
             p->pipelineStarted = false;
             p->frames_decoded++;
             return true;
@@ -668,8 +548,7 @@ bool vp6_player_advance(Vp6Player *p) {
             p->threaded = start_decode_thread(p);
 
         if (p->threaded) {
-            /* Kick off lookahead decode of the second frame into buffer 1
-             * while this first frame is on screen. */
+            /* Decode the second frame into buffer 1 while this one is shown. */
             p->workBuf = 1;
             request_decode(p);
         }
@@ -677,8 +556,7 @@ bool vp6_player_advance(Vp6Player *p) {
     }
 
     if (!p->threaded) {
-        /* Synchronous fallback: decode straight into the single displayed
-         * buffer, exactly like the pre-threading implementation. */
+        /* No worker: decode straight into the displayed buffer. */
         bool wroteFrame = false;
         if (!decode_one_frame(p, p->dispBuf, &wroteFrame))
             return false;
@@ -688,10 +566,8 @@ bool vp6_player_advance(Vp6Player *p) {
         return true;
     }
 
-    /* Threaded steady state: the worker has been decoding p->workBuf in the
-     * background since the previous call (or since pipeline startup). Wait
-     * for it, consume the result, then immediately re-arm the worker so the
-     * next frame decodes while this one is being displayed. */
+    /* The worker has been decoding p->workBuf since the last call. Take its result, then
+     * start it on the next frame while this one is shown. */
     LightEvent_Wait(&p->evDone);
     LightEvent_Clear(&p->evDone);
     p->decodeInFlight = false;
@@ -704,9 +580,8 @@ bool vp6_player_advance(Vp6Player *p) {
         p->dispBuf = p->workBuf;
         p->workBuf = 1 - p->dispBuf;
     }
-    /* else: duplicate/empty chunk -- keep displaying p->dispBuf unchanged,
-     * and keep decoding into the same p->workBuf next time too, since it
-     * was never written this round. */
+    /* Otherwise it was a duplicate chunk: dispBuf stays up, and workBuf, which was not
+     * written, is used again. */
 
     p->frames_decoded++;
     request_decode(p);
@@ -722,12 +597,9 @@ void vp6_player_draw(Vp6Player *p, float boxX, float boxY, float boxW, float box
 
 void vp6_player_close(Vp6Player *p) {
     if (p->threaded) {
-        /* Wake the worker with shouldStop set so it exits its wait loop
-         * instead of blocking forever on an evStart that will never come
-         * again. It may currently be mid-decode from the last
-         * request_decode() call (steady-state pipelining always leaves one
-         * in flight) -- wait for that to actually finish before signaling
-         * stop, so it isn't torn down while still touching p->frame/p->ctx. */
+        /* A decode is normally in flight. Let it finish before stopping the worker, so
+         * p->frame and p->ctx are not freed under it, then wake it with shouldStop
+         * set. */
         if (p->decodeInFlight) {
             LightEvent_Wait(&p->evDone);
             p->decodeInFlight = false;

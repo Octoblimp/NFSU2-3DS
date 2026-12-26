@@ -1,4 +1,4 @@
-// Character speech -- see speech.h for the bank decode and the retail chain.
+// Character speech and the NIS streams; see speech.h.
 
 #include "speech.h"
 
@@ -15,38 +15,37 @@
 static void dlog(const char* msg) { dbglog_line(NULL, msg); }
 static void nisProbe(void);
 
-// ---- the clump index: UG2_Speech.idx, copied to the card by
-// tools/speech_build.py, which carries the decode. A group is a bank (or an
-// Outrun voice's sub-bank); a record is one sound and its Csis parameters as
-// bit numbers. The card's files are g<group>_<record>.dspm.
+// ---- the clump index, UG2_Speech.idx (its format is in tools/speech_build.py).
+// A group is a bank, or an Outrun voice's sub-bank; a record is one recording and
+// its Csis parameters as bit numbers. Its file is g<group>_<record>.dspm.
 #define SPEECH_GROUPS_MAX  16
 #define SPEECH_RECORDS_MAX 1024
 #define SPEECH_PARMS_MAX   4
-#define SPEECH_PICKS_MAX   200 // iSPCH_AddSampleToValidPicks' cap
+#define SPEECH_PICKS_MAX   200 // most matches considered (iSPCH_AddSampleToValidPicks)
 
 typedef struct {
 	uint16_t first; // its first record in s_rec
 	uint8_t  count;
-	uint8_t  nparm;
+	uint8_t  nparm; // parameters per record
 } SpeechGroup;
 
 static SpeechGroup s_group[SPEECH_GROUPS_MAX];
 static int         s_groups;
-static uint8_t     s_rec[SPEECH_RECORDS_MAX][SPEECH_PARMS_MAX];
-static uint8_t     s_recGroup[SPEECH_RECORDS_MAX];
+static uint8_t     s_rec[SPEECH_RECORDS_MAX][SPEECH_PARMS_MAX]; // unused ones 0xFF
+static uint8_t     s_recGroup[SPEECH_RECORDS_MAX];              // each one's group
 static int         s_records;
 
-static char s_dir[512];
+static char s_dir[512];     // <dataDir>/speech
 static bool s_have;         // the idx parsed and the set's first file is there
 static int  s_current = -1; // the record speaking, or -1
 
-// The calls made while a line was playing, oldest first (speech.h).
+// The calls made while a line was playing, oldest first.
 #define SPEECH_QUEUE 4
 static int16_t s_queue[SPEECH_QUEUE];
 static int     s_queued;
 
-// The NIS module's (the end of the file): each stream the world asks for,
-// its alternates on the card (stem0.dspm, stem1.dspm, ...).
+// The NIS module's world streams. Each has alternates on the card: stem0.dspm,
+// stem1.dspm, ...
 #define NIS_ALT_MAX 9
 
 typedef struct {
@@ -54,14 +53,15 @@ typedef struct {
 	const char* name;   // for the log
 	int  max;           // the alternates the bank has
 	int  have;          // on the card, probed at boot (-1 not yet)
-	bool on[NIS_ALT_MAX];
+	bool on[NIS_ALT_MAX]; // which ones
 } NisStream;
 
 enum { NIS_COLLISION, NIS_THUNDER, NIS_BLOWN, NIS_STREAMS };
 static NisStream s_nis[NIS_STREAMS] = {
-	{ "colstream",   "CollisionStream", 6, -1 },   // records 3..8, {2, 8}
-	{ "thunder",     "THUNDERSTRM",     9, -1 },   // records 14..22, {4, 1}
-	{ "blownengine", "BLOWNENGINE",     4, -1 },   // records 9..12, {8, 0x10} (#513)
+	// The bank's records 3..8, 14..22 and 9..12.
+	{ "colstream",   "CollisionStream", 6, -1 },
+	{ "thunder",     "THUNDERSTRM",     9, -1 },
+	{ "blownengine", "BLOWNENGINE",     4, -1 },
 };
 static bool s_nisOn;          // a stream was started on AUDIO_MUSIC_B
 static bool s_paused;
@@ -70,6 +70,7 @@ static float s_nisGain = 1.0f;
 
 static int recGroup(int rec) { return s_recGroup[rec]; }
 
+// The record's file name, less the extension.
 static void recName(int rec, char* out, size_t n)
 {
 	const int g = recGroup(rec);
@@ -85,8 +86,8 @@ static void recPath(int rec, char* out, size_t n)
 
 static uint32_t rd32(const uint8_t* p) { return p[0] | p[1] << 8 | p[2] << 16 | (uint32_t)p[3] << 24; }
 
-// The idx's groups and records (speech_build.py's load_index, less the .big
-// offsets the console has no use for).
+// Fills s_group and s_rec from the idx. The records' offsets into the .big are
+// skipped, as each recording is a file of its own here.
 static bool parseIndex(const uint8_t* d, size_t n)
 {
 	s_groups = s_records = 0;
@@ -126,9 +127,8 @@ bool speechInit(const char* dataDir)
 	for (int k = 0; k < NIS_STREAMS; k++) s_nis[k].have = -1;
 	s_groups = s_records = 0;
 	snprintf(s_dir, sizeof(s_dir), "%s/speech", dataDir ? dataDir : ".");
-	// The NIS streams' opens, at boot and not at the first crash: each is a
-	// lookup in a folder of ~880 files, and the first wild hit's frame paid
-	// for all six collision ones (#342).
+	// Look for the NIS streams now: each open searches a folder of some 880 files,
+	// too slow for the frame of the first crash.
 	nisProbe();
 
 	char path[600], msg[700];
@@ -152,8 +152,7 @@ bool speechInit(const char* dataDir)
 		dlog(msg);
 		return false;
 	}
-	// One open for the log, not 857: a card with the idx and none of the set
-	// still plays nothing, safely, line by line.
+	// Only the first file is checked; any other missing one is just silent.
 	recPath(0, path, sizeof(path));
 	f = fopen(path, "rb");
 	if (f)
@@ -178,17 +177,15 @@ bool speechAvailable(void)
 	return s_have;
 }
 
-// ---- the pick. iSPCH_Rand (SpeedPS.elf 0x802F1620) draws over the matching
-// samples and tries again (32 draws at most) while the draw is among the last
-// min(n/2, 10) picks of the same bank, which a 32-entry ring keeps
-// (iSPCH_FindRandInQueue / AddRandToQueue, 0x802F1488 / 0x802F1530). PORT:
-// EACrandom is not ported (any LCG serves), nor are SPCH's cycle bits
-// (iSPCH_SetCycleBits, a per-game window of samples) or its skip of a sample
-// already queued.
+// ---- the pick: random among the matching recordings, but not one of the bank's
+// last few, which a ring of recent picks keeps (iSPCH_Rand, Speed.elf 0x802F1620;
+// iSPCH_FindRandInQueue 0x802F1488, AddRandToQueue 0x802F1530).
+// PORT: the generator is a plain LCG, not EACrandom; SPCH's cycle bits (a per-game
+// window of samples) and its skip of a sample already queued are left out.
 #define SPEECH_RING 32
 static uint32_t s_seed = 0x2545F491u;
 static uint16_t s_ringVal[SPEECH_RING], s_ringBank[SPEECH_RING];
-static int      s_ringIndex;
+static int      s_ringIndex;   // the newest entry
 static bool     s_ringInit;
 
 static uint32_t eacRandom(void)
@@ -197,8 +194,10 @@ static uint32_t eacRandom(void)
 	return s_seed;
 }
 
+// A draw in 0..n-1.
 static uint32_t drawOf(int n) { return (eacRandom() >> 16) * (uint32_t)n >> 16; }
 
+// How many of the bank's picks ago `val` came up, within its last n; -1 if not.
 static int findRandInQueue(uint32_t val, int n, uint16_t bank)
 {
 	if (n > SPEECH_RING)
@@ -217,6 +216,7 @@ static int findRandInQueue(uint32_t val, int n, uint16_t bank)
 	return -1;
 }
 
+// Draws 0..n-1, trying again (32 draws at most) while the draw is a recent pick.
 static int speechRand(int n, uint16_t bank)
 {
 	if (!s_ringInit) {
@@ -252,8 +252,8 @@ static int speechRand(int n, uint16_t bank)
 
 // ---- playing
 
-// The line asked for last, logged once the streaming thread has opened it:
-// audioMusicPlay only asks (#342), so its length and its steps come later.
+// The last line asked for, for the log. It is only written once the streaming
+// thread has opened the file, as its length is not known before.
 static bool   s_startLog;
 static char   s_startWhat[64], s_startName[16];
 static double s_startAskMs;
@@ -275,12 +275,14 @@ static void startLogFlush(void)
 	dlog(msg);
 }
 
+// Starts a record on the speech slot, replacing what was there. The music is
+// ducked by the mixer (audio.h), not from here.
 static bool startRecord(int rec, const char* what)
 {
 	char path[600], name[16], msg[400];
 	recPath(rec, path, sizeof(path));
 	recName(rec, name, sizeof(name));
-	// A line asked for and replaced before it got going still gets its line.
+	// Log a line that is being replaced before it got going.
 	if (s_startLog && audioMusicStarting(AUDIO_MUSIC_SPEECH)) {
 		snprintf(msg, sizeof(msg), "speech: %s -- %s replaced before it started",
 			s_startWhat, s_startName);
@@ -288,14 +290,7 @@ static bool startRecord(int rec, const char* what)
 		s_startLog = false;
 	}
 	startLogFlush();
-	// Replace, not mix: a SpeechModule plays one stream at a time.
-	//
-	// Nothing is asked of the music here. The duck is the mixer's: audio.c
-	// watches this slot and holds both music buses down for as long as the
-	// line runs (audio.h, audioSetMusicDuckLevel). That is where retail keeps
-	// it too -- in the sound script and not in the speech code.
-	// The ask's cost on the frame that makes it: the open in a folder of 870
-	// files and the first blocks are the streaming thread's (#342).
+	// Only a request, so it costs this frame next to nothing; the time is logged.
 	const u64 t0 = svcGetSystemTick();
 	if (!audioMusicPlay(AUDIO_MUSIC_SPEECH, path, AUDIO_BUS_SPEECH, false)) {
 		s_current = -1;
@@ -313,9 +308,8 @@ static bool startRecord(int rec, const char* what)
 	return true;
 }
 
-// True while a line is on the slot; a finished one hands over to the next
-// queued call here, as SpeechStreamQueued's PlayStream does. A line still
-// being opened is on the slot (audioMusicIsPlaying).
+// True while a line is on the slot, or still being opened. When one has finished,
+// this starts the next in the queue (retail's SpeechStreamQueued).
 static bool slotBusy(void)
 {
 	startLogFlush();
@@ -333,13 +327,14 @@ static bool slotBusy(void)
 	return false;
 }
 
+// The bit number of a one-hot flag, -1 if it is not one.
 static int bitOf(uint32_t v)
 {
 	return v && !(v & (v - 1)) ? __builtin_ctz(v) : -1;
 }
 
-// The SPCH half of a parser call: the records whose parameters match, one of
-// them picked, and played (or queued).
+// Finds the records whose parameters all match, picks one, and plays or queues
+// it. `what` names the call in the log.
 static bool csisPlay(const uint32_t* v, int n, bool purge, const char* what)
 {
 	if (!s_have || n < 1 || n > SPEECH_PARMS_MAX)
@@ -391,16 +386,15 @@ static bool csisPlay(const uint32_t* v, int n, bool purge, const char* what)
 	return startRecord(rec, what);
 }
 
+// Calls csisPlay with the parameters listed, and returns its result.
 #define CSIS(what, purge, ...) do { \
 		const uint32_t v_[] = { __VA_ARGS__ }; \
 		return csisPlay(v_, (int)(sizeof(v_) / sizeof(v_[0])), purge, what); \
 	} while (0)
 
-// The parser calls (0x8008CB30..0x8008CFFC). Their first parameter is the
-// DX_Mode the SpeechCmd call operator passes: 1 for Career, Mag and DVD (which
-// are Career calls with CR_Event 0x200 and 0x400), 8 for Outrun, 4 for Timed,
-// 2 for the frontend (FE_Mode 1 for a screen, 0x20 for the dyno shop), 0x10
-// for IntroEvent and 0x20 for IntroArea.
+// The parser calls. The first parameter is the DX_Mode: 1 Career (Mag and DVD are
+// Career calls with CR_Event 0x200 and 0x400), 2 the frontend (then FE_Mode: 1 a
+// screen, 0x20 the dyno shop), 4 Timed, 8 Outrun, 0x10 IntroEvent, 0x20 IntroArea.
 bool speechPlayCareerID(uint32_t crEvent, uint32_t charId, bool purge)
 {
 	char what[64];
@@ -470,10 +464,9 @@ bool speechPlayIntroEvent(uint32_t locations, uint32_t charId, bool purge)
 	CSIS(what, purge, 0x10, locations, charId);
 }
 
-// The prologue's four: CareerSpeech::Stage0Intro .. Stage0Carlot
-// (0x8018A8B4..0x8018A960), each SpeechCmdCareer(CR_Event, 0x20) through
-// DoSpeechCall(cmd, 0). PORT: a replace (speech.h) -- stage0.c's script waits
-// for each line to end before the next, so nothing is cut off in practice.
+// The prologue's four lines (CareerSpeech::Stage0Intro .. Stage0Carlot,
+// 0x8018A8B4..0x8018A960). PORT: they replace the line playing where retail's
+// would wait; stage0.c lets each end before the next, so nothing is cut off.
 bool speechPlay(SpeechLine line)
 {
 	static const uint32_t kEvent[SPEECH_LINE_COUNT] = { 0x8000, 0x800, 0x2, 0x10000000 };
@@ -490,8 +483,7 @@ void speechPurge(void)
 void speechStop(void)
 {
 	s_queued = 0;
-	// A line that started gets its line; one called off while still being
-	// opened goes unlogged, as it never played.
+	// A line that did start still gets logged.
 	startLogFlush();
 	s_startLog = false;
 	if (s_current >= 0)
@@ -516,6 +508,7 @@ float speechDuration(void)
 
 // ------------------------------------------------------------ the NIS module
 
+// Finds which alternates of each stream are on the card.
 static void nisProbe(void)
 {
 	const u64 t0 = svcGetSystemTick();
@@ -542,9 +535,8 @@ static void nisProbe(void)
 	dlog(msg);
 }
 
-// PlayStream on the module's slot (AUDIO_MUSIC_B). The mix map's level
-// carries the master and speech sliders (its own bus applies neither);
-// without the map, the speech bus does.
+// Plays a file on the NIS slot. The mix map's level already carries the master and
+// speech sliders, so its bus applies neither; without the map, the speech bus does.
 static bool nisPlayPath(const char* path)
 {
 	if (!audioMusicPlay(AUDIO_MUSIC_B, path, s_nisMap ? AUDIO_BUS_MIXMAP : AUDIO_BUS_SPEECH, false))
@@ -556,8 +548,7 @@ static bool nisPlayPath(const char* path)
 	return true;
 }
 
-// QueStream's callback's PlayStream: one of stream `k`'s alternates, picked
-// with `rng`, on the module's slot.
+// Plays one of stream `k`'s alternates, picked with `rng`.
 static bool nisPlay(int k, uint32_t* rng)
 {
 	NisStream* n = &s_nis[k];
@@ -565,7 +556,7 @@ static bool nisPlay(int k, uint32_t* rng)
 		return false;
 	if (n->have < 0)
 		nisProbe();
-	// QueStream's DonePlaying: the module's stream goes first.
+	// The new stream replaces the old, even when it turns out to have no file.
 	speechNisStop();
 	if (n->have == 0)
 		return false;
@@ -583,7 +574,7 @@ static bool nisPlay(int k, uint32_t* rng)
 	if (!nisPlayPath(path))
 		return false;
 	char msg[160];
-	// Asked for, not yet opened (audioMusicPlay, #342), so no length yet.
+	// Not opened yet, so there is no length to log.
 	snprintf(msg, sizeof(msg), "speech: %s -- %s%d asked for", n->name, n->stem, pick);
 	dlog(msg);
 	return true;
@@ -593,7 +584,7 @@ bool speechNisScene(const char* stem)
 {
 	if (s_dir[0] == '\0')
 		return false;
-	// QueStream's DonePlaying: the module's stream goes first.
+	// The new stream replaces the old, even when it turns out to have no file.
 	speechNisStop();
 	char path[600], msg[700];
 	snprintf(path, sizeof(path), "%s/%s.dspm", s_dir, stem);
@@ -618,9 +609,7 @@ bool speechCollisionStream(uint32_t* rng)
 
 bool speechThunderStream(int variant, uint32_t* rng)
 {
-	// SoundFX_Select {4, variant}: the bank has variant 1's alone (records
-	// 14..22, parameters (2, 0)); variant 2's (2, 1) is not in the retail
-	// data, so the heavy rain's ask finds nothing and is silent.
+	// Only variant 1 is in the retail bank (speech.h).
 	if (variant != 1) {
 		char msg[96];
 		snprintf(msg, sizeof(msg), "speech: THUNDERSTRM variant %d -- no such sound in the bank", variant);
@@ -666,7 +655,7 @@ void speechUpdate(bool paused, int32_t nisQ15)
 	s_nisGain = s_nisMap ? (float)(nisQ15 > 0x7fff ? 0x7fff : nisQ15) / 32767.0f : 1.0f;
 	if (speechNisPlaying())
 		audioMusicSetGain(AUDIO_MUSIC_B, s_nisGain);
-	// A finished line hands over to the next queued call.
+	// Starts the next queued line when one has finished.
 	if (!paused)
 		slotBusy();
 }

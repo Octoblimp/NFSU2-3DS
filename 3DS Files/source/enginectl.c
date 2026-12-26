@@ -1,4 +1,12 @@
-// The player car's engine sound controllers. See enginectl.h.
+// The engine sound's controllers, the player's and the opponents'. See enginectl.h.
+//
+// Each controller has a state struct and an UpdateParams; they run in this order:
+//   Physics (or AIPhysics)  the car's revs, throttle and gear
+//   Shifting                a gear change's dip and recovery
+//   AccelTrans              the surge of a stab of throttle
+//   Engine                  puts those together: revs, torque, level, limiter
+//   HybridMotor             splits the level between the AEMS graph and the Ginsu
+// Revs are mostly on the "sound's scale": 1000 at idle, 10000 at the limiter.
 #define ENGINE_TABLES_TYPES_ONLY
 #include "enginectl.h"
 #include "rev_patterns.h"
@@ -14,6 +22,7 @@
 #include <stdio.h>
 #include <string.h>
 
+// printf to the debug log, tagged ENGCTL.
 static void engLog(const char* fmt, ...)
 {
 	char b[256];
@@ -36,8 +45,8 @@ static float clampf(float v, float lo, float hi)
 
 // ---------------------------------------------------------------- helpers
 
-// smooth<int|float> (0x80302E50 .. 0x80302EC8): `a` moved toward `b` by at
-// most `up` (rising) or `down` (falling).
+// Moves `a` toward `b` by at most `up` or `down` a call (smooth<int|float>
+// 0x80302E50 .. 0x80302EC8). The versions with one step use it both ways.
 static float smooth4f(float a, float b, float up, float down)
 {
 	if (a + up < b) return a + up;
@@ -55,8 +64,8 @@ static int32_t smooth4i(int32_t a, int32_t b, int32_t up, int32_t down)
 static int32_t smoothi(int32_t a, int32_t b, int32_t s) { return smooth4i(a, b, s, s); }
 
 
-// RedLineDelayPerGear, a Slope(1, 5, 1, 5) (Regenerate 0x800854E0): the gear
-// held to 1..5.
+// How much longer the limiter's fades take in this gear: x1 in the first up to x5
+// (RedLineDelayPerGear).
 static float redLineDelayPerGear(float gear)
 {
 	const float out0 = 1.0f, out1 = 5.0f, in0 = 1.0f, in1 = 5.0f;
@@ -64,7 +73,8 @@ static float redLineDelayPerGear(float gear)
 	return f * (out1 - out0) + out0;
 }
 
-// Graph::GetValue (0x801A5214): straight lines through `n` points.
+// The value at x of straight lines through `n` points, flat past either end
+// (Graph::GetValue 0x801A5214).
 static float graphValue(const float (*p)[2], int n, float x)
 {
 	if (n > 1) {
@@ -82,7 +92,7 @@ static float graphValue(const float (*p)[2], int n, float x)
 	return p[0][1];
 }
 
-// bSin(unsigned short) (0x80059238): a turn in 65536 steps, by its polynomial.
+// Sine of an angle in 1/65536 turns, by retail's polynomial (bSin 0x80059238).
 static float bSin(uint16_t u)
 {
 	float x = (float)u * 9.5873799e-05f;   // 2 pi / 65536
@@ -102,7 +112,7 @@ static float bSin(uint16_t u)
 
 // ---------------------------------------------------------------- state
 
-// CSTATE_Base: the player car's (EAXCar), or an opponent's (EAXAITunerCar).
+// What the controllers share about the car (CSTATE_Base).
 typedef struct {
 	float physTrq;    // +0x44 Physics' throttle, at most 30 a frame
 	float sndRpm;     // +0x48 the revs on the sound's scale, 1000 idle .. 10000 limiter
@@ -119,8 +129,7 @@ typedef struct {
 	int   pov;        // +0xA4
 } CarSnd;
 
-// SFXCTL_Physics (0x60010000): the car's throttle, revs and gear in the
-// sound's terms.
+// Physics: the car's throttle, revs and gear in the sound's terms.
 typedef struct {
 	float   sndRpm;    // +0x70
 	float   redFrac;   // +0x74 the redline on the sound's scale (nothing here reads it)
@@ -134,13 +143,11 @@ typedef struct {
 	int     thrOn;     // +0xBC
 	int     gear;      // +0xC8 GetCurGear
 	int     gearLast;  // +0xCC GetLastGear
-	// +0xD8: a shop, end or intro NIS is playing (#520: main.c's EngineCtlIn
-	// .nis, the shop and dyno scenes). UpdateNIS then plays the scene's revs.
-	int     nis;
-	// UpdateNIS (0x800921FC): +0xD4 the CAR_AUDIO_REV ticks left, +0xDC its
-	// state (1 easing down, 2 a rev, 3 a pattern), +0xE0 the tick within the
-	// pattern's step (0..3), +0xE4 the steps left, +0xE8 the step, +0xEC the
-	// revs and +0xF0 the throttle it plays.
+	int     nis;       // +0xD8: a shop, end or intro NIS is playing
+	// The revs a NIS plays instead of the car's (UpdateNIS). A tick is 1/30 s:
+	// +0xD4 the CAR_AUDIO_REV ticks left, +0xDC its state (1 easing down, 2 a rev,
+	// 3 a pattern), +0xE0 the tick within the pattern's step (0..3), +0xE4 the steps
+	// left, +0xE8 the step, +0xEC the revs and +0xF0 the throttle now playing.
 	int     nisRevLeft;
 	int     nisState;
 	int     nisTick;
@@ -148,17 +155,17 @@ typedef struct {
 	const RevStep* nisStep;
 	float   nisRpm;
 	float   nisThr;
-	// EAXCar's inbox, SFXMessage 7 (CAR_AUDIO_PATTERN: +0xBC, +0xC0, +0xC4)
-	// and 8 (CAR_AUDIO_REV: +0xB0, +0xB4, +0xB8).
+	// Cues waiting for the next tick: a CAR_AUDIO_PATTERN and its id, a CAR_AUDIO_REV
+	// and its length and strength.
 	int     patPending, patId;
 	int     revPending;
 	float   revTicks, revAmt;
-	// Port: UpdateNIS ran once a 30 Hz tick (the patterns are timed to the
-	// scenes' 30 Hz frames); the time not yet ticked.
+	// PORT: time not yet ticked. The patterns are timed to 30 Hz frames.
 	float   nisAcc;
 } PhysCtl;
 
-// SFXCTL_Shifting (0x60010030): a gear change's dip and recovery.
+// Shifting: a gear change's dip and recovery. Up: 1 the revs drop, 2 they are caught, 3
+// they wobble out. Down: 4 the revs drop, 5 blip up, 6 fall, 7 settle on the car's.
 typedef struct {
 	const ShiftPattern* pat;  // +0x7C
 	int   level;      // +0x64 CSTATE +0xA0
@@ -173,90 +180,90 @@ typedef struct {
 	int   trqMs;      // +0x94
 	int   rpmAmp;     // +0x98 revs
 	int   rpmMs;      // +0x9C
-	int   holding;    // +0xA0
-	int   wasUp;      // +0xA4
-	float holdUntil;  // +0xA8
-	float began;      // +0xAC
+	int   holding;    // +0xA0 the post-shift hold is running
+	int   wasUp;      // +0xA4 the last shift was an up-shift
+	float holdUntil;  // +0xA8 when the hold ends
+	float began;      // +0xAC when the shift began
 	float rpmFrom;    // +0xB0 Engine's revs the frame before the shift
 	InterpLine trq;   // +0xB4 GetShiftingTRQ
 	InterpLine rpm;   // +0xD0 GetShiftingRPM
 	InterpLine vol;   // +0xEC GetShiftingVOL
-	int   oddLevel;   // +0x108
-	InterpLine fxRpm; // +0x10C
-	InterpLine fxVol; // +0x128
-	int   fxOn;       // +0x144
-	InterpLine drop;  // +0x148
+	int   oddLevel;   // +0x108 always 0 here, see ctxSetup
+	InterpLine fxRpm; // +0x10C the post-shift wobble's size, revs
+	InterpLine fxVol; // +0x128 ... and volume
+	int   fxOn;       // +0x144 the wobble is running
+	InterpLine drop;  // +0x148 the revs an up-shift's needle shows, falling smoothly
 } ShiftCtl;
 
-// UP_SHIFTING_TRQ_ATTACH_INITIAL_PERCENT and UP_SHIFTING_TRQ_ATTACK_TIME, by
-// gear from first: 1.0 and 0 ms throughout.
+// How an up-shift's torque comes back, by gear from first: where it starts, as a
+// fraction, and over how many ms (UP_SHIFTING_TRQ_ATTACH_INITIAL_PERCENT,
+// UP_SHIFTING_TRQ_ATTACK_TIME). Retail's values make it instant.
 static const float kUpShiftTrqInitial[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
 static const int   kUpShiftTrqAttack[4]  = { 0, 0, 0, 0 };
 
-// SFXCTL_AccelTrans (0x60010040): a stab of throttle, or pulling away.
+// AccelTrans: the engine's surge at a stab of throttle, or when pulling away.
 typedef struct {
-	InterpLine rpm;   // +0x74
-	InterpLine vol;   // +0x90
-	InterpLine trq;   // +0xAC
+	InterpLine rpm;   // +0x74 the revs it plays
+	InterpLine vol;   // +0x90 its level (atBegin and atBeginIdle)
+	InterpLine trq;   // +0xAC the torque it plays
 	int   state;      // +0xC8 0 none, 1 BeginAccelTrans, 2 BeginAccelTrans_Idle, 3 its settle, 4 let go
-	float began;      // +0xCC
-	int   on;         // +0xD0 CSTATE +0x4C
+	float began;      // +0xCC when it began
+	int   on;         // +0xD0 the throttle is on (CSTATE +0x4C)
 	int   wasOn;      // +0xD4 ... last frame
-	const AccelFromIdle* afi;  // +0xD8 g_SND_ACCELFROMIDLE[ENG +0x18]
-	int   engOffSweet;  // +0xDC 1 the frame a high-revving lift calls for it
+	const AccelFromIdle* afi;  // +0xD8 the engine's pull-away tuning
+	int   engOffSweet;  // +0xDC 1 the frame the throttle lifts at high revs
 } AccelCtl;
 
-// SFXCTL_Engine (0x60010050): the revs, torque and level the engine plays.
+// Engine: the revs, torque and level the engine plays.
 typedef struct {
 	Average trqAvg;    // +0x8C Average(3)
 	Average rpmAvg;    // +0xB4 Average(2)
-	int32_t vol;       // +0xDC
-	int     redlining; // +0xE0
+	int32_t vol;       // +0xDC the level, Q15
+	int     redlining; // +0xE0 on the limiter
 	InterpLine redVol; // +0xE4 the redline sample's level
 	InterpLine engVol; // +0x100 the engine's level while on the limiter
 	int     wobbleUp;  // +0x11C the redline wobble climbing to 200
-	float   wobble;    // +0x120
+	float   wobble;    // +0x120 revs taken off while on the limiter, 0..200
 	float   rpm;       // +0x124 GetEngRPM
-	float   rpmLast;   // +0x128
+	float   rpmLast;   // +0x128 last frame's
 	float   torque;    // +0x12C GetEngTorque
 	int32_t f130;      // +0x130
-	int32_t lowpass;   // +0x134
-	int     clutch;    // +0x138
-	float   lfoVol;    // +0x13C
+	int32_t lowpass;   // +0x134 the cutoff the camera's distance allows, Hz
+	int     clutch;    // +0x138 the revs fall slowly, see engShouldClutch
+	float   lfoVol;    // +0x13C the shift wobble's current offsets ...
 	float   lfoRpm;    // +0x140
 	float   lfoTrq;    // +0x144
-	uint16_t phRpm;    // +0x148
+	uint16_t phRpm;    // +0x148 ... and their phases, a turn in 65536
 	uint16_t phTrq;    // +0x14A
 	uint16_t phVol;    // +0x14C
 	int     compress;  // +0x150 start a compression burst
-	PathLine comp;     // +0x154
+	PathLine comp;     // +0x154 the burst's revs
 } EngCtl;
 
-// SFXCTL_HybridMotor (0x60010060): the AEMS / Ginsu balance.
+// HybridMotor: how the engine is split between the AEMS graph and the Ginsu.
 typedef struct {
-	float   quietSince;  // +0x78
-	int32_t aemsVol;     // +0x7C
+	float   quietSince;  // +0x78 since when the car has been cruising steadily
+	int32_t aemsVol;     // +0x7C the levels, as in EngineCtlMix
 	int32_t ginVol;      // +0x80
 	int32_t decelVol;    // +0x84
-	float   graph[5][2]; // +0x90, the Graph at +0x88
+	float   graph[5][2]; // +0x90 the decel recording's weight over the Ginsu RPM
 	int32_t redVol;      // +0xB8
 	float   lowpass;     // +0xBC
-	int16_t compressIn;  // +0xC4
-	Average dRpm;        // +0xC8 Average(4)
-	float   dSnd;        // +0xF0
-	float   dEng;        // +0xF4
-	float   sndLast;     // +0xF8
-	float   ginRpm;      // +0xFC
-	float   ginLvl;      // +0x100
+	int16_t compressIn;  // +0xC4 frames to the next compression burst
+	Average dRpm;        // +0xC8 Average(4) of the revs' change a frame
+	float   dSnd;        // +0xF0 the change of the car's revs
+	float   dEng;        // +0xF4 the change of Engine's revs
+	float   sndLast;     // +0xF8 last frame's sndRpm
+	float   ginRpm;      // +0xFC the RPM the Ginsu plays
+	float   ginLvl;      // +0x100 the split before the volumes, 0..1
 	float   aemsLvl;     // +0x104
-	float   f1;          // +0x108
-	float   f2;          // +0x10C
+	float   f1;          // +0x108 how fast the revs change, 0..1
+	float   f2;          // +0x10C ... on the decel recording's scale
 } HybridCtl;
 
-// SndAITrigger (ctor 0x8008D0C8, Update 0x8008D1F8): a value's average held
-// past one threshold, `beginTime` seconds between the two or at once past
-// `begin`, turns it on; back past `end` for `endTime`, off. `sign` -1 watches
-// for a fall instead of a rise.
+// A switch with hysteresis on a value's average. Past `begin` it turns on at once,
+// between `end` and `begin` after `beginTime` seconds; back past `end` for `endTime` it
+// turns off. A `sign` of -1 watches for a fall instead of a rise (SndAITrigger).
 typedef struct {
 	float   end;        // [0]
 	float   begin;      // [1]
@@ -270,45 +277,44 @@ typedef struct {
 	float   last;       // [0x12] the average, this frame
 } AITrigger;
 
-// SFXCTL_AIPhysics (0x60020000; ctor 0x80094EC4, InitCTL 0x80094FC8): an
-// opponent's revs, throttle and gear made up from how it moves -- the AI car
-// has no engine model the sound can read -- with SndAIStateManager (+0xFC,
-// Update 0x8008D5B4) sorting the car into idling, stopped, accelerating or
-// slowing down, straight or turning.
+// AIPhysics: makes up an opponent's revs, throttle and gear from how it moves. A state
+// machine (SndAIStateManager, "SM" below) sorts the car into idling, stopped,
+// accelerating or slowing down, straight or turning.
 typedef struct {
 	AITrigger steerP;     // SM +0x04: the steering, degrees, one way
 	AITrigger steerN;     // SM +0x50 ... the other (its record negated)
 	AITrigger accel;      // SM +0x9C: the speed gained a physics step
 	AITrigger decel;      // SM +0xE8 ... lost
 	AITrigger thr;        // SM +0x134: the throttle off (nothing reads it)
-	int   state;          // SM +0x184: SND_AI_STATE, 0 init .. 6 slowing, turning left
+	int   state;          // SM +0x184: 0 init, 1 idle, 2 stopped, 3 accelerating, 4 slowing,
+	                      // 5 and 6 slowing in a turn, one way or the other
 	int   prev;           // SM +0x188
 	int   switched;       // SM +0x18C: 1 the frame the state changes
 	float since;          // SM +0x190: when it did
 	int   cornering;      // +0x294: state 5 or 6
-	float steerScale;     // +0x298: the revs' climb, by how hard the car accelerates
+	float steerScale;     // +0x298: scales the revs' climb by how hard the car accelerates
 	float rnd;            // +0x29C: a shift's random revs, 0..700
 	uint16_t lfo;         // +0x2A0: the low gears' wobble phase
 	float lfoOut;         // +0x2A4 (nothing reads it)
-	int   upCount;        // +0x2A8
+	int   upCount;        // +0x2A8 (nothing reads these two)
 	int   downCount;      // +0x2AC
 	float dRpm;           // +0x2B4: GenDeltaRPM, this frame's step toward the target revs
 	// The race's kind, which picks the revs' climb and the gears' spacing:
-	bool  drift;          // DAT_803FCA84 || g_tweakIsDriftRace
-	bool  shortTrack;     // DAT_803FCA98 || g_tweakIsShortTrackRace: Street X
+	bool  drift;
+	bool  shortTrack;     // Street X
 } AIPhysCtl;
 
-// One car's controllers: the PlayerCar state's, or an AICar copy's.
+// One car's controllers.
 typedef struct {
 	bool      on;
-	bool      ai;       // an AICar state (type 2), not the PlayerCar (type 1)
-	int       copy;     // ... its copy, the opponent's slot
-	uint32_t* rng;      // bRandom's state (main.c g_bRandom)
-	uint32_t  rngOwn;   // ... or, without one, a private one (port guard)
-	// SFXCTL base +0x5C: the time a controller has run. A state's controllers
-	// are made and updated together, so one clock stands for each one's own.
+	bool      ai;       // an opponent, not the player
+	int       copy;     // ... its slot
+	uint32_t* rng;      // the game's random state (main.c g_bRandom)
+	uint32_t  rngOwn;   // PORT: a private one, used if the caller gives none
+	// The time the controllers have run, s. Retail keeps one per controller; they
+	// start and update together, so one does for all.
 	float     t;
-	// The car, as the controllers read it off the state's Car (+0x44, +0x30).
+	// The car this frame. For an opponent only the fields enginectlAiUpdate sets.
 	EngineCtlIn car;
 	CarSnd    cs;
 	PhysCtl   phys;
@@ -318,16 +324,15 @@ typedef struct {
 	HybridCtl hy;
 	AIPhysCtl aip;
 	EngineCtlMix mix;
-	float     reportIn;
+	float     reportIn; // debug: seconds to the next report
 } Ctx;
 
 static Ctx  s_player;
 static Ctx  s_ai[ENGINECTL_AI_MAX];
-static Ctx* C = &s_player;   // the car whose controllers are running
+static Ctx* C = &s_player;   // the car being updated; every function below works on it
 
-// An object's outputs in the mix map, or (port guard) a sink when the map
-// does not have it. `id` is the PlayerCar state's; an opponent's controllers
-// read and write their own copy's in the AICar state.
+// The current car's outputs for mix map object `id` (an opponent's go to its own copy).
+// PORT: a scratch array when the map does not have the object.
 static int32_t* outOf(uint32_t id)
 {
 	static int32_t sink[16];
@@ -336,7 +341,7 @@ static int32_t* outOf(uint32_t id)
 	return o ? o : sink;
 }
 
-// bRandom(int) and bRandom(float) (0x80059184).
+// Random numbers below n or f, from the game's shared state (bRandom 0x80059184).
 static int randI(int n)
 {
 	return (int)rideinfo_random(C->rng, (uint32_t)n);
@@ -348,12 +353,12 @@ static float randF(float f)
 
 // ---------------------------------------------------------------- Physics
 
-// UpdateNIS (0x800921FC): while a NIS plays, the revs and throttle are the
-// scene's -- a CAR_AUDIO_PATTERN (SFXMessage 7) plays its table step by step,
-// four ticks a step, eased between steps (Slope 0..4); a CAR_AUDIO_REV
-// (SFXMessage 8) climbs 9 x its amount and 15 % throttle a tick for its
-// count + 1 ticks; otherwise both ease down, 500 revs and 15 % a tick, to
-// idle (1000) and 0. The pattern's scale (EAXCar +0xC4) nothing reads.
+// While a NIS plays, the revs and throttle are the scene's, not the car's (UpdateNIS
+// 0x800921FC). A pattern plays its table step by step, four ticks a step, eased between
+// steps. A rev climbs 9 x its amount in revs and 15 % throttle a tick. Otherwise both
+// ease down to idle, 500 revs and 15 % a tick.
+//
+// This one sets the revs and throttle for the pattern's current tick.
 static void physNisStepValues(PhysCtl* p)
 {
 	const RevStep* s = p->nisStep;
@@ -362,6 +367,7 @@ static void physNisStepValues(PhysCtl* p)
 	p->nisThr = (float)s[0].thr + ((float)s[1].thr - (float)s[0].thr) * k;
 }
 
+// One 30 Hz tick: takes any waiting cue, then moves the revs on.
 static void physNisTick(PhysCtl* p)
 {
 	if (p->nisState == 1 && p->revPending) {
@@ -409,6 +415,7 @@ static void physNisTick(PhysCtl* p)
 	if (p->nisRpm > 10000.0f) p->nisRpm = 10000.0f;
 }
 
+// The NIS version of physicsUpdateParams: runs the ticks due and publishes the revs.
 static void physicsUpdateNis(float dt)
 {
 	PhysCtl* p = &C->phys;
@@ -425,11 +432,10 @@ static void physicsUpdateNis(float dt)
 	C->cs.thrPct = p->thr;
 }
 
-// UpdateParams (0x8009469C).
+// Reads the car's throttle, revs and gear, puts them on the sound's scale and shares
+// them with the other controllers (UpdateParams 0x8009469C).
 static void physicsUpdateParams(float dt)
 {
-	// IsPlayingShopNIS || IsPlayingEndNIS || IsPlayingIntroNIS (but for its
-	// +0xD0 game-state case) || a pending NIS count.
 	C->phys.nis = C->car.nis;
 	if (C->phys.nis) {
 		physicsUpdateNis(dt);
@@ -443,14 +449,14 @@ static void physicsUpdateParams(float dt)
 	C->phys.thr = C->car.throttle * 100.0f;
 	avgRecord(&C->phys.dThr, C->phys.thr - last);
 	avgRecalc(&C->phys.dThr);
-	// +0xC0 / +0xC4 keep CSTATE +0x34 (a time) at each change; nothing reads them.
+	// +0xC0 / +0xC4 keep the time of each change; nothing reads them.
 	if (C->phys.thr <= 30.0f) {
 		if (C->phys.thrOn) C->phys.thrOn = 0;
 	} else if (!C->phys.thrOn) {
 		C->phys.thrOn = 1;
 	}
 	C->phys.trq = smoothf(C->phys.trq, C->phys.thr, 30.0f);
-	// TestRPM (0x8046E318) is 100, which means the car's own revs.
+	// (Retail's TestRPM tweak, at 100, means the car's own revs.)
 	C->phys.sndRpm = (C->car.rpm - C->phys.idle) / (C->phys.limiter - C->phys.idle) * 9000.0f + 1000.0f;
 	C->cs.physTrq = C->phys.trq;
 	C->cs.sndRpm = C->phys.sndRpm;
@@ -460,7 +466,9 @@ static void physicsUpdateParams(float dt)
 	// Not ported: the blown-engine speech line (IsEngineBlown).
 }
 
-// UpdateMixerOutputs (0x80094AB4).
+// Writes the mix map outputs: [0..3] the speed against four marks, [4] how low the revs
+// are, [5] airborne, [6] how far outside the car the view is, [7] / [8] the crash
+// cameras (UpdateMixerOutputs 0x80094AB4).
 static void physicsMixerOutputs(int32_t* o)
 {
 	static const float kMph[4] = { 30.0f, 60.0f, 100.0f, 140.0f };
@@ -477,23 +485,23 @@ static void physicsMixerOutputs(int32_t* o)
 	default: outside = 0; break;
 	}
 	o[6] = smoothi(o[6], outside, 0x3fff);
-	// The player in zone 6 or 7 (Car +0x18's Player +0x58), the crash or the
-	// jump camera: 8 under a CubicCameraMover (its +8 == 1, the fallback when
-	// no trackside camera could be placed), 7 under the trackside one.
+	// In zone 6 or 7 the crash or jump camera is up: 8 for a CubicCameraMover (the
+	// fallback when no trackside camera could be placed), 7 for the trackside one.
 	o[7] = 0;
 	o[8] = 0;
 	if (C->car.zone == 6 || C->car.zone == 7) {
 		if (C->car.cubicCam) o[8] = 1;
 		else o[7] = 1;
 	}
-	// Port stand-in: output 9 eases toward the player's place in a race of more
-	// than one car; free roam's 0 until races feed the mix.
+	// PORT: retail eases output 9 toward the player's place in a race of more than one
+	// car. The port leaves it at free roam's 0.
 	o[9] = 0;
 }
 
 // ---------------------------------------------------------------- Shifting
 
-// CleanUpShiftFX (0x80090D84), with PostShiftFX_End (0x80090C60).
+// Ends a shift and any wobble after it (CleanUpShiftFX 0x80090D84, PostShiftFX_End
+// 0x80090C60).
 static void shiftCleanUp(void)
 {
 	C->shift.rpmMs = 0;
@@ -505,8 +513,8 @@ static void shiftCleanUp(void)
 	C->shift.state = 0;
 }
 
-// PostShiftFX_Init (0x80090C84): the wobble after an up-shift into second,
-// third or fourth, smaller the higher the gear.
+// Starts the wobble that follows an up-shift into second, third or fourth, with less
+// rev swing the higher the gear (PostShiftFX_Init 0x80090C84).
 static void shiftFxInit(void)
 {
 	const ShiftPattern* p = C->shift.pat;
@@ -520,7 +528,8 @@ static void shiftFxInit(void)
 	lineInit(&C->shift.fxVol, (float)SHIFT_I(p, 0x24), 0.0f, SHIFT_I(p, 0x2C), 0);
 }
 
-// PostShiftFX_Update (0x80090BAC).
+// Fades the wobble; engLfo plays it from the amplitudes set here (PostShiftFX_Update
+// 0x80090BAC).
 static void shiftFxUpdate(float dt)
 {
 	if (!C->shift.fxOn) return;
@@ -536,7 +545,7 @@ static void shiftFxUpdate(float dt)
 	}
 }
 
-// Both begins hand Engine its revs of the frame before.
+// A shift starts from Engine's revs of the frame before, so put those back.
 static void shiftSwapEngineRpm(void)
 {
 	C->shift.rpmFrom = C->eng.rpmLast;
@@ -545,7 +554,8 @@ static void shiftSwapEngineRpm(void)
 	C->eng.rpmLast = r;
 }
 
-// BeginUpShift (0x80090910).
+// Starts an up-shift: torque off, revs dropping by the pattern's amount. Nothing under
+// 3000 revs (BeginUpShift 0x80090910).
 static void shiftBeginUp(void)
 {
 	const ShiftPattern* p = C->shift.pat;
@@ -565,7 +575,7 @@ static void shiftBeginUp(void)
 	C->shift.wasUp = 1;
 }
 
-// BeginDownShift (0x80090A64): not into neutral.
+// Starts a down-shift, except into neutral (BeginDownShift 0x80090A64).
 static void shiftBeginDown(void)
 {
 	const ShiftPattern* p = C->shift.pat;
@@ -584,8 +594,9 @@ static void shiftBeginDown(void)
 	C->shift.holdUntil = C->t + SHIFT_F(p, 0x40);
 }
 
-// UpdateRPM (0x80090848) and UpdateTorque (0x800907A0): states 2, 3 and 7
-// chase the car; 1, 4, 5 and 6 run free.
+// Moves the shift's revs and torque along. The states that hand back to the car (2, 3
+// and 7) chase its values; the rest run to fixed ends (UpdateRPM 0x80090848,
+// UpdateTorque 0x800907A0).
 static void shiftUpdateLines(float dt)
 {
 	if (!C->shift.drop.done) lineTrack(&C->shift.drop, dt, C->phys.sndRpm);
@@ -601,7 +612,8 @@ static void shiftUpdateLines(float dt)
 	}
 }
 
-// UpdateGearShiftState (0x80090110).
+// Steps the shift through its states; see ShiftCtl. Each state sets up its lines and
+// waits for the revs' to finish (UpdateGearShiftState 0x80090110).
 static void shiftUpdateState(float dt)
 {
 	const ShiftPattern* p = C->shift.pat;
@@ -672,7 +684,8 @@ static void shiftUpdateState(float dt)
 	}
 }
 
-// UpdateParams (0x80090700).
+// Starts a shift when the gear changes and runs the one in progress
+// (UpdateParams 0x80090700).
 static void shiftUpdateParams(float dt)
 {
 	C->shift.upCaught = 0;
@@ -686,35 +699,38 @@ static void shiftUpdateParams(float dt)
 // ---------------------------------------------------------------- AccelTrans
 
 static float mph(void)
+// The car's speed in mph (EAXCar::GetVelocityMagnitudeMPH 0x8007FE68).
 {
-	return C->car.speed * 2.237f;   // EAXCar::GetVelocityMagnitudeMPH (0x8007FE68)
+	return C->car.speed * 2.237f;
 }
 
-// ShouldBeginAccelTrans_Idle (0x8009304C): pulling away in first, from idle.
+// True when the car pulls away in first, from idle (ShouldBeginAccelTrans_Idle
+// 0x8009304C).
 static bool atShouldBeginIdle(void)
 {
 	if (!(mph() <= 15.0f && 30.0f <= C->cs.thrPct - C->phys.thrLast && !C->phys.nis)) return false;
 	if (C->at.state != 0) return false;
-	// Port stand-in: DAT_803FCA54 != 8, a game mode the port has not identified
-	// (the race position test reads the same word), taken as true.
+	// PORT: retail also wants DAT_803FCA54 != 8, a game mode not yet identified; taken
+	// as true.
 	if (C->shift.state == 0 && C->cs.gear == 2)
 		return C->cs.sndRpm <= 1500.0f;
 	return false;
 }
 
-// ShouldBeginAccelTrans (0x80093140): a stab of throttle while moving.
+// True for a stab of throttle while moving, at most every 2 s
+// (ShouldBeginAccelTrans 0x80093140).
 static bool atShouldBegin(void)
 {
 	if (C->cs.thrPct - C->phys.thrLast < 30.0f || C->at.state != 0 || C->shift.state != 0) return false;
-	// The shift point is the car's own revs, the test the sound's (as retail).
+	// Compares the car's own revs with the sound's, a retail quirk.
 	if (C->car.upRpm - 250.0f < C->cs.sndRpm || C->cs.sndRpm < 3000.0f || C->t - C->at.began < 2.0f)
 		return false;
-	// DriverInfo +4 == 2 (an AI driver) passes in any gear; the player's car
-	// needs second or above.
+	// An AI driver passes in any gear; the player needs second or above.
 	return C->ai || C->cs.gear > 2;
 }
 
-// ShouldPlayEngOffSweet (0x80093264).
+// True when the throttle lifts at high revs in second or above
+// (ShouldPlayEngOffSweet 0x80093264).
 static bool atShouldEngOffSweet(void)
 {
 	if (C->at.state == 0 && C->shift.state == 0 && 6000.0f <= C->cs.sndRpm)
@@ -722,8 +738,8 @@ static bool atShouldEngOffSweet(void)
 	return false;
 }
 
-// BeginAccelTrans (0x80092E4C). (It also copies Env_ShiftAttack to the stack
-// and does nothing with it.)
+// Starts a stab's surge: the revs jump by 1000 and settle back (BeginAccelTrans
+// 0x80092E4C).
 static void atBegin(void)
 {
 	lineInit(&C->at.rpm, C->cs.sndRpm + 1000.0f, C->cs.sndRpm, 500, 6);
@@ -733,7 +749,7 @@ static void atBegin(void)
 	C->at.began = C->t;
 }
 
-// BeginAccelTrans_Idle (0x80092F90).
+// Starts a pull-away: the revs run ahead of the car's (BeginAccelTrans_Idle 0x80092F90).
 static void atBeginIdle(void)
 {
 	const AccelFromIdle* a = C->at.afi;
@@ -745,8 +761,8 @@ static void atBeginIdle(void)
 	lineInit(&C->at.trq, C->cs.physTrq, C->cs.physTrq, 10, 0);
 }
 
-// UpdateState (0x80092CC8), with UpdateRPM (0x80092BC8) and UpdateTRQ
-// (0x80092C4C).
+// Moves the surge along. Letting go of the throttle eases it back to the car's revs from
+// any state (UpdateState 0x80092CC8, UpdateRPM 0x80092BC8, UpdateTRQ 0x80092C4C).
 static void atUpdateState(float dt)
 {
 	const AccelFromIdle* a = C->at.afi;
@@ -777,7 +793,8 @@ static void atUpdateState(float dt)
 	}
 }
 
-// UpdateParams (0x80092AF4).
+// Starts a surge when the throttle comes on, and runs the one in progress
+// (UpdateParams 0x80092AF4).
 static void atUpdateParams(float dt)
 {
 	const int was = C->at.on;
@@ -797,8 +814,9 @@ static void atUpdateParams(float dt)
 
 // ---------------------------------------------------------------- Engine
 
-// ShouldTurnOnClutch (0x800920FC). Port stand-in: DriverInfo +0x8E0, a flag
-// the port has not identified, taken as 0.
+// True while the player's revs are low and no surge is on: they then fall gently, as with
+// the clutch in (ShouldTurnOnClutch 0x800920FC).
+// PORT: an unidentified flag it also tests, DriverInfo +0x8E0, is taken as 0.
 static int engShouldClutch(void)
 {
 	if (C->car.human && C->at.state == 0)
@@ -814,7 +832,8 @@ static uint16_t lfoStep(uint16_t ph, float dt, int periodMs)
 	return (uint16_t)u;
 }
 
-// UpdateEngineLFO_FX (0x80091DC4): Shifting's three wobbles.
+// Plays Shifting's wobble on the volume, torque and revs (UpdateEngineLFO_FX 0x80091DC4).
+// At rest the phases sit at 0x4097, just past a quarter turn.
 static void engLfo(float dt)
 {
 	int volAmp = 0, volMs = 0, trqAmp = 0, trqMs = 0, rpmAmp = 0, rpmMs = 0;
@@ -850,8 +869,8 @@ static void engLfo(float dt)
 	}
 }
 
-// UpdateCompression (0x800916D8): HybridMotor's trigger starts a burst, a
-// random rise and fall of the revs; output 1 marks the frame.
+// Compression burst: when HybridMotor asks, the revs rise and fall once by a random
+// amount. Output 1 marks the frame it starts (UpdateCompression 0x800916D8).
 static void engCompression(float dt, int32_t* o)
 {
 	o[1] = 0;
@@ -868,7 +887,9 @@ static void engCompression(float dt, int32_t* o)
 	}
 }
 
-// UpdateRPM (0x80091AC8).
+// Picks the revs to play: the shift's, else the surge's, else the car's own, plus the
+// wobbles. Also works out realRpm, the smoothed revs on the car's scale
+// (UpdateRPM 0x80091AC8).
 static void engUpdateRpm(void)
 {
 	float base;
@@ -899,7 +920,8 @@ static void engUpdateRpm(void)
 	C->cs.realRpm = (C->eng.rpmAvg.avg - 1000.0f) / 9000.0f * (C->phys.limiter - C->phys.idle) + C->phys.idle;
 }
 
-// UpdateTorque (0x80091CF4).
+// Picks the torque to play the same way, averaged over three frames unless a shift or a
+// surge sets it (UpdateTorque 0x80091CF4).
 static void engUpdateTorque(void)
 {
 	if (C->shift.state == 0) {
@@ -912,7 +934,7 @@ static void engUpdateTorque(void)
 	C->eng.torque = C->eng.trqAvg.avg + C->eng.lfoTrq;
 }
 
-// UpdateVolume (0x80091A10).
+// The engine's level: full, with the shift's dip and wobble (UpdateVolume 0x80091A10).
 static void engUpdateVolume(void)
 {
 	C->eng.vol = 0x7fff;
@@ -921,12 +943,12 @@ static void engUpdateVolume(void)
 	C->eng.vol += (int32_t)C->eng.lfoVol;
 }
 
-// UpdateFilterFX (0x80091500): the low-pass closes as the camera pulls away
-// (3DCarPos output 1, last frame's: the mix map runs after these).
+// Closes the low-pass filter as the camera pulls away. The distance is the car's 3D
+// position object's output 1, last frame's, as the mix map runs after this
+// (UpdateFilterFX 0x80091500).
 static void engFilterFx(void)
 {
-	// 90 instead for a human player in zone 6 or 7 (Car +0x18's Player +0x58):
-	// the far trackside camera does not close it as far.
+	// The crash cameras stand far off, so in their zones it closes much more slowly.
 	const float div = C->car.human && (C->car.zone == 6 || C->car.zone == 7) ? 90.0f : 22.0f;
 	const int32_t* pos = outOf(MIXMAP_CTL_3DCARPOS);
 	const float f = clampf(((float)pos[1] - 6.5f) / div, 0.0f, 1.0f);
@@ -934,9 +956,8 @@ static void engFilterFx(void)
 	C->eng.lowpass = clampi((int32_t)((float)q / 32767.0f * 23275.0f + 725.0f), 0, 0x7fff);
 }
 
-// UpdateRedlining (0x800917B8): on the limiter the engine dips and the redline
-// sample comes up. Not for state type 2: an opponent's engine never redlines,
-// and its two levels stay where InitCTL put them.
+// On the limiter the engine dips and the redline sample comes up. An opponent's engine
+// never redlines (UpdateRedlining 0x800917B8).
 static void engRedlining(float dt)
 {
 	if (C->ai) return;
@@ -960,8 +981,8 @@ static void engRedlining(float dt)
 	lineUpdate(&C->eng.redVol, dt);
 }
 
-// UpdateParams (0x800912D8). Not ported: its first part hands 3DCarPos the
-// car's position (the mix map takes it from the game), and UpdateNIS.
+// Runs the parts above in order (UpdateParams 0x800912D8). Retail also hands the car's
+// position to 3DCarPos here; in the port the mix map takes it from the game.
 static void engUpdateParams(float dt)
 {
 	int32_t* o = outOf(MIXMAP_CTL_ENGINE);
@@ -977,7 +998,8 @@ static void engUpdateParams(float dt)
 
 // ---------------------------------------------------------------- HybridMotor
 
-// UpdateDeltaRPM (0x80093734): the revs' change, averaged over four frames.
+// The revs' change per frame, averaged over four, taken from whichever revs are being
+// heard (UpdateDeltaRPM 0x80093734).
 static void hyUpdateDeltaRpm(void)
 {
 	C->hy.dSnd = C->cs.sndRpm - C->hy.sndLast;
@@ -1000,7 +1022,9 @@ static void hyUpdateDeltaRpm(void)
 	avgRecalc(&C->hy.dRpm);
 }
 
-// UpdateSingleMixEng (0x8009394C): one Ginsu.
+// The levels for an engine with one Ginsu recording. The faster the revs change, the
+// further the split moves from its base to its "on" values; off the throttle it takes
+// the "off" ones (UpdateSingleMixEng 0x8009394C).
 static void hySingleMix(void)
 {
 	const EngineData* e = C->cs.eng;
@@ -1051,8 +1075,8 @@ static void hySingleMix(void)
 	C->hy.redVol = (int32_t)((float)e->aemsVol * fv);
 }
 
-// UpdateDualMixEng (0x80093D98): an accel and a decel Ginsu, crossfaded by
-// torque.
+// The levels for an engine with an accel and a decel recording, crossfaded by torque
+// (UpdateDualMixEng 0x80093D98).
 static void hyDualMix(void)
 {
 	const EngineData* e = C->cs.eng;
@@ -1091,8 +1115,8 @@ static void hyDualMix(void)
 		C->hy.aemsLvl = aems;
 		C->hy.ginLvl = gin;
 	}
-	// The decel graph over the Ginsu RPM, opened up by torque; the levels keep
-	// the weighting into the next frame (as retail).
+	// Off the throttle, the graph over the Ginsu RPM decides how much of the recording is
+	// heard. The weighted levels carry over into the next frame, as in retail.
 	const float t = C->eng.torque / 100.0f;
 	const float w = graphValue(C->hy.graph, 5, C->hy.ginRpm) * (1.0f - t) + t;
 	C->hy.aemsLvl = C->hy.aemsLvl * w + (1.0f - w);
@@ -1106,7 +1130,8 @@ static void hyDualMix(void)
 	C->hy.redVol = (int32_t)((float)e->aemsVol * fv);
 }
 
-// UpdateParams (0x80093874), with UpdateVolumeRedlining (0x80094324).
+// Works out the Ginsu's RPM and the levels, with the limiter's dip on top
+// (UpdateParams 0x80093874, UpdateVolumeRedlining 0x80094324).
 static void hyUpdateParams(void)
 {
 	const EngineData* e = C->cs.eng;
@@ -1121,8 +1146,9 @@ static void hyUpdateParams(void)
 	C->hy.decelVol = (int32_t)((float)C->hy.decelVol * C->eng.engVol.cur);
 }
 
-// UpdateMixerOutputs (0x80094444): cruising steadily above 30 mph for three
-// seconds sets off Engine's compression bursts, a random 60..209 frames apart.
+// Sets off compression bursts, a random 60..209 frames apart, once the car has cruised
+// steadily above 30 mph for three seconds. Output 0 fades up meanwhile
+// (UpdateMixerOutputs 0x80094444).
 static void hyMixerOutputs(int32_t* o)
 {
 	bool trig = false;
@@ -1140,23 +1166,22 @@ static void hyMixerOutputs(int32_t* o)
 
 // ---------------------------------------------------------------- AIPhysics
 
-// SND_AI_RPM_Lengths_FINE, SND_AI_SHORT_TRACK_RPM_Lengths_FINE,
-// SND_AI_DRIFT_RPM_Lengths_FINE and SND_AI_DOWNSHIFT_RPMS by gear (GC
-// 0x803218D4.., SPEED2.EXE 0x788630, 0x78865C, 0x788688, 0x7886AC; the two
-// agree): how fast the revs climb, and where a gear gives way to the one below.
+// By gear: how fast the revs climb (normal, Street X and drift races), and the revs below
+// which a gear gives way to the one under it. Retail's SND_AI_*RPM_Lengths_FINE and
+// SND_AI_DOWNSHIFT_RPMS (GC 0x803218D4.., SPEED2.EXE 0x788630, 0x78865C, 0x788688,
+// 0x7886AC; the two agree).
 static const float kAiRpmFine[9]  = { 40.0f, 40.0f, 40.5f, 21.0f, 12.0f, 6.5f, 3.6f, 2.0f, 1.0f };
 static const float kAiRpmShort[9] = { 40.0f, 40.0f, 30.5f, 12.5f, 6.0f, 3.5f, 2.6f, 1.5f, 1.0f };
 static const float kAiRpmDrift[9] = { 40.0f, 40.0f, 40.5f, 21.0f, 12.0f, 7.5f, 3.6f, 2.0f, 1.0f };
 static const float kAiDownRpm[9]  = { 6000.0f, 6000.0f, 5700.0f, 6200.0f, 6650.0f, 7000.0f,
                                       7300.0f, 7400.0f, 7500.0f };
 
-// MIN_StateSustainTime (GC 0x80321898, SPEED2.EXE 0x788578): how long a
-// SND_AI_STATE holds before it may change.
+// How many seconds each state holds before it may change (MIN_StateSustainTime,
+// GC 0x80321898, SPEED2.EXE 0x788578).
 static const float kAiSustain[7] = { 1.0f, 1.0f, 1.0f, 1.0f, 0.5f, 0.5f, 0.5f };
 
-// TWK_SND_SteeringMonitor, AccelMonitor, DeccelMonitor and ThrottleMonitor
-// (GC 0x80321838, 0x80321850, 0x80321868, 0x80321880; SPEED2.EXE 0x788518 ..
-// 0x788560): the average's length, then end, begin, beginTime, endTime, sign.
+// The triggers' tuning: the average's length, then end, begin, beginTime, endTime, sign
+// (TWK_SND_SteeringMonitor and the rest, GC 0x80321838.., SPEED2.EXE 0x788518..).
 static const float kTwkSteer[6]    = { 15.0f, 1.0f, 3.0f, 0.5f, 0.5f, 1.0f };
 static const float kTwkAccel[6]    = { 3.0f, 0.0f, 1.0f, 0.4f, 0.5f, 1.0f };
 static const float kTwkDecel[6]    = { 3.0f, -0.1f, -1.0f, 0.1f, 0.5f, -1.0f };
@@ -1164,11 +1189,11 @@ static const float kTwkThrottle[6] = { 2.0f, 80.0f, 30.0f, 0.2f, 0.5f, -1.0f };
 
 static int aiGearIdx(int g)
 {
-	return g < 0 ? 0 : (g > 8 ? 8 : g);   // port guard: the tables' nine gears
+	return g < 0 ? 0 : (g > 8 ? 8 : g);   // PORT: guard; the tables have nine gears
 }
 
-// SndAITrigger::Initialize (0x8008D184) over its record: the average cleared
-// (Average::Init, Reset(0)) and the begin timer wound up.
+// Resets a trigger to its tuning. `flip` -1 mirrors it, to watch the other direction
+// (SndAITrigger::Initialize 0x8008D184).
 static void trigInit(AITrigger* t, const float* twk, float flip)
 {
 	memset(t, 0, sizeof(*t));
@@ -1183,8 +1208,7 @@ static void trigInit(AITrigger* t, const float* twk, float flip)
 	t->beginLeft = t->beginTime;
 }
 
-// SndAITrigger::Update (0x8008D1F8), with BeginTrigger (0x8008D1D0) and
-// EndTrigger (0x8008D1E4).
+// Feeds a trigger this frame's value (SndAITrigger::Update 0x8008D1F8).
 static void trigUpdate(AITrigger* t, float v, float dt)
 {
 	avgRecord(&t->avg, v);
@@ -1214,7 +1238,7 @@ static void trigUpdate(AITrigger* t, float v, float dt)
 	t->endLeft = t->endTime;
 }
 
-// SndAIStateManager::SwitchState (0x8008D9AC).
+// Changes the state and notes when (SwitchState 0x8008D9AC).
 static void aiSwitchState(int st)
 {
 	AIPhysCtl* a = &C->aip;
@@ -1224,9 +1248,10 @@ static void aiSwitchState(int st)
 	a->state = st;
 }
 
-// SndAIStateManager::UpdateState (0x8008D7AC), with GeneratePotentialStates
-// (0x8008D9D0). Port: the first potential state, the game modes 0, 2 and 3
-// in which an AI car only idles, never holds -- the port's opponents race.
+// Moves the opponent's state on from its triggers, once the current one has held long
+// enough (UpdateState 0x8008D7AC, GeneratePotentialStates 0x8008D9D0).
+// PORT: idleMode stands for the game modes in which an AI car only idles, which the
+// port's opponents never see.
 static void aiUpdateState(void)
 {
 	AIPhysCtl* a = &C->aip;
@@ -1263,10 +1288,8 @@ static void aiUpdateState(void)
 	}
 }
 
-// SndAIStateManager::Update (0x8008D5B4): the steering in degrees either
-// side, the speed gained over the last physics step (Car +0x440 less
-// |Car +0x518|, BeginMovement's copy of the velocity) both ways, and last
-// frame's throttle, then the state.
+// Feeds the triggers: the steering in degrees, the speed gained over the last physics
+// step and last frame's throttle. Then updates the state (Update 0x8008D5B4).
 static void aiStateUpdate(const EngineCtlAiIn* in, float dt)
 {
 	AIPhysCtl* a = &C->aip;
@@ -1280,9 +1303,8 @@ static void aiStateUpdate(const EngineCtlAiIn* in, float dt)
 	aiUpdateState();
 }
 
-// GenDeltaRPM (0x800952EC): this frame's step toward the target revs, by
-// gear, faster off the throttle; in the low gears scaled by how hard the car
-// pulls, with a wobble (+0x2A4) nothing reads.
+// This frame's step toward the target revs: by gear, faster off the throttle, and in the
+// low gears by how hard the car pulls (GenDeltaRPM 0x800952EC).
 static float aiGenDeltaRpm(float dt)
 {
 	AIPhysCtl* a = &C->aip;
@@ -1305,10 +1327,10 @@ static float aiGenDeltaRpm(float dt)
 	return f * (dt / 0.03f);
 }
 
-// UpdateRPM (0x800954AC): through a shift the revs jump (8000 for a down-
-// shift, the gear's floor and a little for an up-shift); else they climb to
-// 10000 (9000 pulling away) on the throttle and fall to 4000 off it, or to
-// 1000 below 3 mph.
+// The opponent's revs. In a shift they jump: to 8000 going down, to a little over the
+// gear's floor going up. Otherwise they climb to 10000 on the throttle (9000 when only
+// just pulling away) and fall to 4000 off it, or to idle below 3 mph
+// (UpdateRPM 0x800954AC).
 static void aiUpdateRpm(void)
 {
 	AIPhysCtl* a = &C->aip;
@@ -1329,36 +1351,35 @@ static void aiUpdateRpm(void)
 	}
 }
 
-// UpdateAccel (0x800955DC): on the throttle while accelerating or on nitrous.
+// The opponent counts as on the throttle while accelerating or on nitrous
+// (UpdateAccel 0x800955DC).
 static void aiUpdateAccel(const EngineCtlAiIn* in)
 {
 	AIPhysCtl* a = &C->aip;
 	a->steerScale = clampf(fabsf(a->accel.avg.avg) / 0.18f, 0.1f, 1.0f);
-	// (Not in the game modes 0, 2 and 3, as above.)
 	if (C->shift.state == 0)
 		C->phys.thrOn = in->nitro || a->state == 3;
 }
 
-// SuggestGear (0x8009570C): the gear the speed calls for, out of eight across
-// the car's top speed, from first to one past the top gear.
+// The gear the speed calls for: the car's top speed is split into about eight, and the
+// result held between first and its top gear (SuggestGear 0x8009570C).
 static int aiSuggestGear(const EngineCtlAiIn* in)
 {
 	float k = 1.22f;
 	if (C->aip.shortTrack) k = 1.25f;
 	else if (C->aip.drift) k = 1.65f;
-	// Port guard: a car with no top speed sits in first.
+	// PORT: guard; a car with no top speed sits in first.
 	const int g = in->topSpeed > 0.0f ? (int)(in->speed / in->topSpeed * k * 8.0f) : 2;
 	const int r = g > 2 ? g : 2;
 	return r < in->numGears + 1 ? r : in->numGears + 1;
 }
 
-// UpdateGear (0x800958CC): past 9300 an up-shift, under the gear's floor a
-// down-shift -- each told to Shifting by a last gear one off the new one.
+// Changes gear on the made-up revs: up past 9300, down under the gear's floor. Setting
+// gearLast one off the new gear is what makes Shifting play it (UpdateGear 0x800958CC).
 static void aiUpdateGear(const EngineCtlAiIn* in)
 {
 	AIPhysCtl* a = &C->aip;
 	PhysCtl* p = &C->phys;
-	// (Not in the game modes 0, 2 and 3, as above.)
 	if (in->gear == 0) {
 		p->gear = 2;
 		return;
@@ -1380,22 +1401,19 @@ static void aiUpdateGear(const EngineCtlAiIn* in)
 	}
 }
 
-// UpdateParams (0x80095014). Not ported: its game state 1 / 7 case, which
-// parks the sound at idle in first (the port's opponents exist only racing),
-// and the NIS case, as for the player.
+// An opponent's version of physicsUpdateParams: makes up its throttle, revs, torque and
+// gear, and shares them the same way (UpdateParams 0x80095014). Not ported: the game
+// states that park the sound at idle, as the port's opponents exist only while racing.
 static void aiPhysicsUpdateParams(const EngineCtlAiIn* in, float dt)
 {
 	PhysCtl* p = &C->phys;
 	AIPhysCtl* a = &C->aip;
-	// IsPlayingShopNIS || IsPlayingEndNIS || IsPlayingIntroNIS (not at race
-	// stage 4) || a pending NIS count: the scene's revs (#497, UpdateNIS).
 	p->nis = in->nis;
 	if (p->nis) {
 		physicsUpdateNis(dt);
 		return;
 	}
-	// Otherwise +0xDC, +0xEC and +0xF0 get 1, 1000 and 0: a scene's pattern
-	// starts from idle.
+	// Outside a NIS its revs rest at idle, where the next scene starts from.
 	p->nisState = 1;
 	p->nisRpm = 1000.0f;
 	p->nisThr = 0.0f;
@@ -1421,7 +1439,8 @@ static void aiPhysicsUpdateParams(const EngineCtlAiIn* in, float dt)
 
 // ---------------------------------------------------------------- API
 
-// SetupCTL + InitCTL of one car's controllers, into C.
+// Resets one car's controllers for its engine and leaves C on it (retail's constructors,
+// SetupCTL and InitCTL).
 static void ctxSetup(Ctx* c, bool ai, int copy, const EngineCtlSetup* s)
 {
 	C = c;
@@ -1433,7 +1452,7 @@ static void ctxSetup(Ctx* c, bool ai, int copy, const EngineCtlSetup* s)
 		engLog("%s: no engine data: engine sound off", ai ? "AI" : "player");
 		return;
 	}
-	// Port guard: the revs scale divides by limiter - idle.
+	// PORT: guard; the revs scale divides by limiter - idle.
 	if (!(s->limiter > s->idle)) {
 		engLog("%s: idle %.0f limiter %.0f: engine sound off", ai ? "AI" : "player", s->idle, s->limiter);
 		return;
@@ -1448,12 +1467,12 @@ static void ctxSetup(Ctx* c, bool ai, int copy, const EngineCtlSetup* s)
 	C->cs.engLevel = s->engLevel;
 	C->cs.transLevel = s->transLevel;
 
-	// Physics: ctor 0x80094580, SetupCTL 0x800949FC, InitCTL 0x80094A30.
+	// Physics.
 	avgInit(&C->phys.dThr, 2);
 	avgFlush(&C->phys.dThr, 0.0f);
 	C->phys.sndRpm = 1000.0f;
 	C->phys.gear = C->phys.gearLast = 1;
-	// The ctor's (0x80094580): UpdateNIS easing down from idle.
+	// NIS revs easing down from idle.
 	C->phys.nisState = 1;
 	C->phys.nisRpm = 1000.0f;
 	C->phys.nisThr = 0.0f;
@@ -1462,8 +1481,7 @@ static void ctxSetup(Ctx* c, bool ai, int copy, const EngineCtlSetup* s)
 	C->phys.redline = s->redline;
 	C->phys.redFrac = s->redline / s->limiter * 10000.0f;
 	if (ai) {
-		// AIPhysics: ctor 0x80094EC4 (first gear), InitCTL 0x80094FC8, and
-		// SndAIStateManager::Initialize (0x8008D410).
+		// AIPhysics starts in first gear.
 		C->phys.gear = C->phys.gearLast = 2;
 		C->aip.drift = s->drift;
 		C->aip.shortTrack = s->shortTrack;
@@ -1474,8 +1492,7 @@ static void ctxSetup(Ctx* c, bool ai, int copy, const EngineCtlSetup* s)
 		trigInit(&C->aip.thr, kTwkThrottle, 1.0f);
 	}
 
-	// Shifting: SetupCTL 0x8008FFBC, InitCTL 0x8009009C. (An opponent's is
-	// SFXCTL_AIShifting, which only drops the mixer outputs.)
+	// Shifting.
 	C->shift.pat = s->shift;
 	C->shift.level = s->transLevel;
 	lineIdle(&C->shift.trq);
@@ -1484,16 +1501,16 @@ static void ctxSetup(Ctx* c, bool ai, int copy, const EngineCtlSetup* s)
 	lineIdle(&C->shift.fxRpm);
 	lineIdle(&C->shift.fxVol);
 	lineIdle(&C->shift.drop);
-	C->shift.oddLevel = 0;   // SetupCTL's level % 2, which InitCTL then clears
+	C->shift.oddLevel = 0;   // retail sets it to level % 2, then clears it
 	C->shift.wasUp = 1;
 
-	// AccelTrans: ctor 0x80092870, SetupCTL 0x80092954, InitCTL 0x800929FC.
+	// AccelTrans.
 	lineIdle(&C->at.rpm);
 	lineIdle(&C->at.vol);
 	lineIdle(&C->at.trq);
 	C->at.afi = s->accel;
 
-	// Engine: ctor 0x80090E98, InitCTL 0x800910B8.
+	// Engine. Its output 0 is the engine upgrade level.
 	avgInit(&C->eng.trqAvg, 3);
 	avgInit(&C->eng.rpmAvg, 2);
 	lineInit(&C->eng.engVol, 1.0f, 1.0f, 1, 0);
@@ -1512,8 +1529,7 @@ static void ctxSetup(Ctx* c, bool ai, int copy, const EngineCtlSetup* s)
 	default: eo[0] = 0; break;
 	}
 
-	// HybridMotor: ctor 0x80093328, SetupCTL 0x800934CC, InitCTL 0x8009361C.
-	// The AICar state has none: CARSFX_AIEngine plays the CAR graph alone.
+	// HybridMotor. An opponent has none: it plays the AEMS graph alone.
 	if (!ai) {
 		avgInit(&C->hy.dRpm, 4);
 		avgFlush(&C->hy.dRpm, 0.0f);
@@ -1541,7 +1557,7 @@ static void ctxSetup(Ctx* c, bool ai, int copy, const EngineCtlSetup* s)
 	       s->engLevel, s->transLevel, s->idle, s->redline, s->limiter);
 }
 
-// What CARSFX_PlayerEngine / CARSFX_AIEngine read off the controllers.
+// Copies the results out for the car's sound effects.
 static void ctxMix(void)
 {
 	C->mix.dual = C->cs.dual;
@@ -1579,9 +1595,8 @@ void enginectlUpdate(const EngineCtlIn* in, float dt)
 	C->car = *in;
 	C->cs.pov = in->povType;
 	C->t += dt;
-	// The PlayerCar state's controllers, in ID order: UpdateParams, then
-	// UpdateMixerOutputs. (Shifting's outputs, all master volumes, the mix map
-	// works out itself; AccelTrans and Engine have none.)
+	// Every controller's update, then the outputs the mix map reads. (It works out
+	// Shifting's itself.)
 	physicsUpdateParams(dt);
 	shiftUpdateParams(dt);
 	atUpdateParams(dt);
@@ -1646,17 +1661,15 @@ void enginectlAiUpdate(int copy, const EngineCtlAiIn* in, float dt)
 {
 	if (copy < 0 || copy >= ENGINECTL_AI_MAX || !in || !s_ai[copy].on) return;
 	C = &s_ai[copy];
-	// What the shared controllers read off the car: an AI driver, in its own
-	// gear (Car +0x444), at its speed, its shift point the car's own.
+	// The fields the shared controllers read.
 	C->car.gear = in->gear;
 	C->car.speed = in->speed;
 	C->car.throttle = in->throttle;
 	C->car.upRpm = in->upRpm;
 	C->car.human = false;
 	C->t += dt;
-	// The AICar state's controllers, in ID order: AIPhysics, AIShifting,
-	// AccelTrans and Engine. None of their outputs reaches the map (the state
-	// has no MixCtls), so there are no UpdateMixerOutputs to run.
+	// AIPhysics, then the shared controllers. The mix map reads no outputs from an
+	// opponent's, so there are none to write.
 	aiPhysicsUpdateParams(in, dt);
 	shiftUpdateParams(dt);
 	atUpdateParams(dt);

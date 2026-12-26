@@ -1,11 +1,10 @@
 #pragma once
 #include "trackroute.h"
 
-// The TrackRouteSet's own layout, for trackroute.c and futurepoints.c
-// (TASKS.md #549). Nothing else includes this.
+// The inside of a TrackRouteSet, private to trackroute.c, futurepoints.c and
+// racepass.c. Everyone else goes through trackroute.h.
 
-// TrackRouteManager::Loader's stride is 0xE08C - (0x400 - n) * 0x38, so a
-// route never holds more than 0x400 points.
+// One TrackRoutePoint (0x38 bytes in the file), decoded to metres.
 typedef struct {
 	float x, y, z;
 	float halfL, halfR;   // +0x14 / +0x16
@@ -17,7 +16,7 @@ typedef struct {
 	u8 postP;             // bit 27, GetPostedForPlayersForward (0x80312BC0)
 	u8 speed;             // +0x2C, line 0's speed, m/s
 	u16 route;            // which route of the set the point is on
-	// What FuturePoints reads (TASKS.md #549, futurepoints.c):
+	// What FuturePoints reads (futurepoints.c):
 	float len;            // +0x10 u16 / 256: metres to the next point
 	                      // (GetLength 0x801F7E28's TrackRoutePoint +0x10)
 	u16 sign[2];          // +0x1C, its two Signpost slots, 0xFFFF for none
@@ -45,7 +44,7 @@ typedef struct {
 	                            // (DecideSignpostAsRacer 0x8000A914)
 	u8 lineHas[2][2];           // +0x74 + line * 8 and +0x75: FillUpArray's
 	                            // ReduceFixup asks either for racing line 0 / 1
-	// What InitTrackRoutes' race pass reads (racepass.c, TASKS.md #549):
+	// What InitTrackRoutes' race pass reads (racepass.c):
 	int type;                   // +0x0C; DetermineRelevanceOfRoutesToTrackPath
 	                            // leaves type 1 to the paths' box test
 	u16 excl[4], incl[4];       // +0x44 / +0x4C, IsExcludedOnTrack / IsIncludedOnTrack

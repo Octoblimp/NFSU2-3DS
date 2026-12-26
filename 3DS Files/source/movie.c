@@ -1,14 +1,9 @@
 /*
- * movie.c -- see movie.h.
+ * movie.c -- picks a decoder per movie and forwards to it; see movie.h.
  */
 #include "movie.h"
 #include "dbglog.h"
 #include <string.h>
-
-/* The hardware path decodes on its own thread ahead of the screen (#440), so
- * a render tick only picks the newest frame that is due: after a hitch it
- * jumps straight back onto the wall clock, the frames in between decoded (H.264
- * needs them as references) but never transferred. */
 
 static bool g_hwVideo = true;
 static bool g_hwSelfTest = false;
@@ -47,6 +42,8 @@ bool movie_open(MoviePlayer *m, const char *mvdPath, const char *vp6Path, int vp
 bool movie_advance(MoviePlayer *m, unsigned wantFrame) {
     if (!m->hw)
         return vp6_player_advance(&m->vp6);
+    /* The MVD decodes ahead on its own thread, so after a hitch it jumps
+     * straight to the frame that is due. */
     unsigned have = m->mvd.frames_decoded;
     unsigned count = wantFrame >= have ? wantFrame + 1 - have : 1;
     return mvd_player_advance(&m->mvd, count);

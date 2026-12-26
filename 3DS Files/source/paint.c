@@ -4,9 +4,9 @@
 #include <stdlib.h>
 #include <string.h>
 
-// 0x00 magic 'NFSP', 0x04 version, 0x08 count, 0x0c reserved, then
-// count * { u32 partHash, u8 r, u8 g, u8 b, u8 gloss } sorted by hash (a
-// version 1 file has a zero there).
+// Car-paint colour table reader, see paint.h. File layout: 0x00 magic 'NFSP', 0x04
+// version, 0x08 count, 0x0c reserved, then count * { u32 partHash, u8 r, u8 g, u8 b,
+// u8 gloss } sorted by hash.
 #define PAINT_HDR 0x10
 #define PAINT_REC 8
 
@@ -63,6 +63,7 @@ void paint_free(PaintTable* t) {
 	t->count = 0;
 }
 
+// Binary search for a part's record, NULL if it has none.
 static const u8* find(const PaintTable* t, u32 partHash) {
 	if (!t || !t->buf || !partHash)
 		return NULL;

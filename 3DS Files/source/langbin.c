@@ -1,51 +1,38 @@
+// Language string tables: loading, UTF-8 conversion and lookup. See langbin.h.
 #include "langbin.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
+// One string: its key and its place in the string blob. Sorted by hash.
 typedef struct {
 	u32 hash;
 	s32 stringOffset;
 } LangTableEntry;
 
-// The strings blob is not ASCII and it is not UTF-8 either: it is stored one
-// byte per character in the file's own private codepage, and the file carries
-// that codepage with it -- a 256-entry byte -> Unicode table sitting at
-// header[0] (`wcharTableOffset`, always 0x10), which is why the loader below
-// has always read that field even though nothing used it. In the shipped
-// English.bin only 16 entries are non-zero, and they are not Windows-1252:
-// 0x81 -> U+2019, 0x82 -> U+2122, 0x83 -> U+2013, 0x84 -> U+201D,
-// 0x86 -> U+2026, 0x87 -> U+201C, 0x88 -> U+201E, four Hangul syllables at
-// 0x89-0x8C, plus 0xA9/0xAE/0xD1 mapped to themselves.
+// The strings are stored one byte per character in a codepage of the file's own, which it
+// carries as a 256-entry byte -> Unicode table (header[0]). It is not Windows-1252: 0x82 is
+// U+2122 (TM) and 0x81 is U+2019, for example. citro2d parses UTF-8 and would draw such
+// bytes as '?', so the blob is converted once, at load.
 //
-// citro2d's C2D_TextFontParse decodes UTF-8, so a raw 0x82 is an invalid lead
-// byte and comes out as '?' -- which is exactly what the options ring's
-// "EA GAMES<0x82> TRAX" was rendering (TASKS.md #128). The glyph itself was
-// never missing: conduit.bcfnt's scan-type CMAP does carry U+2122, because
-// mkbcfnt takes everything the .otf has. So the fix is a decode, not a font
-// rebuild: run the blob through the file's own table once at load and hand
-// citro2d real UTF-8.
-//
-// A zero entry is treated as identity (byte value = codepoint, i.e. Latin-1).
-// The table listing 0xA9/0xAE/0xD1 explicitly hints that zero may instead mean
-// "this character has no glyph in the game's own font pages", but identity is
-// the strictly better of the two here: a wrong-but-plausible glyph beats the
-// '?' that a dropped character would fall back to anyway.
+// A zero entry is taken as identity (byte = codepoint, i.e. Latin-1). It may really mean
+// "no glyph in the game's font", but a plausible glyph beats a '?'.
 #define LANGBIN_WCHAR_COUNT 256
 
-// PORT (the user, 2026-11-14): French.bin puts a no-break space (U+00A0)
-// before every colon -- "De : %s", 643 of them -- and the UI font has no glyph
-// for it, so it drew as '?'. A plain space looks the same on screen.
+// PORT: French.bin puts a no-break space (U+00A0) before every colon, and the UI font has
+// no glyph for it. A plain space looks the same.
 static u32 langbin_fold(u32 cp) {
 	return cp == 0xA0 ? 0x20 : cp;
 }
 
+// Bytes `cp` takes in UTF-8.
 static u32 langbin_utf8_len(u32 cp) {
 	if (cp < 0x80) return 1;
 	if (cp < 0x800) return 2;
 	return 3; // the table is u16, so U+FFFF is the ceiling
 }
 
+// Writes `cp` as UTF-8 at `p` and returns the end.
 static char* langbin_utf8_put(char* p, u32 cp) {
 	if (cp < 0x80) {
 		*p++ = (char)cp;
@@ -60,18 +47,15 @@ static char* langbin_utf8_put(char* p, u32 cp) {
 	return p;
 }
 
-// Rebuilds the string blob as UTF-8 and repoints every table entry at it.
-// Copies per entry rather than walking the blob linearly, which needs no
-// old-offset -> new-offset map: the shipped table's 3925 entries all have
-// distinct string offsets, and an entry is the only way anything reads a
-// string. Returns false only on allocation failure, in which case the table
-// is left exactly as it was loaded (raw bytes, '?' for the 62 affected
-// strings) rather than half-converted.
+// Rebuilds the strings as UTF-8 and repoints every table entry at the new blob, copying
+// entry by entry since nothing reads a string any other way. False only when out of
+// memory, which leaves the table as it was loaded.
 static bool langbin_to_utf8(LangTable* t, const u16* remap) {
 	LangTableEntry* entries = (LangTableEntry*)((u8*)t->data + t->tableOffset);
 	const char* blob = (const char*)t->data + t->stringsOffset;
 
 	u32 need = 0;
+	// Measure first.
 	bool anyHigh = false;
 	for (u32 i = 0; i < t->numStrings; i++) {
 		const u8* s = (const u8*)blob + entries[i].stringOffset;
@@ -105,15 +89,27 @@ static bool langbin_to_utf8(LangTable* t, const u16* remap) {
 	}
 	t->utf8 = out;
 
-	// The original blob is dead now, and it is the bulk of the file (208 KB of
-	// the 244 KB payload in English.bin). The entry table sits below it, so
-	// the payload can simply be trimmed at stringsOffset. Nothing caches a
-	// pointer into `data` across this -- langbin_lookup() recomputes `entries`
-	// from t->data on every call -- so a realloc that moves is fine, and one
-	// that fails just leaves the larger buffer in place.
+	// The original blob is dead now and is most of the file. The entry table sits below
+	// it, so the payload can be trimmed at stringsOffset. A realloc that fails just keeps
+	// the bigger buffer.
 	void* shrunk = realloc(t->data, t->stringsOffset);
 	if (shrunk)
 		t->data = shrunk;
+	return true;
+}
+
+#define LANGBIN_MAX_SIZE (16u << 20) // far above any real table (about 300 KB)
+
+// Whether the entry table and every string it points at lie inside the `size` bytes loaded.
+// The table has to sit below the strings, see the end of langbin_to_utf8().
+static bool langbin_valid(const LangTable* t, u32 size) {
+	if (t->stringsOffset > size || t->tableOffset > t->stringsOffset ||
+			t->numStrings > (t->stringsOffset - t->tableOffset) / sizeof(LangTableEntry))
+		return false;
+	const LangTableEntry* entries = (const LangTableEntry*)((const u8*)t->data + t->tableOffset);
+	for (u32 i = 0; i < t->numStrings; i++)
+		if ((u32)entries[i].stringOffset >= size - t->stringsOffset)
+			return false;
 	return true;
 }
 
@@ -127,13 +123,15 @@ bool langbin_load(const char* path, LangTable* out) {
 
 	u32 chunkHeader[2]; // {type, size}, per the shared bChunk container format
 	if (fread(chunkHeader, 4, 2, f) != 2) { fclose(f); return false; }
-	if (chunkHeader[0] != 0x00039000) { fclose(f); return false; } // not a language string table leaf
+	if (chunkHeader[0] != 0x00039000) { fclose(f); return false; } // not a string table
 
 	u32 size = chunkHeader[1];
-	void* buf = malloc(size);
+	if (size < 16 || size > LANGBIN_MAX_SIZE) { fclose(f); return false; }
+	void* buf = malloc(size + 1);
 	if (!buf) { fclose(f); return false; }
 	if (fread(buf, 1, size, f) != size) { free(buf); fclose(f); return false; }
 	fclose(f);
+	((u8*)buf)[size] = 0; // ends the last string even in a damaged file
 
 	// Header: {wcharTableOffset, numStrings, tableOffset, stringsOffset}, all u32 LE.
 	u32* header = (u32*)buf;
@@ -141,15 +139,19 @@ bool langbin_load(const char* path, LangTable* out) {
 	out->numStrings = header[1];
 	out->tableOffset = header[2];
 	out->stringsOffset = header[3];
+	if (!langbin_valid(out, size)) {
+		free(buf);
+		out->data = NULL;
+		return false;
+	}
 
-	// The wchar table is {s32 count; u16 entries[count];}. Only the 256-entry
-	// form has ever been seen; anything else is left undecoded rather than
-	// guessed at, which just restores the old raw-byte behaviour.
+	// The codepage table is {s32 count; u16 entries[count];}. Anything but the 256-entry
+	// form is left undecoded.
 	const u32 wcharOffset = header[0];
-	if (wcharOffset + 4 <= size) {
+	if (wcharOffset <= size - 4) {
 		const s32 count = *(const s32*)((u8*)buf + wcharOffset);
 		if (count == LANGBIN_WCHAR_COUNT &&
-				wcharOffset + 4 + LANGBIN_WCHAR_COUNT * 2 <= size) {
+				size - 4 - wcharOffset >= LANGBIN_WCHAR_COUNT * 2) {
 			const u16* remap = (const u16*)((u8*)buf + wcharOffset + 4);
 			langbin_to_utf8(out, remap);
 		}
@@ -161,9 +163,7 @@ const char* langbin_lookup(const LangTable* t, u32 hash) {
 	if (!t->data) return NULL;
 
 	LangTableEntry* entries = (LangTableEntry*)((u8*)t->data + t->tableOffset);
-	// Entries are sorted low->high hash (confirmed via tools/language_bin.py
-	// against the real English.bin), so a binary search is valid, matching
-	// the game's own documented lookup strategy.
+	// Entries are sorted by hash, so this is a binary search, as the game's own is.
 	s32 lo = 0, hi = (s32)t->numStrings - 1;
 	while (lo <= hi) {
 		s32 mid = (lo + hi) / 2;
@@ -191,6 +191,7 @@ void langbin_free(LangTable* t) {
 	t->utf8 = NULL;
 }
 
+// The table langbin_keep() holds, and whether keeping is on.
 static LangTable s_kept;
 static bool s_keep;
 
@@ -203,7 +204,7 @@ void langbin_keep(bool on) {
 bool langbin_load_kept(const char* path, LangTable* out) {
 	if (!s_keep)
 		return langbin_load(path, out);
-	// The game has one language file, so the first one in is the one.
+	// The game loads one language at a time, so the first file in is the one.
 	if (!s_kept.data && !langbin_load(path, &s_kept))
 		return langbin_load(path, out);
 	*out = s_kept;

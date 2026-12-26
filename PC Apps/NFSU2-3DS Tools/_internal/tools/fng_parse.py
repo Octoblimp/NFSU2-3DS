@@ -25,6 +25,7 @@ import json
 import struct
 import sys
 
+# FEObject type ids, as the Ot tag and the TypS chunk give them.
 OBJ_TYPE_NAMES = {
     1: "Image", 2: "String", 4: "ListBox", 5: "Group", 6: "CodeListBox",
     9: "Image9", 10: "Image10",
@@ -67,21 +68,17 @@ def parse_objd(payload):
             widget["type"] = t
             widget["typeName"] = OBJ_TYPE_NAMES.get(t, f"Unknown({t})")
         elif tag == "OP" and len(data) >= 16:
-            # NOT a position pair despite the field names used before this was
-            # decompiled -- ReadObjectTags writes field 0 to FEObject+0xc (a
-            # cross-package GUID used by FindReferencedObject) and field 1 to
-            # +0x10 (shared with the separate Oh tag). Real position/size come
-            # from the SA tag below (see docs/formats/frontend-menu-re.md,
-            # "position/size finally traced: SA tag").
+            # ReadObjectTags writes field 0 to FEObject+0xc (a cross-package
+            # GUID used by FindReferencedObject) and field 1 to +0x10 (shared
+            # with the Oh tag). Neither is a position: that and the size come
+            # from the SA tag below.
             widget["guid"] = u32(data, 0)
             widget["objHashField"] = u32(data, 4)
             widget["flags"] = u32(data, 8)
-            # FEObject+0x22: index into this package's Res\xCC/RsRq resource-record
-            # table (0xFFFF sentinel = cross-package reference, resolved instead via
-            # FindReferencedObject at parse time -- see docs/formats/frontend-menu-re.md,
-            # "Root-template +0x24 origin"). Resolved to an actual resource name/hash by
-            # parse_fng() below via the sibling Res\xCC table, once the whole file's been
-            # read (this function only sees one ObjD's bytes, not the package-wide table).
+            # FEObject+0x22: index into this package's Res\xCC/RsRq resource table,
+            # or 0xFFFF for a cross-package reference, which retail resolves through
+            # FindReferencedObject. parse_fng() turns it into a name and hash once
+            # the whole file has been read.
             widget["resourceIndex"] = u16(data, 12)
         elif tag == "On":
             widget["name"] = cstr(data, 0)
@@ -90,30 +87,20 @@ def parse_objd(payload):
         elif tag == "SL":
             widget["literalLabel"] = cstr(data, 0)
         elif tag == "If" and len(data) >= 4:
-            # Confirmed via ReadObjectTags__15FEPackageReaderP5FETagUl/
-            # ProcessImageTag__15FEPackageReaderP5FETag decompile (session 24 part 3):
-            # the real on-disk tag is "If" (mixed case), not "IF" -- the old uppercase
-            # check here never matched real bytes, so textureHash was never populated.
-            # Confirmed target: writes to the live FEImage object at +0x5c (NOT the
-            # +0x24 field used by FEngGetTextureHash/FEngSetTextureHash -- those are a
-            # separate runtime accessor pair, not what the loader itself writes).
+            # The tag is mixed case ("If"). ProcessImageTag writes it to the live
+            # FEImage at +0x5c, which is NOT the +0x24 field FEngGetTextureHash and
+            # FEngSetTextureHash use.
             widget["textureHash"] = u32(data, 0)
         elif tag == "Oh" and len(data) >= 4:
-            # NOT a texture hash despite living on Image widgets in real files --
-            # confirmed via ReadObjectTags decompile to write into the live FEObject
-            # at +0x10, the SAME offset OP's second field ("y") writes to. Real
-            # semantics still unclear (object/parent hash?), but this rules out the
-            # earlier guess that "Oh" was the texture reference.
+            # NOT a texture hash, although Image widgets carry it: ReadObjectTags
+            # writes it to FEObject+0x10, the same place as OP's second field. What
+            # it means is still unclear.
             widget["objHash"] = u32(data, 0)
         elif tag == "SA":
-            # SA's payload is copied verbatim into the live FEObject's per-instance
-            # "track data" buffer starting at buffer offset 0 (ReadObjectTags's SA
-            # handler). GetDataOffset__8FEObject18FEKeyTrack_Indices gives each
-            # track's byte offset within that buffer: Position (Vector3, track 2)
-            # at +0x1c, Rotation (FEQuaternion, track 3) at +0x28, Size (Vector3,
-            # track 4) at +0x38 -- see docs/formats/frontend-menu-re.md. Verified
-            # against real UI_Main.fng bytes: rotation always decodes as the
-            # identity quaternion, size as sane on-screen pixel dimensions.
+            # Copied verbatim into the FEObject's per-instance "track data" buffer.
+            # GetDataOffset__8FEObject18FEKeyTrack_Indices gives each track's offset
+            # in it: Position (Vector3) at +0x1c, Rotation (quaternion) at +0x28,
+            # Size (Vector3) at +0x38 (docs/formats/frontend-menu-re.md).
             widget["tags"].setdefault(tag, []).append(data.hex())
             if len(data) >= 0x28:
                 widget["posX"], widget["posDepth"], widget["posZ"] = struct.unpack_from("<3f", data, 0x1c)
@@ -123,9 +110,8 @@ def parse_objd(payload):
                 sizeW, sizeH, _ = struct.unpack_from("<3f", data, 0x38)
                 widget["sizeW"], widget["sizeH"] = sizeW, sizeH
         else:
-            # Generic fallback: keep raw bytes (hex) for tags not specially
-            # decoded above (PA, SA, Oh, St, Sb, Sl, Sw, Sj, LD, SI, Lj, Cc,
-            # Cs, Lt, Lv, etc.) so no information is silently dropped.
+            # Not decoded (PA, St, Sb, Sl, Sw, Sj, LD, SI, Lj, Cc, Cs, Lt, Lv...):
+            # keep the raw bytes as hex so nothing is silently dropped.
             widget["tags"].setdefault(tag, []).append(data.hex())
     return widget
 
@@ -146,6 +132,7 @@ def parse_chunks(buf, start, end):
 
 
 def walk(buf, start, end, node):
+    """Fills `node` from the chunks in buf[start:end], recursing into containers."""
     for tag, length, pstart, pend in parse_chunks(buf, start, end):
         tag_str = tag.decode("latin1")
         if tag == b"PkHd":
@@ -171,14 +158,9 @@ def walk(buf, start, end, node):
 
 
 def parse_pkhd(buf, start, end):
-    # Confirmed against real bytes (GenericDialog_SMALL.fng): a fixed 24-byte
-    # header (+0 version stamp 0x00020000, +4/+8/+12 flags/checksum-ish
-    # fields not yet semantically pinned down, +16 Name length incl. NUL,
-    # +20 Filename length incl. NUL), then the Name C-string, then the
-    # Filename C-string immediately after Name's NUL terminator. The next
-    # sibling chunk (TypS) starts at this chunk's declared length regardless
-    # of any padding after the strings, so exact trailing-byte semantics
-    # don't affect sibling walking.
+    # A fixed 24-byte header (+0 version stamp 0x00020000, +4/+8/+12 not yet
+    # understood, +16 name length and +20 filename length, both with the NUL),
+    # then the two C strings back to back.
     hdr = {}
     if end - start >= 24:
         hdr["version"] = u32(buf, start + 0)
@@ -193,6 +175,7 @@ def parse_pkhd(buf, start, end):
 
 
 def parse_typs(buf, start, end):
+    """The TypS chunk: {object type, size} pairs."""
     entries = []
     off = start
     while off + 8 <= end:
@@ -204,20 +187,14 @@ def parse_typs(buf, start, end):
 
 
 def parse_res(buf, start, end):
-    """Parses the Res\\xCC chunk: a RsNm flat string blob (resource names,
-    NUL-separated, walked by byte offset -- NOT array index) followed by an
-    RsRq record table. Record layout confirmed against Callback__17Resource
-    ConnectorP8FEObject's decompile (docs/formats/frontend-menu-re.md,
-    "Root-template +0x24 origin") AND empirically against UI_Main.fng's raw
-    bytes: [count:u32] then `count` 24-byte records
+    """Parses the Res\\xCC chunk: the RsNm blob of NUL-separated resource names,
+    then the RsRq table, [count:u32] and `count` 24-byte records
     {hash:u32, nameOffset:u32, kind:u32, field3:u32, field4:u32, field5:u32}.
-    nameOffset indexes directly into the RsNm blob (byte offset, not a
-    string-array index). field4/field5 (record+0x10/+0x14, the fields the
-    live ResourceConnector copies into FEObject+0x24/+0x28) are 0 on disk in
-    every record observed so far -- they appear to be runtime-populated
-    (filled in once the named resource is actually loaded/hashed), not
-    stored in the file. `hash` (record+0x0) is a precomputed hash of the
-    resource name and is what's actually usable offline for texture lookup.
+    nameOffset is a byte offset into the RsNm blob, not a string index. field4
+    and field5 (which ResourceConnector copies to FEObject+0x24/+0x28) are 0 on
+    disk and look to be filled in at runtime. `hash` is a precomputed hash of
+    the name in a package-local hash space: see resource_texture_hash() for the
+    one textures are found by.
     """
     name_blob = b""
     records = []
@@ -244,7 +221,7 @@ def parse_res(buf, start, end):
                         "field5": f5,
                     })
 
-    # Legacy flat name-list form, kept for anything still consuming it.
+    # Flat name list, for callers that only want the names.
     parts = name_blob.split(b"\x00")
     names = [p.decode("latin1", "replace") for p in parts if p]
 
@@ -260,13 +237,11 @@ def b_string_hash(s):
 
 
 def resource_texture_hash(name):
-    """C port of LoadResources__5cFEngP9FEPackagelP17FEResourceRequest's
-    texture-pack hash computation (Speed.elf @ 8014d644): GetBaseName (strip
-    directory AND extension) -> ToUpper (ASCII a-z only) -> bStringHash. This
-    is the hash GetTextureInfo/RenderImage actually key on at runtime -- NOT
-    the RsRq record's on-disk `hash` field, which lives in a different,
-    package-local hash space. Verified: "U2_Menu_Box.tga" -> 0xa67c3fe2,
-    matching GLOBALB.BUN's stored hash for its "U2_MENU_BOX" entry.
+    """The hash a resource's texture is looked up by at runtime (LoadResources,
+    Speed.elf 0x8014d644): the base name without directory or extension,
+    upper-cased, through bStringHash. NOT the RsRq record's own `hash`, which is
+    in a different, package-local hash space. "U2_Menu_Box.tga" gives
+    0xa67c3fe2, GLOBALB.BUN's hash for "U2_MENU_BOX".
     """
     base = name.replace("\\", "/").rsplit("/", 1)[-1]
     if "." in base:
@@ -276,6 +251,8 @@ def resource_texture_hash(name):
 
 
 def resolve_resource_indices(node, table):
+    """Turns every widget's resourceIndex into a resourceRef, and the texture hash
+    where the resource has a name."""
     if table is None:
         return
     records = table.get("records", [])
@@ -296,6 +273,7 @@ def resolve_resource_indices(node, table):
 
 
 def collect_widgets(node, out):
+    """Flattens the widget tree into `out`, in file order."""
     if "widget" in node:
         out.append(node["widget"])
     for c in node.get("_containers", []):
@@ -303,6 +281,7 @@ def collect_widgets(node, out):
 
 
 def parse_fng(path):
+    """Parses one .fng file into the dictionary main() dumps as JSON."""
     with open(path, "rb") as f:
         buf = f.read()
 

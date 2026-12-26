@@ -1,3 +1,9 @@
+// The AI drivers: turn "steer at this point, hold this speed" into steering,
+// throttle and brake for carsim. Three parts:
+//   - PsychoDriver, which drives racers and traffic (aidriver_*)
+//   - the speed profile, a speed limit every few metres of a route (aispeed_*)
+//   - DriftDriver, which slides an AI car round a drift event (aidrift_*)
+// See aidriver.h for the overview and docs/retail_ai_driver.md for the decode.
 #include "aidriver.h"
 
 #include <math.h>
@@ -16,8 +22,8 @@ static float clampf(float v, float lo, float hi) {
 	return v < lo ? lo : (v > hi ? hi : v);
 }
 
-// Table::GetValue (0x801A4EC8), the same reader carsim.c uses: n samples
-// spread evenly over [min, max], linear between, clamped at both ends.
+// Reads a table of n samples spread evenly over [min, max], linear between and
+// clamped at both ends (retail Table::GetValue, 0x801A4EC8; carsim.c has the same).
 static float tableGet(const float* d, int n, float min, float max, float x) {
 	float t = (x - min) * ((float)(n - 1) / (max - min));
 	if (t <= 0.0f) return d[0];
@@ -26,8 +32,8 @@ static float tableGet(const float* d, int n, float min, float max, float x) {
 	return d[i] + (t - (float)i) * (d[i + 1] - d[i]);
 }
 
-// Graph::GetValue (0x801A5214): a point list walked linearly, clamped outside
-// the first and last x.
+// Reads a list of (x, y) points, linear between and clamped outside the first
+// and last x (retail Graph::GetValue, 0x801A5214).
 static float graphGet(const float (*p)[2], int n, float x) {
 	if (x <= p[0][0]) return p[0][1];
 	for (int i = 1; i < n; i++) {
@@ -41,26 +47,27 @@ static float graphGet(const float (*p)[2], int n, float x) {
 }
 
 // ---------------------------------------------------------------------------
-// The engine's own numbers. Every array here was read out of Speed.elf; see
-// docs/retail_ai_driver.md for where each one came from.
+// Tuning data, all read out of Speed.elf; docs/retail_ai_driver.md says where
+// each one came from.
 
-// The 7-wide driving-style arrays, indexed by GetMovementIndex (0x8001FA8C)
-// on the car's movement mode: 1 on the PhysicsMover (mode 1); on the
-// MellowMover (mode 3) 0, or 4 for a car in control mode 4 -- traffic; 3 on
-// the TrafficMover (mode 2). A circuit or sprint racer is only ever on the
-// first two (opponent.h), a traffic car on the last two (traffic.h).
+// Picks the driving style: the column of the 7-wide arrays below. A racer is 1
+// on the PhysicsMover and 0 on the MellowMover; traffic is 3 on the
+// TrafficMover and 4 on the MellowMover (retail GetMovementIndex, 0x8001FA8C).
 static int movementIndex(const AiDriver* d, const CarSim* s) {
 	if (d->trafficMover) return 3;
 	if (s->mellow) return d->traffic ? 4 : 0;
 	return 1;
 }
 
+// The fixed steering gains on the error, its integral and its rate.
 static const float kSteerP[7] = { 0.9f, 1.0f, 0.8f,  0.7f, 0.85f, 0.5f, 0.0f };
 static const float kSteerI[7] = { 0.2f, 0.0f, 0.1f,  1.42f, 0.79f, 1.0f, 0.0f };
 static const float kSteerD[7] = { 0.3f, 0.08f, 0.18f, 0.0f, 0.12f, 0.0f, 0.0f };
+// Look-ahead for the traffic styles: seconds of travel, and its floor in metres.
 static const float kAheadSec[7] = { 0.55f, 0.4f, 0.35f, 0.55f, 0.9f, 0.4f, 0.0f };
 static const float kAheadMin[7] = { 15.0f, 15.0f, 15.0f, 5.0f, 9.0f, 15.0f, 0.0f };
 
+// The fixed throttle gains (P, I, D), one set for speeding up and one for slowing.
 static const float kThrPAcc[7] = { 0.1f, 0.1f, 0.1f, 0.1f, 0.005f, 0.1f, 0.1f };
 static const float kThrIAcc[7] = { 0.02f, 0.02f, 0.02f, 0.02f, 0.005f, 0.02f, 0.02f };
 static const float kThrDAcc[7] = { 0.02f, 0.02f, 0.01f, 0.01f, 0.01f, 0.01f, 0.01f };
@@ -68,19 +75,21 @@ static const float kThrPDec[7] = { 0.1f, 0.1f, 0.1f, 0.1f, 0.005f, 0.1f, 0.1f };
 static const float kThrIDec[7] = { 0.02f, 0.02f, 0.02f, 0.02f, 0.0f, 0.02f, 0.02f };
 static const float kThrDDec[7] = { 0.02f, 0.02f, 0.01f, 0.01f, 0.008f, 0.01f, 0.01f };
 
-// The Tables, all 10 samples over [0, 160] m/s unless noted.
+// Tables by speed: 10 samples over [0, 160] m/s unless noted. In order: the most
+// the throttle may move (per second), the look-ahead (m), the most the wheel may
+// turn (degrees), and the drift styles' steering rate.
 static const float kThrottleSpeed[10] = { 30, 15, 7.5f, 6, 6, 6, 6, 6, 6, 6 };
 static const float kSteerTo[10] =
 	{ 22.8972f, 22.8972f, 24, 27.9f, 33, 39, 45.8f, 49.4f, 53.1f, 55.9f };
 static const float kSteerRange[10] = { 45, 30, 5.5f, 5, 3, 2, 2, 2, 2, 2 };
 static const float kSteerSpeedVsCar[10] =
 	{ 4, 3, 2, 1, 0.45f, 0.14f, 0.1f, 0.1f, 0.1f, 0.1f };
-// 20 samples over [0, 95] degrees; every one is 1.0 in the shipped image, so
-// this is an identity today. Kept because the lookup is retail's.
+// By angle error, 20 samples over [0, 95] degrees. All 1.0 in the shipped game, so
+// it changes nothing; kept because retail does the lookup.
 static const float kSteerSpeedVsAngle[20] = {
 	1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1
 };
-// Indexed by car class, not speed: 2 samples over [0, 3]. Real on the
+// Look-ahead scale by car class (2 samples over [0, 3]), not speed: Real on the
 // PhysicsMover, Mellow on any other.
 static const float kSteerToScaleReal[2] = { 1.3f, 1.1f };
 static const float kSteerToScaleMellow[2] = { 0.6f, 1.1f };
@@ -94,56 +103,57 @@ static const float kPidDerivative[10] =
 	{ 0.0f, 0.07583f, 0.07583f, 0.07383f, 0.0604f, 0.04698f, 0.04698f, 0.04027f,
 	  0.04027f, 0.04027f };
 
-// The Graphs.
+// Graphs, as (x, y) points. This one blends from the heading error to the
+// direction-of-travel error between 5 and 10 m/s.
 static const float gPidHeadingBlend[2][2] = { { 5.0f, 0.0f }, { 10.0f, 1.0f } };
-// HeadingErrorModelGraph (r13-0x5404): how fast, in degrees a second, a
-// heading error of so many degrees should be closing -- half of it a second,
-// never more than 5.
+// How fast (degrees a second) a heading error of x degrees should be closing:
+// half of it a second, never more than 5 (HeadingErrorModelGraph, r13-0x5404).
 static const float gHeadingErrorModel[10][2] = {
 	{ 0, 0 }, { 1, -0.5f }, { 3, -1.5f }, { 5, -2.5f }, { 10, -5 },
 	{ 50, -5 }, { 60, -5 }, { 70, -5 }, { 80, -5 }, { 90, -5 }
 };
-// VelocityErrorModelGraph (r13-0x53FC): how fast, in m/s a second, a speed
-// error (speed less the desired speed) should be closing.
+// How fast (m/s a second) a speed error, speed less desired speed, should be
+// closing (VelocityErrorModelGraph, r13-0x53FC).
 static const float gVelocityErrorModel[9][2] = {
 	{ -20, 100 }, { -10, 10 }, { -5, 7 }, { -2, 3 }, { 0, 0 },
 	{ 2, 0 }, { 10, -3 }, { 20, -10 }, { 30, -100 }
 };
 
-// fSteeringIntegralClamp (0x8046F9FC), six degrees.
-// The non-drift steering rate, 0x80317614 -- normalised units per second.
+// The non-drift steering rate in normalised units a second (0x80317614), and the
+// clamp on the steering integral, six degrees (fSteeringIntegralClamp, 0x8046F9FC).
 #define AI_STEER_RATE 100.0f
 #define AI_STEER_INTEGRAL_CLAMP 0.10471975f
 // fThrottleDerivativeClamp (0x8046CE64) and fPsychoMaxBrake (0x8046CE68).
 #define AI_THROTTLE_DERIV_CLAMP 10.0f
 #define AI_MAX_BRAKE 1.0f
-// GetSteeringError's lateral arm (0x8031757C).
+// Metres ahead at which a lateral offset is turned into an angle (0x8031757C).
 #define AI_LATERAL_ARM 5.0f
-// The slip window RecordWheelSlip ignores (0x80317590 / 0x80317594).
+// Wheel slip within +/- this is ignored by recordWheelSlip (0x80317590 / 0x80317594).
 #define AI_SLIP_WINDOW 4.0f
-// Drive's steer-away: a Collision touched within this long (0x803175FC), and
-// older than this (0x80317618), against a car slower than this (0x8031761C,
-// 60 mph) or a wall.
+// When steerAway takes over: a contact touched within LIVE seconds and older than
+// AGE seconds, against a wall or a car slower than CAR m/s (60 mph)
+// (0x803175FC, 0x80317618, 0x8031761C).
 #define AI_STEERAWAY_LIVE 0.1f
 #define AI_STEERAWAY_AGE  0.6f
 #define AI_STEERAWAY_CAR  26.821636f
 
-// fSmoothCurvatureCarFriction / fSmoothCurvatureCarBraking (0x80339174 /
-// 0x80339164), by car class.
+// By car class, 0 the quickest: the grip (g) corners are planned on, and the
+// braking (m/s^2) (fSmoothCurvatureCarFriction 0x80339174, ...CarBraking 0x80339164).
 static const float kClassFriction[4] = { 3.7f, 3.4f, 3.1f, 2.8f };
 static const float kClassBraking[4] = { 12.0f, 10.6f, 9.3f, 8.0f };
-// PerformanceClassRange (0x80333638).
+// Performance points above which a car moves up a class (PerformanceClassRange,
+// 0x80333638).
 static const float kClassRange[4] = { 0.0f, 273.0f, 401.0f, 500.0f };
 
 // ---------------------------------------------------------------------------
-// Average and PidError.
+// The error memory: short averages, and the P, I and D built from them.
 
 static void avgInit(AiAverage* a, int cap) {
 	memset(a, 0, sizeof(*a));
 	a->cap = (u8)(cap > AI_AVG_MAX ? AI_AVG_MAX : cap);
 }
 
-// Average::Record (0x801A571C).
+// Adds a sample, dropping the oldest once full (retail Average::Record, 0x801A571C).
 static void avgRecord(AiAverage* a, float v) {
 	if (a->count < a->cap) a->count++;
 	a->sum = a->sum + v - a->d[a->idx];
@@ -152,8 +162,8 @@ static void avgRecord(AiAverage* a, float v) {
 	a->avg = a->sum / (float)a->count;
 }
 
-// Average::Reset (0x801A57C0): every slot takes `v`, and the count goes back
-// to zero so the next average is over the samples since the reset.
+// Fills every slot with `v` and sets the count back to zero. The sum stays at a
+// full buffer's worth, as in retail (Average::Reset, 0x801A57C0).
 static void avgReset(AiAverage* a, float v) {
 	for (int i = 0; i < a->cap; i++) a->d[i] = v;
 	a->count = 0;
@@ -174,8 +184,7 @@ static void pidReset(AiPidError* p) {
 	p->last = p->prev = 0.0f;
 }
 
-// PidError::Reset(v): ResetIntegral(v) then ResetDerivative(v). Each puts
-// `last` back to 0 and `prev` to v, and fills its own Average with v.
+// Restarts the integral and derivative from `v` (retail PidError::Reset(v)).
 static void pidResetTo(AiPidError* p, float v) {
 	avgReset(&p->integ, v);
 	avgReset(&p->deriv, v);
@@ -183,10 +192,10 @@ static void pidResetTo(AiPidError* p, float v) {
 	p->prev = v;
 }
 
-// PidError::Record (0x801A5C18). The first Average takes the frame time, the
-// second the trapezoidal dt*error, the third the error's rate of change.
-// `noDeriv` / `noInteg` (its two bools) record a 0 in that Average instead,
-// for a frame where the error jumped because its target did.
+// Records a frame's error: the frame time, the trapezoidal dt * error, and the
+// error's rate of change (retail PidError::Record, 0x801A5C18). noDeriv / noInteg
+// record a 0 there instead, for a frame where the error jumped because its
+// target did.
 static void pidRecordEx(AiPidError* p, float err, float dt, bool noDeriv, bool noInteg) {
 	float prev = p->last;
 	p->last = err;
@@ -201,8 +210,8 @@ static void pidRecord(AiPidError* p, float err, float dt) {
 	pidRecordEx(p, err, dt, false, false);
 }
 
-// What Drive and CalcThrottleAndBrake read back as the integral term:
-// integ.sum * count / (K * dt.sum), and zero before the first sample.
+// The integral term as retail reads it back: integ.sum * count / (K * dt.sum), and
+// zero before the first sample.
 static float pidIntegral(const AiPidError* p) {
 	if (p->integ.count == 0) return 0.0f;
 	float den = p->k * p->dt.sum;
@@ -210,13 +219,11 @@ static float pidIntegral(const AiPidError* p) {
 	return p->integ.sum * (float)p->integ.count / den;
 }
 
-// PORT (TASKS.md #550): the derivative a racer steers on, averaged over the
-// time retail's five samples cover. Retail records a PidError once a 60 Hz
-// frame, so its Average of five spans 1/12 s; the port records once a drawn
-// frame (20..30 a second on the New 3DS), where five span 0.17..0.25 s. That
-// lag on the steering's damping rocked every racer side to side on a straight
-// (the sim's straights: yaw 12.6 deg/s rms, 3 swings a second). The newest
-// samples that fit AI_DERIV_SEC are averaged instead, at least one.
+// The error's rate of change, averaged over the last AI_DERIV_SEC seconds.
+// PORT: retail averages five samples at 60 Hz, 1/12 s. At the port's 20-30 fps
+// five samples span two or three times that, and the lag in the steering's
+// damping makes cars weave down straights. So the average is by time, using at
+// least one sample.
 #define AI_DERIV_SEC (5.0f / 60.0f)
 static float pidDerivRecent(const AiPidError* p, float dt) {
 	const AiAverage* a = &p->deriv;
@@ -233,16 +240,15 @@ static float pidDerivRecent(const AiPidError* p, float dt) {
 }
 
 // ---------------------------------------------------------------------------
-// AdaptivePIDControllerBase / Complicated: the circuit and sprint steering.
-// Adaptation rule 0 is the only one PsychoDriver asks for, so it is the only
-// one here.
+// The self-tuning controller (AdaptivePIDControllerBase / Complicated). Only
+// adaptation rule 0 is here, the only one PsychoDriver uses.
 
-// AverageWindow(0.2 s, 45 a second): (int)(0.2 x 45 + 0.5) slots.
+// The averaging window: 0.2 s at 45 samples a second.
 #define AI_APID_WINDOW_SEC 0.2f
 #define AI_APID_WINDOW_CAP 9
 
-// The base constructor (0x8003014C); Complicated's (0x80030B74) zeroes the
-// terms. PsychoDriver's own figures are Drive's, set every frame (apidLimits).
+// Default limits and rates (retail constructors 0x8003014C / 0x80030B74). The
+// real ones are set every frame, by apidLimits for the steering.
 static void apidInit(AiAdaptivePid* c) {
 	memset(c, 0, sizeof(*c));
 	c->window = 0.2f;
@@ -257,9 +263,9 @@ static void apidInit(AiAdaptivePid* c) {
 	carsim_window_init(&c->errRate, AI_APID_WINDOW_CAP, AI_APID_WINDOW_SEC);
 }
 
-// GetSensitivityDerivative (0x80030878): how the error has been moving over
-// how coefficient `rate` has, or just which way the error moves while the
-// coefficient has not.
+// How the error responds to a coefficient: the error's rate over the coefficient's
+// `rate`, or just the sign of the error's rate while the coefficient is not moving
+// (retail GetSensitivityDerivative, 0x80030878).
 static float apidSensitivity(const AiAdaptivePid* c, float rate) {
 	const float e = c->errRate.avg;
 	if (fabsf(rate) > 1e-9f) return clampf(e / rate, -1000.0f, 1000.0f);
@@ -267,9 +273,9 @@ static float apidSensitivity(const AiAdaptivePid* c, float rate) {
 	return e <= 0.0f ? -1.0f : 1.0f;
 }
 
-// UpdateBase (0x80030444), through Complicated's Update (0x80030C44), whose
-// error is the caller's two arguments' difference. `t` is the world clock:
-// each `window` seconds of it tune the next term in turn.
+// Tunes one coefficient a little, from how the error is moving. `t` is the world
+// clock: the terms take turns, `window` seconds each (retail UpdateBase,
+// 0x80030444).
 static void apidUpdate(AiAdaptivePid* c, float err, float dt, float t) {
 	const int i = (int)(t / c->window) % AI_APID_TERMS;
 	float dcoef = 0.0f;
@@ -285,7 +291,7 @@ static void apidUpdate(AiAdaptivePid* c, float err, float dt, float t) {
 	c->lastErr = err;
 }
 
-// GetOutput (0x80030634).
+// The controller's output: the sum of coefficient * clamped term (0x80030634).
 static float apidOutput(const AiAdaptivePid* c) {
 	float out = 0.0f;
 	for (int i = 0; i < AI_APID_TERMS; i++)
@@ -293,9 +299,9 @@ static float apidOutput(const AiAdaptivePid* c) {
 	return out;
 }
 
-// The limits Drive sets before every update (0x8002015C..0x800202A8): the
-// PhysicsMover's (an SUV's, Car +0xC's +0x88A, higher), Street X's on any
-// other mover, or the MellowMover's.
+// Sets the steering controller's limits for this frame: one set for the
+// PhysicsMover (higher for an SUV), and on any other mover one for Street X and
+// one for the rest (0x8002015C..0x800202A8).
 static void apidLimits(const AiDriver* d, const CarSim* s, AiAdaptivePid* c) {
 	float pLo, pHi, iHi, dLo, dHi;
 	c->window = 0.2f;
@@ -352,7 +358,7 @@ float aidriver_class_braking(int carClass) {
 
 void aidriver_init(AiDriver* d, int carClass) {
 	memset(d, 0, sizeof(*d));
-	// PsychoDriver's constructor (0x8001EFF4) gives every PidError K = 1.
+	// Retail's constructor (0x8001EFF4) gives every PidError K = 1.
 	pidInit(&d->heading, 1.0f);
 	pidInit(&d->lateral, 1.0f);
 	pidInit(&d->blended, 1.0f);
@@ -363,9 +369,8 @@ void aidriver_init(AiDriver* d, int carClass) {
 	d->dirState = 1;
 	d->carClass = carClass < 0 ? 0 : (carClass > 3 ? 3 : carClass);
 	apidInit(&d->steer);
-	// AdaptivePIDControllerSimple's constructor (0x8003094C), called with
-	// nThrottleIntegralTerms / nThrottleDerivativeTerms (4 / 4): its PidError
-	// keeps four samples and K = 30.
+	// The throttle controller's own error memory is the exception: four samples
+	// and K = 30 (AdaptivePIDControllerSimple, 0x8003094C).
 	apidInit(&d->throttleAdaptive);
 	pidInit(&d->throttleSpeed, 30.0f);
 	d->throttleSpeed.dt.cap = d->throttleSpeed.integ.cap = d->throttleSpeed.deriv.cap = 4;
@@ -392,15 +397,16 @@ float aidriver_lookahead(const AiDriver* d, const CarSim* s, float speed) {
 			(float)d->carClass);
 }
 
-// bATan (0x8005961C) in radians, then RadianWrap: the signed angle from `b`
-// to `a`, in (-pi, pi].
+// Wraps an angle in radians into (-pi, pi].
 static float wrapPi(float a) {
 	while (a > (float)M_PI) a -= 2.0f * (float)M_PI;
 	while (a <= -(float)M_PI) a += 2.0f * (float)M_PI;
 	return a;
 }
 
-// PsychoDriver::GetSteeringError (0x8001F7DC).
+// The three steering errors, in radians: the car's heading against the bearing to
+// the target, the same blended towards its direction of travel as speed rises, and
+// the lateral offset as an angle (retail GetSteeringError, 0x8001F7DC).
 static void steeringError(const AiDriver* d, const CarSim* s, float speed,
 		float* outHeading, float* outBlended, float* outLateral) {
 	float bearing = atan2f(d->steerTo[1] - s->pos[1], d->steerTo[0] - s->pos[0]);
@@ -425,8 +431,9 @@ void aidriver_clear_steering(AiDriver* d, const CarSim* s) {
 	pidResetTo(&d->blended, eB);
 }
 
-// PsychoDriver::RecordWheelSlip (0x8001FAF0): only the wheels whose slip is
-// outside +/-4 count, which is retail's way of ignoring ordinary cornering.
+// Records how much the wheels are slipping, for traction control. Slip inside
+// +/- AI_SLIP_WINDOW is ordinary cornering and is skipped (retail RecordWheelSlip,
+// 0x8001FAF0).
 static void recordWheelSlip(AiDriver* d, const CarSim* s, float dt, float vfwd) {
 	float sumSigned = 0.0f, sumAbs = 0.0f;
 	for (int i = 0; i < CARPHYS_WHEELS; i++) {
@@ -440,23 +447,14 @@ static void recordWheelSlip(AiDriver* d, const CarSim* s, float dt, float vfwd) 
 	pidRecord(&d->slipAbs, sumAbs, dt);
 }
 
-// Drive's steering for a circuit or sprint racer (0x80020050..0x80020398):
-// the self-tuning controller over the blended P, I and D. The error it tunes
-// out is how fast the heading error closes, in degrees a second, against
-// HeadingErrorModelGraph; below 10 m/s forward its coefficients are the speed
-// tables', every frame.
+// Self-tuning steering for a circuit or sprint racer (0x80020050..0x80020398).
+// Tunes on how fast the heading error closes against gHeadingErrorModel. Below
+// 10 m/s forward the coefficients come from the speed tables instead.
 //
-// PORT (TASKS.md #280): off. Retail tunes it against its own drive target,
-// FuturePoints with its corner smoothing; the port's target is the line at
-// the look-ahead, cut back to as little as 8 m through a tight bend
-// (opponent.c's chordAhead), and steering at a point that close takes more
-// than the 0.4 the MellowMover lets the proportional term reach. On it, the
-// whole field across every track ran 3,241 s off the line and needed 87
-// unsticks; on the fixed weights, 121 s and 13. So every racer takes the
-// fixed-weight branch that retail keeps for the drift and drag styles.
-// #549: with FuturePoints ported it runs only on a retail target
-// (d->retailTarget), and there too the full field needed 50 unsticks to 32
-// and 172 s on the walls to 76 (solo no different). Still off.
+// PORT: switched off, so every racer uses the fixed gains retail keeps for the
+// drift and drag styles. Its proportional term is capped too low for the port's
+// close steering points in tight bends, and cars run off the line and get stuck
+// far more. It was no better on retail's own FuturePoints target (retailTarget).
 static const bool kSteerAdaptive = false;
 
 static float steerAdaptive(AiDriver* d, const CarSim* s, float speed, float vfwd,
@@ -480,19 +478,18 @@ static float steerAdaptive(AiDriver* d, const CarSim* s, float speed, float vfwd
 	return out;
 }
 
-// Drive with neither front wheel down (0x800203A0..0x800204D4): for 0.3 s
-// the wheel stays where it is, then it lines up with the way the car is
-// travelling, no more than 5 degrees either way on the MellowMover. The
-// controller's coefficients are held down meanwhile, so it lands gentle and
-// tunes itself back up.
+// Steering with neither front wheel on the ground (0x800203A0..0x800204D4): hold the
+// wheel for 0.3 s, then line it up with the direction of travel, within 5 degrees on
+// the MellowMover. The controller's coefficients are held down meanwhile so the
+// landing is gentle.
 static float steerAirborne(AiDriver* d, const CarSim* s, float curDeg, float vfwd) {
 	if (d->airSince < 0.0f) d->airSince = d->clock;
 	float cmd;
 	if (d->clock - d->airSince <= 0.3f) {
 		cmd = curDeg * DEG2RAD;
 	} else {
-		// CarState::GetYaw (0x801AA320): the heading less the direction of
-		// travel, 0 below 1 m/s forward.
+			// The heading less the direction of travel, 0 below 1 m/s forward
+			// (retail CarState::GetYaw, 0x801AA320).
 		cmd = vfwd < 1.0f ? 0.0f : -wrapPi(s->yaw - atan2f(s->vel[1], s->vel[0]));
 		if (s->mellow) cmd = clampf(cmd, -5.0f * DEG2RAD, 5.0f * DEG2RAD);
 	}
@@ -505,26 +502,14 @@ static float steerAirborne(AiDriver* d, const CarSim* s, float curDeg, float vfw
 	return cmd;
 }
 
-// AdaptivePIDControllerSimple (PsychoDriver +0x318): the throttle above
-// AI_THR_ADAPTIVE_SPEED. CalcThrottleAndBrake sets its limits every frame
-// (0x800212A8..0x80021354), then Update (0x80030AD4) records the speed error
-// in the controller's own PidError and tunes against how fast that error
-// closes, less VelocityErrorModelGraph's figure for it. The terms are that
-// PidError's (GetTerm, 0x80030A3C): the error, its integral and its rate.
-// Below 10 m/s the coefficients are -1, 0, 0 (0x800213A8), so a car under
-// way after a stop is on full throttle.
+// Self-tuning throttle above AI_THR_ADAPTIVE_SPEED: tunes on how fast the speed
+// error closes against gVelocityErrorModel. Below 10 m/s the coefficients are fixed
+// at -1, 0, 0 (AdaptivePIDControllerSimple, 0x80030AD4; limits 0x800212A8).
 //
-// PORT (TASKS.md #280): off, as the steering's is (kSteerAdaptive). Retail
-// tunes it against the speeds its FuturePoints carry; the port's limit is the
-// speed profile's, cornered on the tyres' own grip (aispeed_build), and on it
-// the rate term -- up to 0.6 of the throttle per m/s^2 -- brakes the car under
-// the limit wherever the limit falls, so the field arrives at each corner
-// bunched. Across every track, against the fixed weights on the same
-// profiles, it raced 1.2% slower and touched 3,719 times to 2,554 (485 s of
-// contact to 337), ran 65 s off the road to 44, and four racers left it on
-// 4101F and 4107B who otherwise did not.
-// #549: on FuturePoints alone (d->retailTarget) it was 0.5% slower with 45
-// unsticks to 32 across the full field. Still off.
+// PORT: switched off, as the steering's is. Over the port's speed profile the rate
+// term brakes the car below the limit wherever the limit falls, so the field bunches
+// up and touches in corners. On retailTarget alone it was still slower, with more
+// cars stuck.
 static const bool kThrottleAdaptive = false;
 #define AI_THR_ADAPTIVE_SPEED 30.0f   // 0x8031768C
 static float throttleAdaptive(AiDriver* d, float speed, float want, float dt) {
@@ -555,11 +540,10 @@ static float throttleAdaptive(AiDriver* d, float speed, float want, float dt) {
 	return apidOutput(c);
 }
 
-// PsychoDriver::CalcThrottleAndBrake (0x80021114). The gate in front of the
-// self-tuning branch (0x800211E8..0x800212A4) is open for an AI racer
-// (AdaptiveControlIsDesired: DriverInfo +4 is not 3) off line and outside the
-// drift and drag events, which is every racer here; the port keeps it shut
-// (kThrottleAdaptive), so every racer takes the fixed weights at any speed.
+// Works out the pedals for d->desired: a gain on the speed error, a limit on how far
+// the control moves in a frame, then traction control (retail CalcThrottleAndBrake,
+// 0x80021114). Retail uses the self-tuning branch for AI racers above 30 m/s; the
+// port keeps it shut (kThrottleAdaptive).
 static void calcThrottleAndBrake(AiDriver* d, const CarSim* s, float dt,
 		float speed, float* outThrottle, float* outBrake) {
 	const int mi = movementIndex(d, s);
@@ -624,14 +608,11 @@ static void calcThrottleAndBrake(AiDriver* d, const CarSim* s, float dt,
 	*outBrake = clampf(*outBrake, 0.0f, 1.0f);
 }
 
-// Drive's steer-away (0x800203F8..0x80020534), after the PID and only with a
-// front wheel down: a Collision on the body (Car+0x3C) still going and past
-// AI_STEERAWAY_AGE, against a wall or a car under AI_STEERAWAY_CAR, takes the
-// wheel instead -- PsychoSteeringRangeTable's lock at this speed, eased in
-// over the second after that, away from where it touched (WorldToCar's x).
-// The first one Drive comes to wins. PORT: carsim keeps a run of contact per
-// side of the body (recordTouch), so these are the four sides in
-// CARSIM_TOUCH_* order, not retail's Collisions in CollisionBody order.
+// Steers away from something the car has been leaning on: a contact that is still
+// going and older than AI_STEERAWAY_AGE, against a wall or a slow car, replaces
+// `cmd` with lock away from it, eased in over a second (0x800203F8..0x80020534).
+// PORT: carsim keeps one run of contact per side of the body, so the first side in
+// CARSIM_TOUCH_* order wins, not the first of retail's Collisions.
 static float steerAway(const CarSim* s, float sdir, float cmd) {
 	for (int c = 0; c < 4; c++) {
 		if (s->touchLast[c] < 0.0f) continue;
@@ -653,7 +634,7 @@ void aidriver_drive(AiDriver* d, const CarSim* s, float dt, CarSimInput* out) {
 	if (dt < 0.0001f) dt = 0.0001f;       // Drive's own floor (0x8031759C)
 	d->clock += dt;                       // WorldTimer runs before GO too
 
-	// CarDriver +0x1C4 read back as degrees, wrapped the way Drive wraps it.
+	// The stored wheel angle in degrees, wrapped to -180..180.
 	float curDeg = (float)d->steerU16 * (360.0f / 65536.0f);
 	if (curDeg > 180.0f) curDeg -= 360.0f;
 
@@ -667,10 +648,8 @@ void aidriver_drive(AiDriver* d, const CarSim* s, float dt, CarSimInput* out) {
 	out->aiDriver = true;
 	out->gear = -1;
 
-	// Still on the grid: hold everything, as RaceCarController does before GO.
-	// The handbrake and not the brake -- carsim's brake pedal is also reverse
-	// from a standstill (RealDriver), so a driver standing on it before GO
-	// backs its car off the line instead of holding it there.
+	// Still on the grid: hold the car on the handbrake. Not the brake pedal, which
+	// is also reverse from a standstill and would back the car off the line.
 	if (!d->racing) {
 		d->prevThrottle = d->prevBrake = 0.0f;
 		out->steerAngleU16 = d->steerU16;
@@ -679,11 +658,9 @@ void aidriver_drive(AiDriver* d, const CarSim* s, float dt, CarSimInput* out) {
 	}
 
 	// ---- steering
-	// The drift and drag styles (index 3 / 4: cr5 in Drive) steer on fixed
-	// weights and the rate tables; every other style, which is every racer
-	// in a circuit or sprint, through the self-tuning controller -- which the
-	// port leaves off (kSteerAdaptive). (Movement mode 4 and index 5, a timed
-	// steering action, take the fixed weights too; no car here is in either.)
+	// Retail steers the drift and drag styles (index 3 / 4) on fixed gains and
+	// everything else through the self-tuning controller, which the port leaves
+	// off (kSteerAdaptive).
 	const int mi = movementIndex(d, s);
 	const bool drifting = ((unsigned)(mi - 3)) <= 1u;
 	float P = 0.0f, cmd;
@@ -695,8 +672,8 @@ void aidriver_drive(AiDriver* d, const CarSim* s, float dt, CarSimInput* out) {
 		pidRecord(&d->lateral, eL, dt);
 		pidRecord(&d->blended, eB, dt);
 
-		// The squared-error blend of the heading and velocity-blended errors.
-		// Pulling opposite ways, the driver trusts the heading error alone.
+		// Blend the two errors by their squares. If they pull opposite ways, trust
+		// the heading error alone.
 		float e1 = d->heading.last, e2 = d->blended.last;
 		float wH = 1.0f, wB = 0.0f;
 		if (e1 * e2 >= 0.0f) {
@@ -722,10 +699,8 @@ void aidriver_drive(AiDriver* d, const CarSim* s, float dt, CarSimInput* out) {
 	cmd = clampf(cmd, -45.0f * DEG2RAD, 45.0f * DEG2RAD);
 
 	// ---- which way to drive (0x80020654..0x80020730)
-	// Retail decides the pedals here, between the steering command and its
-	// range, because backing up turns the wheel the other way: in reverse the
-	// tail leads, so the lock that would swing the nose toward the point
-	// swings it away.
+	// This sits between the steering command and its range because backing up
+	// turns the wheel the other way.
 	pidRecord(&d->throttle, fabsf(d->desired) - speed, dt);
 	recordWheelSlip(d, s, dt, vfwd);
 
@@ -764,30 +739,14 @@ void aidriver_drive(AiDriver* d, const CarSim* s, float dt, CarSimInput* out) {
 	}
 	if (calc) calcThrottleAndBrake(d, s, dt, speed, &thr, &brk);
 
-	// The range on offer now, and how fast the wheel may move toward it.
-	//
-	// Everything from here to the store into +0x1C4 branches on cr4 in the
-	// retail function (0x80020920 / 0x80020a00 / 0x80020aa4), and cr4 is
-	// `(unsigned)(GetMovementIndex() - 3) <= 1` -- the drift and drag styles.
-	// A normal driver, which is every racer in a circuit or sprint, takes the
-	// other side of all three:
-	//
-	//   * the steering range still comes from PsychoSteeringRangeTable, max'd
-	//     with 0 and min'd with 45 (0x80020998);
-	//   * the wheel may move 100 normalised units a second (0x80020a7c), not
-	//     the SpeedVsCarSpeed x SpeedVsAngleError product -- at any frame rate
-	//     that is no limit at all, so the wheel simply goes where the PID
-	//     asks and the rate tables, and the rule that doubles the rate coming
-	//     back toward centre, belong to the drift styles alone;
-	//   * and the car's own steering scale (CarPhysicsInfo control +0x270) is
-	//     NOT applied (0x80020aa4 skips it).
-	//
-	// Both of the last two matter: `cur` is the stored angle over the range,
-	// so scaling only the way back out multiplies the angle by +0x270 every
-	// frame. With a real rate limit that settles at a small offset, but a
-	// nudge past it winds the wheel up to the 180 degree wrap and parks it
-	// there -- which is exactly what the port did before this was checked
-	// against the disassembly.
+	// ---- move the wheel toward the command
+	// The range on offer at this speed, and how fast the wheel may move in it.
+	// Only the drift styles use the rate tables and the car's own steering scale.
+	// A normal racer gets AI_STEER_RATE, which is no real limit, and no scale
+	// (0x80020920 / 0x80020A00 / 0x80020AA4).
+	// Don't apply the scale to a normal racer: `cur` is the stored angle over the
+	// range, so it would compound every frame and wind the wheel up until it
+	// wraps at 180 degrees.
 	float range = clampf(tableGet(kSteerRange, 10, 0.0f, 160.0f, sdir), 0.0f, 45.0f);
 	if (range <= 0.0f) range = 45.0f;
 	float cur = curDeg / range;
@@ -822,48 +781,38 @@ void aidriver_drive(AiDriver* d, const CarSim* s, float dt, CarSimInput* out) {
 // The speed profile.
 
 #define AISPEED_STEP 5.0f
+// Metres between the profile's samples.
 
-// How far either side of a sample its curvature triangle reaches. Retail does
-// not choose this: a CurvaturePoint IS a TrackRoutePoint, so the triangle is
-// the two route segments meeting there, and on Bayview's Routes files those
-// segments run a median 14.8 m (mean 18.9, p10 6.4, p90 39.9). Measured at
-// AISPEED_STEP instead, the triangle spans 10 m -- three times finer than
-// anything retail's tool ever saw -- and on the racing line, which weaves a
-// metre or two as the authored offsets change, that reads the weave as
-// corners. The profile stays at AISPEED_STEP so the braking and acceleration
-// scrub keeps its resolution; only the curvature is measured at retail's.
-// PORT: one span for the whole route, where retail's varies with the data --
-// EA put points closer together where the road bends, so retail sees a tight
-// corner over about 6 m and a straight over 40. The median is the compromise:
-// against retail this reads the tightest corners a little wider than they are.
-// PORT (TASKS.md #280): on a line the span, and the braking and acceleration
-// between samples, are the line's own metres (ailine_along), as retail's are
-// its route points' -- the same along the race route's road, and the only
-// measure that sees a corner where the line leaves it.
+// How far (m) either side of a sample its curvature is measured. Retail measures
+// across neighbouring route points, a median 14.8 m apart in Bayview's Routes
+// files. Measuring at AISPEED_STEP would read the racing line's small weaves as
+// corners.
+// PORT: one span for the whole route. Retail's points are closer together in bends,
+// so the tightest corners read a little wider here than they do there. On a line,
+// the span is metres along the line (ailine_along), as retail's is.
 #define AISPEED_CURV_SPAN 15.0f
-// How much of the tyres' grip the profile plans a corner on (TASKS.md #280).
+// How much of the tyres' grip the profile plans a corner on, 0..1.
 #define AISPEED_GRIP_USE 1.0f
 // PORT: the forward pass's acceleration for a car with no drivetrain record,
 // m/s^2 -- retail always has the RidePhysicsInfo table.
 #define AISPEED_ACCEL_NONE 4.0f
 
 struct AiSpeedProfile {
+	// n samples, `step` metres apart, over a route `len` metres long
 	int   n;
 	float step;
 	float len;
 	bool  loops;
-	float min;
+	float min;              // the slowest sample
 	float fr, brake, top;   // what it was planned on, for aispeed_corner
-	// m/s; the array runs on past this. Floats as retail's FuturePoints keep
-	// them: TASKS.md #280, rounded to whole m/s the limit rose in steps, and
-	// the throttle's derivative read every step as a lift.
+	// The limits in m/s; the array runs on past this. Keep them as floats: rounded
+	// to whole m/s the limit rises in steps, and the throttle lifts at every one.
 	float v[1];
 };
 
-// Curvature (0x801FA46C): the circumscribed circle through three points, as
-// 1/R, signed by which way the middle point bends. Retail builds the two
-// perpendicular bisectors and intersects them; this is the same circle, taken
-// from the triangle's area so there is no line-intersection special case.
+// Signed curvature (1/R) of the circle through three points; the sign is which way
+// the middle one bends. Retail intersects two bisectors, this uses the triangle's
+// area, for the same circle without the parallel-line case (Curvature, 0x801FA46C).
 static float curvature(const float a[2], const float b[2], const float c[2]) {
 	float abx = b[0] - a[0], aby = b[1] - a[1];
 	float bcx = c[0] - b[0], bcy = c[1] - b[1];
@@ -875,15 +824,14 @@ static float curvature(const float a[2], const float b[2], const float c[2]) {
 	if (den < 1e-6f) return 0.0f;
 	float cross = abx * bcy - aby * bcx;      // twice the signed area
 	if (fabsf(cross) < 1e-6f) return 0.0f;    // three points in a line
-	// R = abc / (4 * area); TASKS.md #280: this read abc / (2 * area), twice
-	// the radius, and every corner was planned at twice the class's grip.
+	// R = abc / (4 * area), and `cross` is already twice the area.
 	float r = den / (2.0f * fabsf(cross));
 	if (r < 0.001f) r = 0.001f;               // retail's floor (0x80337548)
 	return (cross < 0.0f ? -1.0f : 1.0f) / r;
 }
 
-// GetSpeedLimitForCurvature (0x801FA2E4): sqrt(friction * g / curvature),
-// with the curvature floored so the answer never passes `maxSpeed`.
+// The speed a corner can be taken at: sqrt(friction * g / curvature), at most
+// maxSpeed (retail GetSpeedLimitForCurvature, 0x801FA2E4).
 static float speedLimitForCurvature(float friction, float curv, float maxSpeed) {
 	float a = friction * 9.8f;
 	float cMin = a / (maxSpeed * maxSpeed);
@@ -893,8 +841,8 @@ static float speedLimitForCurvature(float friction, float curv, float maxSpeed) 
 	return v2 > 5e-11f ? sqrtf(v2) : 0.0f;
 }
 
-// The acceleration table at `speed`: Table::GetValue over [0, top], held at
-// either end -- past the table's top the car pulls nothing more.
+// The car's acceleration at `speed`, from its table over [0, top] m/s. Held at
+// either end.
 static float accelAt(const float* accel, float top, float speed) {
 	if (!accel || !(top > 0.0f)) return AISPEED_ACCEL_NONE;
 	float x = speed / top * (float)(CARSIM_ACCEL_N - 1);
@@ -929,8 +877,8 @@ AiSpeedProfile* aispeed_build(const RaceRoute* r, const AiLine* line, int carCla
 	float* run = (float*)malloc(sizeof(float) * (size_t)n);   // metres to the next sample
 	if (!pos || !v || !run) { free(pos); free(v); free(run); free(p); return NULL; }
 
-	// Each CurvaturePoint at its own driving-line offset, so the curvature is
-	// the racing line's and not the spline's (see the header).
+	// Sample positions, each at its own racing-line offset, so the curvature is the
+	// racing line's and not the spline's.
 	int onLine = 0;
 	for (int i = 0; i < n; i++) {
 		const float d = (float)i * AISPEED_STEP;
@@ -951,8 +899,8 @@ AiSpeedProfile* aispeed_build(const RaceRoute* r, const AiLine* line, int carCla
 		pos[2 * i + 1] = xy[1];
 	}
 
-	// CurvaturePoint::CalculateSpeedLimits: the cornering limit, point by point.
-	// PORT: no more than the tyres hold (see the header).
+	// The cornering limit, point by point (CurvaturePoint::CalculateSpeedLimits).
+	// PORT: on no more grip than the tyres hold (see the header).
 	float fr = kClassFriction[carClass];
 	if (grip > 0.0f && grip * AISPEED_GRIP_USE < fr) fr = grip * AISPEED_GRIP_USE;
 	int span = (int)(AISPEED_CURV_SPAN / AISPEED_STEP + 0.5f);
@@ -981,11 +929,9 @@ AiSpeedProfile* aispeed_build(const RaceRoute* r, const AiLine* line, int carCla
 		if (run[i] < 0.0f) run[i] = 0.0f;
 	}
 
-	// ScrubSpeeds (0x80036CD8): walk backwards so a corner slows the straight
-	// before it, then forwards so the car is not asked to accelerate harder
-	// than it can. The braking figure is retail's own, by class (GetCarBraking);
-	// the acceleration is the car's own RidePhysicsInfo table, read at the
-	// speed the car is leaving the last sample with (carsim_accel_table).
+	// Walk backwards so a corner slows the straight before it, then forwards so the
+	// car is never asked to accelerate harder than it can. Braking is by car class;
+	// acceleration is the car's own table (retail ScrubSpeeds, 0x80036CD8).
 	float brake = kClassBraking[carClass];
 	p->fr = fr;
 	p->brake = brake;
@@ -1055,8 +1001,7 @@ float aispeed_corner(const AiSpeedProfile* p, float curv) {
 float aispeed_braking(const AiSpeedProfile* p) { return p ? p->brake : 0.0f; }
 float aispeed_friction(const AiSpeedProfile* p) { return p ? p->fr : 0.0f; }
 
-// For futurepoints.c (TASKS.md #549): the same Curvature and
-// GetSpeedLimitForCurvature its corners plan on.
+// Shared with futurepoints.c, which plans its corners the same way.
 float ai_curvature(const float a[2], const float b[2], const float c[2]) {
 	return curvature(a, b, c);
 }
@@ -1066,7 +1011,8 @@ float ai_speed_for_curvature(float friction, float curv, float maxSpeed) {
 int   aispeed_count(const AiSpeedProfile* p) { return p ? p->n : 0; }
 
 // ---------------------------------------------------------------------------
-// DriftDriver (#268 E step 5): Drive 0x80021E78, SetSteeringClamp 0x80021D60.
+// DriftDriver: holds a car in a slide down the line (Drive, 0x80021E78). The header
+// describes how it works.
 
 #define DRIFT_TWO_PI    6.28318531f
 #define DRIFT_U16_RAD   (DRIFT_TWO_PI / 65536.0f)   // 0x803177A0
@@ -1074,12 +1020,12 @@ int   aispeed_count(const AiSpeedProfile* p) { return p ? p->n : 0; }
 #define DRIFT_STEER_MAX (45.0f * DEG2RAD)           // SetSteeringClamp's
 #define DRIFT_STEER_RATE (360.0f * DEG2RAD)         // a second
 
-// x - floor(x / 2pi + 0.5) * 2pi: Drive's own wrap into [-pi, pi).
+// Wraps an angle into [-pi, pi), the way retail's Drive does.
 static float driftWrap(float x) {
 	return x - floorf(x / DRIFT_TWO_PI + 0.5f) * DRIFT_TWO_PI;
 }
 
-// bATan's u16, back in radians: 0..2pi.
+// Angle of (x, y) in 0..2pi, rounded to a 16-bit angle as retail's bATan does.
 static float driftATan(float x, float y) {
 	const float a = atan2f(y, x);
 	const u16 u = (u16)(s32)(a * (65536.0f / DRIFT_TWO_PI));
@@ -1103,8 +1049,8 @@ void aidrift_ahead(const CarSim* s, float lateral, float* d1, float* d2) {
 	*d2 = clampf(speed * 0.08f + a, 8.0f, 12.0f);
 }
 
-// SetSteeringClamp: the wheel turned toward `target` (rad) at no more than
-// 360 degrees a second, held to 45 degrees either way.
+// Turns the wheel toward `target` (rad) at up to 360 degrees a second, within
+// 45 degrees either way (retail SetSteeringClamp, 0x80021D60).
 static void driftSteer(AiDriftDriver* d, float target, float dt) {
 	const float cur = driftWrap((float)d->steerU16 * DRIFT_U16_RAD);
 	const float lim = dt * DRIFT_STEER_RATE;
@@ -1129,9 +1075,9 @@ void aidrift_drive(AiDriftDriver* d, const CarSim* s, float dt, const float* p1,
 		d->steerTo[0] = s->pos[0] + cosf(h) * 10.0f;
 		d->steerTo[1] = s->pos[1] + sinf(h) * 10.0f;
 	} else {
-		// The second point is the nearer (12 m against at least 15), so this
-		// heading runs back down the line; its term is 0 at any forward
-		// speed, as retail's.
+		// The second point is the nearer one (12 m against at least 15), so this
+		// heading points back down the line. Harmless: its term is 0 at any
+		// forward speed, in retail too.
 		if (p2)
 			lineH = driftATan(p2[0] - p1[0], p2[1] - p1[1]);
 		d->steerTo[0] = p1[0];
@@ -1139,6 +1085,7 @@ void aidrift_drive(AiDriftDriver* d, const CarSim* s, float dt, const float* p1,
 	}
 	const float aim = driftWrap(driftATan(d->steerTo[0] - s->pos[0], d->steerTo[1] - s->pos[1]));
 	const float heading = driftATan(s->rot[0][0], s->rot[0][1]);   // Car +0x41C
+	// Reverse once the point is this far off the nose; less if already reversing.
 	float thr = 120.0f * DEG2RAD;
 	if (d->gear == 0)
 		thr -= 30.0f * DEG2RAD;
@@ -1169,9 +1116,9 @@ void aidrift_drive(AiDriftDriver* d, const CarSim* s, float dt, const float* p1,
 				st = -st;
 			driftSteer(d, st, dt);
 		} else {
-			// The drift: a slip angle to hold, by how far the point is off
-			// the direction of travel, and the wheel and the e-brake on the
-			// slip's error from it.
+			// Drifting: pick a slip angle from how far the point is off the
+			// direction of travel, then steer, and pull the e-brake, by how far
+			// the slip is from it.
 			const float velH = driftATan(s->vel[0], s->vel[1]);
 			const float yawA = carsim_yaw_always(s);
 			const float dYaw = driftWrap(yawA - d->lastYaw);

@@ -1,3 +1,5 @@
+// Texture packs and texture caches, see texpack.h. In order: the pack parser, the pixel
+// decoders, the GPU upload, the two cross-screen stores and the per-screen cache.
 #include "heapcfg.h"
 #include "texpack.h"
 #include "linarena.h"
@@ -5,6 +7,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+// Chunk ids.
 #define CONTAINER_TAG   0xB3300000u
 #define INFO_TAG        0xB3310000u
 #define PIXEL_TAG       0xB3320000u
@@ -13,17 +16,16 @@
 #define FORMAT_RECORD_TAG 0x33310005u
 #define PIXEL_LEAF_TAG  0x33320002u
 
-// The boundary a pixel leaf's 0x11 filler run aligns its payload to. See the
-// use in parse_container(); mirrored by PIXEL_LEAF_ALIGN in
+// The filler at the start of a pixel leaf aligns the pixels to this. Same value as in
 // tools/extract_global_textures.py.
 #define PIXEL_LEAF_ALIGN 16u
 
 #define INFO_RECORD_SIZE 0x7C
 #define FORMAT_RECORD_SIZE 0x20
 
+// Most textures indexed per pack; any more are ignored.
 #define TEXPACK_MAX_ENTRIES 512
 
-// See texpack.h -- diagnostic only, never read by the loaders themselves.
 TexPackFail g_texpackFail;
 
 static void fail(int stage, u32 size, int count) {
@@ -44,9 +46,10 @@ static u16 ru16(const u8* b, size_t off) {
 	return v;
 }
 
+// For sorting a container's textures by where their pixels are.
 typedef struct {
-	u32 poffInLeaf; // offset within the pixel leaf (for length recovery, then discarded)
-	int entryIdx;
+	u32 poffInLeaf; // offset within the pixel leaf
+	int entryIdx;   // index into the s_tmp* arrays
 } ActiveTexSort;
 
 static int cmp_active(const void* a, const void* b) {
@@ -57,23 +60,9 @@ static int cmp_active(const void* a, const void* b) {
 	return 0;
 }
 
-// build_entries()'s first-pass scratch. Deliberately NOT locals: as locals
-// these four arrays made an 8776-byte stack frame, and the loader is reached
-// two different ways -- from main() at startup (~12KB deep) and from
-// loadFngScreen(), whose own frame is 25868 bytes. On the 16KB stack this
-// project used to ask for, the first fit and the second ran off the bottom of
-// the stack. It did not fault; parse_container() simply returned with
-// corrupted locals and reported zero textures, so every .fng screen rendered
-// untextured while the identical call at startup scanned all 211 textures.
-// The stack is 256KB now (meta/app.rsf + the Makefile's __stacksize__), but a
-// loader that silently mis-parses depending on how deep it is called from is a
-// trap, so the scratch lives here instead and the frame no longer scales with
-// TEXPACK_MAX_ENTRIES.
-//
-// Safe as file-scope state because build_entries() is called once per
-// container, in a loop and never nested, and every texpack entry point
-// is main-thread-only (the audio and VP6 workers never touch it). A threaded
-// caller would have to give these back to the stack or lock them.
+// Scratch for build_entries(). Static because as locals they made a stack frame of over
+// 8KB, on top of callers that already run deep. That is safe while build_entries() isn't
+// nested and packs are only loaded on the main thread.
 static ActiveTexSort s_active[TEXPACK_MAX_ENTRIES];
 static u32           s_tmpHash[TEXPACK_MAX_ENTRIES];
 static u16           s_tmpW[TEXPACK_MAX_ENTRIES], s_tmpH[TEXPACK_MAX_ENTRIES];
@@ -88,6 +77,7 @@ typedef struct {
 	bool haveInfo, haveFmt;
 } InfoTables;
 
+// Finds the two tables among the info chunk's sub-chunks, in b[start..end).
 static void find_info_tables(const u8* b, size_t start, size_t end, InfoTables* t) {
 	size_t ip = start;
 	while (ip + 8 <= end) {
@@ -108,33 +98,15 @@ static void find_info_tables(const u8* b, size_t start, size_t end, InfoTables* 
 	}
 }
 
-// The leaf payload does NOT start with pixel data: an 8-byte chunk header
-// leaves it at 8 mod 16, so the packer inserts a run of 0x11 filler bytes to
-// re-align the DXT block grid, and every info record's pixel offset is
-// relative to the position AFTER that filler. It is 120 bytes in every one of
-// the game's 1421 pixel leaves, each landing 16-byte aligned. Skipping it is
-// not cosmetic: being 8 bytes off the block grid decodes standard DXT3 as
-// coherent-but-horizontally-wrapped images (and makes the [alpha][colour]
-// halves look swapped), which is how every DXT3 texture in this port used to
-// render.
+// Length of the 0x11 filler in front of a leaf's pixels. The packer puts it there to
+// align them, and the records' pixel offsets count from after it. Getting it wrong shifts
+// the DXT block grid, and the textures come out wrapped or as noise.
 //
-// The run length alone cannot be trusted to find the end of it, for exactly
-// the reason TASKS.md #139 documents for the geometry leaves: a *real* leading
-// pixel byte of 0x11 is indistinguishable from one more filler byte, so the
-// scan walks straight past it. One leaf in the game does this --
-// Global\InGameTextures.tpk in GLOBAL/InGameCommon.bun, whose first three
-// pixel bytes are 11 11 11 -- and the 3-byte overrun shifted its whole block
-// grid, rendering its neon, smoke and light-beam art as coloured scanline
-// static (TASKS.md #148).
+// A first pixel byte can be 0x11 too (Global\InGameTextures.tpk in InGameCommon.bun), so
+// the run is cut back to the last aligned position in it.
 //
-// The filler exists to align, so the position after it is
-// PIXEL_LEAF_ALIGN-aligned. Backing the run off to the last aligned position
-// inside it can therefore only ever shorten an overrun: a leaf whose genuine
-// filler already ends aligned is left exactly as it was. Mirrors the same
-// correction in tools/extract_global_textures.py.
-//
-// `lead` is the first `n` bytes of the leaf payload, which sits at offset `at`
-// of the buffer or file; returns the filler's length.
+// `lead` is the first `n` bytes of the leaf, which sits at offset `at` of the buffer or
+// file.
 static size_t leaf_filler(const u8* lead, size_t n, size_t at) {
 	size_t pad = 0;
 	while (pad < n && lead[pad] == 0x11)
@@ -145,10 +117,9 @@ static size_t leaf_filler(const u8* lead, size_t n, size_t at) {
 	return pad;
 }
 
-// Where one container's records and pixels are. In memory
-// (texpack_load_mem()) `data` is the whole buffer and every offset indexes it.
-// File-backed (texpack_load()) `data` is NULL, `rec` is a copy of the info
-// chunk the table offsets index, and the leaf offset is a file offset.
+// Where one container's records and pixels are. For a pack in memory `data` is the whole
+// buffer and all offsets index it. For one on the card `data` is NULL, `rec` is a copy of
+// the info chunk, which the table offsets index, and leafOff is a file offset.
 typedef struct {
 	const u8* rec;
 	InfoTables t;
@@ -159,14 +130,13 @@ typedef struct {
 	FILE* fp;
 } ContainerView;
 
-// Turns one container's records into out->entries[], starting at *outCount,
-// up to TEXPACK_MAX_ENTRIES. Mirrors tools/extract_global_textures.py's
-// parse_container().
+// Appends one container's textures to entries[] at *outCount. The format stores no pixel
+// lengths, so they are worked out from the offsets and sizes.
 static void build_entries(const ContainerView* v, TexPackEntry* entries, int* outCount) {
 	const u8* rec = v->rec;
 	const InfoTables* t = &v->t;
 
-	// First pass: gather metadata for every record with primary pixel data.
+	// First pass: collect every record that has pixels.
 	int nActive = 0;
 
 	u32 palCursor = 0;
@@ -174,19 +144,8 @@ static void build_entries(const ContainerView* v, TexPackEntry* entries, int* ou
 	for (u32 i = 0; i < t->nRecords && nActive < TEXPACK_MAX_ENTRIES; i++) {
 		size_t roff = t->infoOff + (size_t)i * INFO_RECORD_SIZE;
 
-		// A container's CLUTs are packed together at the HEAD of the pixel
-		// leaf, one per palettized record in record order, each as long as
-		// that record's +0x3C field says (0x400 = 256 BGRA entries on every
-		// palettized record seen; 0 on every DXT/raw one). Nothing in the
-		// record points at its own palette -- the position is implied by the
-		// order, so the cursor has to walk EVERY record, including the ones
-		// skipped just below, or a container that skips one lands every later
-		// texture on the wrong CLUT.
-		//
-		// This used to read `pixelLeafOff` for every palettized texture, which
-		// is only right when a container holds exactly one of them. L4RA's Y0
-		// library holds 21 (the road, kerb and sidewalk art), and they would
-		// all have drawn through the first one's palette.
+		// Palettes are found by record order (see TEXFMT_P8), so the cursor has to pass
+		// every palettized record, including those skipped below.
 		u32 paletteSize = ru32(rec, roff + 0x3C);
 		u32 palOff = 0;
 		if (t->haveFmt && paletteSize &&
@@ -205,7 +164,7 @@ static void build_entries(const ContainerView* v, TexPackEntry* entries, int* ou
 		if (width == 0 || height == 0)
 			continue;
 
-		TexPixFormat fmt = TEXFMT_DXT1; // default: ASCII "DXT1" fourcc, or no format record at all
+		TexPixFormat fmt = TEXFMT_DXT1; // also when there is no format table
 		if (t->haveFmt) {
 			size_t foff = t->fmtOff + (size_t)i * FORMAT_RECORD_SIZE;
 			u32 code = ru32(rec, foff + 0x14);
@@ -216,11 +175,9 @@ static void build_entries(const ContainerView* v, TexPackEntry* entries, int* ou
 			else if (code == 0x15)
 				fmt = TEXFMT_RAW_BGRA8888;
 			else if (code == 0x29 && paletteSize)
-				fmt = TEXFMT_P8; // CLUT located by the record-order walk above
+				fmt = TEXFMT_P8;
 			else
-				// Neither an ASCII DXT fourcc nor a format code we have
-				// confirmed. Skip rather than guess -- same "hold on black"
-				// rule as other unresolved widgets.
+				// Unknown format: leave the texture out rather than guess.
 				continue;
 		}
 
@@ -237,13 +194,11 @@ static void build_entries(const ContainerView* v, TexPackEntry* entries, int* ou
 
 	qsort(s_active, nActive, sizeof(ActiveTexSort), cmp_active);
 
-	// The CLUT block sits in front of the first texture's pixels. If the walk
-	// ran past that, this container does not lay its palettes out the way the
-	// ones we have decoded do, and picking a wrong CLUT would fabricate colour
-	// -- so fall back to no palette, which drops those textures rather than
-	// drawing them in invented colours.
+	// The palettes must end before the first texture's pixels. One that doesn't is
+	// dropped below, which drops its texture instead of drawing it in wrong colours.
 	u32 firstPixel = nActive ? s_active[0].poffInLeaf : 0;
 
+	// Second pass: work out each texture's length and fill in its entry.
 	for (int i = 0; i < nActive && *outCount < TEXPACK_MAX_ENTRIES; i++) {
 		int idx = s_active[i].entryIdx;
 		u32 poff = s_active[i].poffInLeaf;
@@ -260,7 +215,7 @@ static void build_entries(const ContainerView* v, TexPackEntry* entries, int* ou
 			expected = blocksW * blocksH * (s_tmpFmt[idx] == TEXFMT_DXT3 ? 16u : 8u);
 		}
 		if (expected > 0 && length > expected)
-			length = expected; // trailing gap can include unrelated padding (mip levels, next texture)
+			length = expected; // the gap can hold more than the texture, mip levels for one
 
 		if (v->leafOff + poff + length > v->limit)
 			continue;
@@ -287,7 +242,7 @@ static void build_entries(const ContainerView* v, TexPackEntry* entries, int* ou
 	}
 }
 
-// Parses one in-memory 0xb3300000 container (texpack_load_mem()).
+// Parses one container in memory.
 static void parse_container(const u8* data, size_t fileSize, size_t containerOff, u32 containerSize,
                              TexPackEntry* entries, int* outCount) {
 	size_t end = containerOff + 8 + containerSize;
@@ -335,18 +290,19 @@ static void parse_container(const u8* data, size_t fileSize, size_t containerOff
 		build_entries(&v, entries, outCount);
 }
 
+// Reads exactly `n` bytes at file offset `off`.
 static bool read_at(FILE* fp, size_t off, void* dst, size_t n) {
 	return fseek(fp, (long)off, SEEK_SET) == 0 && fread(dst, 1, n, fp) == n;
 }
 
-// Every info chunk the game ships is a few tens of KB (records, names and the
-// hash table); anything past this is not one.
+// Sanity limit. The game's info chunks are a few tens of KB.
 #define INFO_CHUNK_MAX (1u << 20)
-// Enough of a leaf's head to see its whole filler run (120 bytes in all 1421).
+// How much of a leaf's start to read to find its filler, which is 120 bytes in the
+// shipped files.
 #define LEAF_LEAD 512u
 
-// parse_container() for texpack_load(): the same walk over chunk headers read
-// with seeks, keeping only the info chunk in memory.
+// parse_container() for a file: reads the chunk headers with seeks and keeps only the
+// info chunk in memory.
 static void parse_container_file(FILE* fp, size_t fileSize, size_t containerOff, u32 containerSize,
                                   TexPackEntry* entries, int* outCount) {
 	size_t end = containerOff + 8 + containerSize;
@@ -406,9 +362,8 @@ static void parse_container_file(FILE* fp, size_t fileSize, size_t containerOff,
 	free(info);
 }
 
-// The texture containers are chunks of the file's own chunk tree -- top-level
-// in GLOBALB.BUN, the InGame*.bun and every TRACKMAP*.BIN -- so following the
-// chunk headers reaches them without reading anything else.
+// Follows the file's chunk headers from `start` to `end` and parses every texture
+// container on the way, going up to three levels into nested chunks.
 static void walk_file(FILE* fp, size_t start, size_t end, int depth,
                       TexPackEntry* entries, int* count) {
 	u8 h[8];
@@ -426,11 +381,8 @@ static void walk_file(FILE* fp, size_t start, size_t end, int depth,
 	}
 }
 
-// Container tags can appear anywhere in the buffer (GLOBALB.BUN embeds two,
-// at non-zero offsets, alongside unrelated data; decompressed FrontB.lzc
-// likewise) -- brute byte scan for the tag, matching
-// tools/extract_global_textures.py's find_containers(). Returns the entry
-// count written into `entries`.
+// Searches a whole buffer for container tags, which can be at any offset, and parses what
+// it finds. Returns the number of textures.
 static int scan_containers(const u8* buf, size_t size, TexPackEntry* entries) {
 	int count = 0;
 	static const u8 tagBytes[4] = {0x00, 0x00, 0x30, 0xB3}; // 0xB3300000, little-endian
@@ -487,8 +439,7 @@ bool texpack_load(const char* path, TexPack* out) {
 		return true;
 	}
 
-	// Nothing on the chunk tree: brute-scan the whole file the way
-	// texpack_load_mem() does.
+	// No container on the chunk tree: read the whole file and search it.
 	memset(entries, 0, TEXPACK_MAX_ENTRIES * sizeof(TexPackEntry));
 	u8* buf = (u8*)malloc((size_t)size);
 	if (!buf) {
@@ -508,14 +459,8 @@ bool texpack_load(const char* path, TexPack* out) {
 
 	count = scan_containers(buf, (size_t)size, entries);
 	if (count <= 0) {
-		// Hand nothing back on failure. This used to store `buf` into
-		// out->fileBuf and still return false, so the callers -- all of which
-		// guard texpack_free() on the return value -- dropped the whole
-		// ~8MB GLOBALB.BUN read on the floor. Every .fng screen that failed
-		// here leaked another 8MB, the malloc arena climbed 1.6MB -> 9.4MB ->
-		// 24.8MB across three screens, and by UI_Main.fng the largest servable
-		// block was too small for FrontB.lzc's ~6MB JDLZ expansion, so the
-		// main menu could not load at all.
+		// The caller won't call texpack_free() after a false, so nothing may be left
+		// allocated.
 		free(buf);
 		free(entries);
 		fail(TEXPACK_FAIL_NO_CONTAINERS, (u32)size, count);
@@ -546,16 +491,13 @@ bool texpack_load_mem(const u8* buf, size_t len, TexPack* out) {
 
 	int count = scan_containers(buf, len, entries);
 	if (count <= 0) {
-		// Same contract as texpack_load(): a false return means the caller owns
-		// nothing and will not call texpack_free(), so release the entry table
-		// here. `buf` is the caller's and is deliberately left alone.
+		// The caller owns nothing after a false. `buf` stays theirs.
 		free(entries);
 		fail(TEXPACK_FAIL_NO_CONTAINERS, (u32)len, count);
 		return false;
 	}
 
-	// fileBuf stays NULL: the caller owns `buf`, so texpack_free() must not
-	// free it (free(NULL) below is a no-op).
+	// NULL so that texpack_free() leaves the caller's buffer alone.
 	out->fileBuf = NULL;
 	out->fileSize = len;
 	out->entries = entries;
@@ -571,10 +513,9 @@ void texpack_free(TexPack* t) {
 	memset(t, 0, sizeof(*t));
 }
 
-// See texpack_load_shared() in the header. Four is room for every pack a
-// screen is built from (GLOBALB, InGameCommon, InGameFreeRoam) with one over;
-// past that the last slot is recycled, which is safe because a screen only
-// borrows its packs for the length of its load.
+// Packs kept by texpack_load_shared(). Enough for all the packs a screen is built from
+// (GLOBALB, InGameCommon, InGameFreeRoam) plus one. When full the last slot is reused,
+// which is safe because a screen only borrows its packs while it loads.
 #define TEXPACK_SHARED_MAX 4
 static struct {
 	char*   path;
@@ -591,7 +532,7 @@ bool texpack_load_shared(const char* path, TexPack* out) {
 	if (!texpack_load(path, out))
 		return false;
 	if (out->fileBuf)
-		return true;   // read whole: the caller's, released by texpack_release()
+		return true;   // read whole, not kept: texpack_release() frees it
 	char* key = strdup(path);
 	if (!key)
 		return true;
@@ -607,6 +548,7 @@ bool texpack_load_shared(const char* path, TexPack* out) {
 }
 
 void texpack_release(TexPack* t) {
+	// A kept pack stays loaded; only the caller's copy is cleared.
 	for (int i = 0; i < s_sharedCount; i++)
 		if (s_shared[i].pack.entries == t->entries) {
 			memset(t, 0, sizeof(*t));
@@ -623,8 +565,9 @@ const TexPackEntry* texpack_find(const TexPack* t, u32 hash) {
 	return NULL;
 }
 
-// ---- DXT1/DXT3 -> RGBA8888 decode (C port of tools/dxt_transcode.py) ----
+// ---- DXT1/DXT3 to RGBA8888 (C version of tools/dxt_transcode.py) ----
 
+// RGB565 to 8 bits per channel.
 static void unpack565(u16 c, u8* r, u8* g, u8* b) {
 	u8 r5 = (c >> 11) & 0x1F, g6 = (c >> 5) & 0x3F, b5 = c & 0x1F;
 	*r = (u8)((r5 << 3) | (r5 >> 2));
@@ -632,6 +575,7 @@ static void unpack565(u16 c, u8* r, u8* g, u8* b) {
 	*b = (u8)((b5 << 3) | (b5 >> 2));
 }
 
+// 8 bytes to 4x4 RGBA texels: two end colours, then 2 bits per texel.
 static void decode_dxt1_block(const u8* data, u8 out[16][4]) {
 	u16 c0, c1;
 	memcpy(&c0, data, 2);
@@ -649,6 +593,8 @@ static void decode_dxt1_block(const u8* data, u8 out[16][4]) {
 		{0, 0, 0, 255},
 		{0, 0, 0, 0},
 	};
+	// The order of the end colours picks the mode: four colours, or three plus
+	// transparent.
 	if (c0 > c1) {
 		colors[2][0] = (u8)((2 * r0 + r1) / 3);
 		colors[2][1] = (u8)((2 * g0 + g1) / 3);
@@ -669,14 +615,9 @@ static void decode_dxt1_block(const u8* data, u8 out[16][4]) {
 	}
 }
 
-// Standard DXT3: each 16-byte block is [8B explicit 4-bit alpha][8B DXT1
-// colour]. Worth stating explicitly because getting here took a wrong turn:
-// decoding these textures at the WRONG base offset (see the 0x11 alignment
-// filler handled in parse_container()) lands 8 bytes -- exactly half a block --
-// off the true block grid, which makes standard [alpha][colour] data look
-// convincingly like [colour][alpha] and produces images that are coherent but
-// horizontally wrapped. The block layout is not the thing to change; the base
-// offset is.
+// 16 bytes: 8 of explicit 4-bit alpha, then a DXT1 colour block. If textures come out
+// wrapped sideways, suspect the base offset (leaf_filler()), not this layout: being half
+// a block off makes the two halves look swapped.
 static void decode_dxt3_block(const u8* data, u8 out[16][4]) {
 	u64 alphaBits;
 	memcpy(&alphaBits, data, 8);
@@ -687,10 +628,7 @@ static void decode_dxt3_block(const u8* data, u8 out[16][4]) {
 	}
 }
 
-// Format-record code 0x15 (see texpack.h's TEXFMT_RAW_BGRA8888 comment):
-// pixel data is raw, uncompressed, packed BGRA8888 (not DXT-block-encoded).
-// Reorders to the R,G,B,A byte order decode_dxt() produces, since that's
-// what upload_rgba_tiled() expects.
+// Raw BGRA8888 to a malloc'd RGBA buffer, NULL if the data is too short.
 static u8* decode_raw_bgra8888(const u8* data, u32 dataLen, u16 width, u16 height) {
 	size_t need = (size_t)width * height * 4;
 	if (dataLen < need)
@@ -709,8 +647,8 @@ static u8* decode_raw_bgra8888(const u8* data, u32 dataLen, u16 width, u16 heigh
 	return out;
 }
 
-// Decodes into a freshly malloc'd width*height*4 RGBA8888 buffer (caller
-// frees). Returns NULL on unsupported input.
+// DXT1 or DXT3 to a malloc'd RGBA8888 buffer, which the caller frees. NULL if the data is
+// too short.
 static u8* decode_dxt(const u8* data, u32 dataLen, u16 width, u16 height, bool isDxt3) {
 	u32 blocksW = (width + 3) / 4, blocksH = (height + 3) / 4;
 	u32 blockSize = isDxt3 ? 16u : 8u;
@@ -747,25 +685,17 @@ static u8* decode_dxt(const u8* data, u32 dataLen, u16 width, u16 height, bool i
 	return out;
 }
 
-// ---- GPU upload: same PICA200 8x8-tile Morton swizzle + [A,B,G,R] byte
-// order as vp6_display.c's video textures (see that file's header comment
-// for why -- confirmed on real hardware, not just Azahar). ----
+// ---- GPU upload: the PICA200 wants 8x8 tiles in Morton order and [A,B,G,R] bytes, the
+// same as vp6_display.c's video textures ----
 
+// Next power of two, at least the PICA's minimum of 8.
 static int next_pow2(int v) {
 	int p = 1;
 	while (p < v) p <<= 1;
 	return p < 8 ? 8 : p;
 }
 
-// The tester's 2026-11-08 career run: a three-car race left the ordinary
-// linear heap 6 KB free (the opponents take what the world arena does not),
-// so every frontend screen that followed it -- the post-race menu's icons,
-// the Sponsorships logos, a third of the results screen -- uploaded nothing
-// and drew its frames empty. The world's arena (linarena.h) still had 11 MB
-// in one piece. So a texture the ordinary heap will not hold goes into the
-// arena's low end instead, untagged (it never moves) -- only while a world
-// is open, only for as long as the screen holding it lives (the #113 pool
-// is off in the world, so nothing parks it there).
+// Upload counters, see texpack.h.
 static u32 s_arenaUploads, s_uploadFails;
 static u32 s_rgb8Uploads, s_rgb8SavedKB;
 
@@ -776,6 +706,10 @@ void texpack_rgb8_stats(u32* uploads, u32* savedKB) {
 	if (savedKB) *savedKB = s_rgb8SavedKB;
 }
 
+// Allocates a texture from the ordinary linear heap or, if that is full and a world is
+// open, from the low end of the world's arena (linarena.h). A race can use up nearly all
+// of the ordinary heap, and the screens after it would then have no art. The arena block
+// is untagged because it must never be moved.
 static bool tex_init_anywhere(C3D_Tex* tex, int w, int h, GPU_TEXCOLOR fmt) {
 	if (C3D_TexInit(tex, (u16)w, (u16)h, fmt))
 		return true;
@@ -795,14 +729,15 @@ static bool tex_init_anywhere(C3D_Tex* tex, int w, int h, GPU_TEXCOLOR fmt) {
 	return ok;
 }
 
-// `rgba` into the PICA's 8x8-tile order at `tiled` (zeroed by the caller),
-// `bpp` 3 for RGB8 or 4 for RGBA8.
+// Writes `rgba` to `tiled` in the PICA's 8x8-tile order. `bpp` is 3 for RGB8, 4 for
+// RGBA8. The caller zeroes `tiled`, which leaves any padding transparent.
 static void swizzle_rgba(const u8* rgba, u16 srcW, u16 srcH, int texW, int bpp, u8* tiled) {
 	const bool rgb8 = bpp == 3;
 	int blocksX = texW >> 3;
 	for (int y = 0; y < srcH; y++) {
 		int tyBlock = y >> 3, ly = y & 7;
 		for (int x = 0; x < srcW; x++) {
+			// Morton index within the tile: the bits of x and y interleaved.
 			int txBlock = x >> 3, lx = x & 7;
 			int local = (lx & 1) | ((ly & 1) << 1) | (((lx >> 1) & 1) << 2) |
 			            (((ly >> 1) & 1) << 3) | (((lx >> 2) & 1) << 4) | (((ly >> 2) & 1) << 5);
@@ -823,7 +758,7 @@ static void swizzle_rgba(const u8* rgba, u16 srcW, u16 srcH, int texW, int bpp, 
 	}
 }
 
-// Opaque art that fills its texture exactly (see upload_rgba_tiled()).
+// Can this go up as RGB8: fully opaque, and filling its texture exactly?
 static bool rgba_is_rgb8(const u8* rgba, u16 srcW, u16 srcH, int texW, int texH) {
 	bool rgb8 = texW == srcW && texH == srcH;
 	for (size_t i = 0, n = (size_t)srcW * srcH; rgb8 && i < n; i++)
@@ -831,6 +766,7 @@ static bool rgba_is_rgb8(const u8* rgba, u16 srcW, u16 srcH, int texW, int texH)
 	return rgb8;
 }
 
+// The subtexture covering the used corner of a padded texture.
 static void subtex_for(Tex3DS_SubTexture* subtex, u16 srcW, u16 srcH, int texW, int texH) {
 	subtex->width = srcW;
 	subtex->height = srcH;
@@ -840,25 +776,20 @@ static void subtex_for(Tex3DS_SubTexture* subtex, u16 srcW, u16 srcH, int texW, 
 	subtex->bottom = 1.0f - (float)srcH / (float)texH;
 }
 
+// Creates a GPU texture from RGBA pixels, padding it to powers of two.
 static bool upload_rgba_tiled(const u8* rgba, u16 srcW, u16 srcH, C3D_Tex* tex, Tex3DS_SubTexture* subtex) {
 	int texW = next_pow2(srcW);
 	int texH = next_pow2(srcH);
 
-	// #437: opaque art that fills its texture exactly goes up as RGB8, three
-	// bytes a texel instead of four and the same picture bit for bit -- the
-	// GPU samples an RGB8 texel's alpha as 1, which is what the 255 was. The
-	// PC's frontend art is all power-of-two sized (no upload since boot was
-	// padded, measured on Azahar), so this covers the full-screen backdrops,
-	// Loading.fng's among them, which stays resident through the world.
-	// Never a padded texture: its padding is transparent, which an RGB8
-	// texture cannot hold, and the filter reads it at the art's edge.
+	// Opaque art goes up as RGB8, a quarter smaller and the same picture, since the GPU
+	// samples its alpha as 1. Not for padded textures: their padding must be transparent,
+	// because the filter reads it at the art's edge.
 	const bool rgb8 = rgba_is_rgb8(rgba, srcW, srcH, texW, texH);
 	const int bpp = rgb8 ? 3 : 4;
 	size_t bufBytes = (size_t)texW * texH * bpp;
 
-	// Swizzled straight into the texture's own linear block: a staging copy
-	// beside it used to need the same size again, for the length of the
-	// upload, from a heap that may have neither.
+	// Swizzle straight into the texture's own memory; there may be no room for a staging
+	// copy as well.
 	if (!tex_init_anywhere(tex, texW, texH, rgb8 ? GPU_RGB8 : GPU_RGBA8))
 		return false;
 	if (rgb8) {
@@ -870,15 +801,8 @@ static bool upload_rgba_tiled(const u8* rgba, u16 srcW, u16 srcH, C3D_Tex* tex, 
 
 	swizzle_rgba(rgba, srcW, srcH, texW, bpp, tiled);
 
-	// Deliberately NOT mipmapped, unlike model3d.c and world.c. Two reasons,
-	// and the first one is a correctness argument rather than a cost one:
-	// every texture here is padded up to the next power of two and handed out
-	// as a subtexture (`subtex` below covers only srcW x srcH of it), so
-	// halving it would fold the padding into the used region's edge texels and
-	// the subtexture rectangle would no longer land on a texel boundary. A
-	// mip chain over a padded atlas is wrong, not just wasteful. Second, these
-	// are frontend quads drawn at roughly 1:1 -- nothing here recedes into the
-	// distance, which is the only thing minification filtering helps.
+	// No mipmaps, unlike model3d.c and world.c. Halving a padded texture would blend the
+	// padding into the art's edge, and these are menu quads drawn at about 1:1 anyway.
 	C3D_TexSetFilter(tex, GPU_LINEAR, GPU_LINEAR);
 	C3D_TexSetWrap(tex, GPU_CLAMP_TO_EDGE, GPU_CLAMP_TO_EDGE);
 
@@ -892,27 +816,22 @@ void texcache_init(TexCache* c) {
 	memset(c, 0, sizeof(*c));
 }
 
-// ---- #113: the cross-screen pool -------------------------------------------
-// A screen's cache used to be thrown away whole at every transition, so every
-// navigation decoded and uploaded the same frontend chrome again. Now a freed
-// screen's textures park here, and the next screen's texcache_get() takes a
-// parked texture back instead of decoding it. Keyed by the hash and the pack
-// entry's size and format, so a same-named texture from another pack with
-// other pixels is never handed out in its place. Bounded (TEX_POOL_BYTES,
-// least recently parked out first) and switched off while a world is open:
-// world.c sizes its section pager from the free linear heap at world_open(),
-// so main.c flushes the pool before that and keeps it off until the world
-// closes.
+// ---- The cross-screen pool ----
+// Textures of closed screens are parked here so the next screen can take them back
+// instead of decoding the same menu art again. When it is full, the texture parked longest
+// ago goes first. It has to be off and empty while a world is open, because world.c sizes
+// its section pager from the free linear heap in world_open(); main.c sees to that.
 #define TEX_POOL_MAX   192
 #define TEX_POOL_BYTES (8u << 20)
 // Linear heap a texture must leave free to be parked rather than deleted.
 #define TEX_POOL_MARGIN (24u << 20)
 
+// A parked texture. w, h, fmt and len are the pack entry's (TexCacheSlot::key).
 typedef struct {
 	TexCacheSlot s;
 	u16 w, h;
 	u32 fmt, len;
-	u32 stamp;
+	u32 stamp;   // s_poolClock when parked
 } TexPoolSlot;
 
 static TexPoolSlot s_pool[TEX_POOL_MAX];
@@ -921,6 +840,7 @@ static u32 s_poolBytes, s_poolClock;
 static bool s_poolOn = true;
 static u32 s_poolHits, s_poolMisses;
 
+// Deletes one parked texture. The last slot moves into its place.
 static void poolDrop(int i) {
 	C3D_TexDelete(&s_pool[i].s.tex);
 	s_poolBytes -= s_pool[i].s.tex.size;
@@ -980,22 +900,21 @@ static bool poolPark(const TexCacheSlot* sl) {
 
 static u8* decode_entry_rgba(const TexPackEntry* e);
 
-// ---- #565: the in-world screens' textures, kept decoded -------------------
-// The pool above holds linear memory, which a world has none to spare of. This
-// one holds the swizzled bytes in the ordinary heap (13 MB free at the worst
-// in the hardware logs), and a screen's texture is then one copy into a fresh
-// linear block: no card read, no DXT decode. A pause opened mid-drive took
-// ~290 ms, most of it those and the .fng and string reads.
+// ---- The RAM store ----
+// The same idea for the in-world screens. The world has no linear memory to spare, so
+// this keeps the swizzled bytes in the ordinary heap. Getting a texture back is one copy
+// into a new linear block, with no card read and no decoding.
 #define TEX_RAM_MAX    160
 #define TEX_RAM_BYTES  (2u << 20)
-#define TEX_RAM_FLOOR  (6u << 20)   // ordinary heap left alone
+#define TEX_RAM_FLOOR  (6u << 20)   // ordinary heap that must stay free
 
+// One stored texture.
 typedef struct {
-	u32 hash, fmt, len;   // the pack entry's, as the pool's key
-	u16 w, h, texW, texH;
-	GPU_TEXCOLOR tex;
-	u32 bytes, stamp;
-	u8* px;
+	u32 hash, fmt, len;   // the pack entry's; with w and h, the key
+	u16 w, h, texW, texH; // the art's size and the padded texture's
+	GPU_TEXCOLOR tex;     // GPU_RGB8 or GPU_RGBA8
+	u32 bytes, stamp;     // size of px, s_ramClock when last used
+	u8* px;               // swizzled pixels, malloc'd
 } TexRamSlot;
 
 static TexRamSlot s_ram[TEX_RAM_MAX];
@@ -1003,6 +922,7 @@ static int  s_ramN;
 static u32  s_ramBytes, s_ramClock, s_ramHits, s_ramMisses;
 static bool s_ramOn;
 
+// Frees one stored texture. The last slot moves into its place.
 static void ramDrop(int i) {
 	free(s_ram[i].px);
 	s_ramBytes -= s_ram[i].bytes;
@@ -1035,7 +955,9 @@ static TexRamSlot* ramFind(const TexPackEntry* e) {
 	return NULL;
 }
 
-// Room for `bytes` more, the least recently used out first. NULL = none.
+// A new slot with `bytes` of pixel room, dropping the least recently used ones to fit.
+// NULL if it is too big or the heap is too full. The caller sets texW, texH, tex and px's
+// contents.
 static TexRamSlot* ramNew(const TexPackEntry* e, u32 bytes) {
 	if (bytes > TEX_RAM_BYTES / 2)
 		return NULL;
@@ -1064,7 +986,7 @@ static TexRamSlot* ramNew(const TexPackEntry* e, u32 bytes) {
 	return r;
 }
 
-// A texture just uploaded, its bytes still the CPU's.
+// Stores a copy of a texture that was just uploaded, if the store is on.
 static void ramKeep(const TexPackEntry* e, const C3D_Tex* tex) {
 	if (!s_ramOn || ramFind(e))
 		return;
@@ -1077,6 +999,7 @@ static void ramKeep(const TexPackEntry* e, const C3D_Tex* tex) {
 	memcpy(r->px, tex->data, tex->size);
 }
 
+// Creates a GPU texture from the store. False if it isn't stored or there is no memory.
 static bool ramUpload(const TexPackEntry* e, C3D_Tex* tex, Tex3DS_SubTexture* subtex) {
 	TexRamSlot* r = s_ramOn ? ramFind(e) : NULL;
 	if (!r || !tex_init_anywhere(tex, r->texW, r->texH, r->tex))
@@ -1122,16 +1045,9 @@ void texcache_free(TexCache* c) {
 	memset(c, 0, sizeof(*c));
 }
 
-// NOTE (resolved): a fix_u2_loading_bg_wrap() hack used to live here, rolling
-// U2_LOADING_BG (0x70eb2ccb) left by 85px to undo an unexplained horizontal
-// wrap. The cause was the pixel-leaf base offset, now fixed in
-// parse_container() by skipping the leaf's leading 0x11 alignment filler. With
-// that corrected the texture decodes with no wrap, so the hack is gone rather
-// than retained -- keeping it would corrupt a correct image.
 
-// TEXFMT_P8: one index byte per pixel into the leaf's shared 256-entry CLUT.
-// Palette entries are BGRA8888 (same channel order as decode_raw_bgra8888's
-// input), reordered here to the R,G,B,A order decode_dxt() produces.
+// TEXFMT_P8 to a malloc'd RGBA8888 buffer. The palette is BGRA. NULL without a palette or
+// if the data is too short.
 static u8* decode_p8(const u8* data, u32 len, const u8* palette, u16 width, u16 height) {
 	u32 npix = (u32)width * height;
 	if (!palette || len < npix)
@@ -1149,9 +1065,8 @@ static u8* decode_p8(const u8* data, u32 len, const u8* palette, u16 width, u16 
 	return out;
 }
 
-// The format dispatch shared by texcache_get() and texpack_decode_entry().
-// Returns a malloc'd width*height RGBA8888 buffer in the R,G,B,A order
-// upload_rgba_tiled() expects, or NULL.
+// Decodes any entry to a malloc'd RGBA8888 buffer, reading its pixels from the card first
+// if they aren't in memory. NULL on failure.
 static u8* decode_entry_rgba(const TexPackEntry* e) {
 	if (!e || e->width == 0 || e->height == 0)
 		return NULL;
@@ -1159,8 +1074,7 @@ static u8* decode_entry_rgba(const TexPackEntry* e) {
 	const u8* pal = e->palette;
 	u8* own = NULL;
 	if (!px) {
-		// A texpack_load() entry: its bytes are still on the card. A CLUT is
-		// 256 BGRA entries, as decode_p8() reads it.
+		// Still on the card: read the pixels, and the palette behind them.
 		const size_t palLen = e->srcPalOff ? 0x400u : 0u;
 		own = e->src ? (u8*)malloc((size_t)e->pixelLen + palLen) : NULL;
 		if (!own || !read_at(e->src, e->srcOff, own, e->pixelLen) ||
@@ -1183,9 +1097,7 @@ static u8* decode_entry_rgba(const TexPackEntry* e) {
 	return rgba;
 }
 
-// In-place 2:1 box filter, halving both axes. Only ever called on even
-// dimensions (the callers halve powers of two), so there is no edge case to
-// handle for an odd trailing row/column.
+// Halves an image in place with a 2x2 box filter. Both sides must be even.
 static void halve_rgba(u8* rgba, u16* w, u16* h) {
 	u16 nw = (u16)(*w / 2), nh = (u16)(*h / 2);
 	for (u16 y = 0; y < nh; y++) {
@@ -1210,11 +1122,8 @@ bool texpack_decode_entry(const TexPackEntry* e, int maxDim, bool opaqueIfAlphaE
 		return false;
 	u16 w = e->width, h = e->height;
 
-	// See texpack.h. A texture whose every texel is alpha 0 renders as
-	// literally nothing, so promoting it to opaque cannot destroy an image the
-	// artist authored -- there is no image to destroy either way. Answered from the real decoded texels, and
-	// only when the caller says its texture family is one where an empty alpha
-	// block means "no alpha", never globally.
+	// An image with alpha 0 everywhere wouldn't show at all, so for these textures it
+	// means "no alpha".
 	if (opaqueIfAlphaEmpty) {
 		size_t npix = (size_t)w * h;
 		bool empty = true;
@@ -1229,11 +1138,7 @@ bool texpack_decode_entry(const TexPackEntry* e, int maxDim, bool opaqueIfAlphaE
 				rgba[i * 4 + 3] = 255;
 		}
 	}
-	// Box-filter down while the texture is bigger than the caller's budget and
-	// both axes are still even. See trackmap.h for why the track maps take
-	// this: they ship at 512x512 (1MiB as RGBA8) but are only ever drawn into
-	// a ~163px panel, so a half-size copy is above the displayed resolution
-	// and costs a quarter of the linear memory.
+	// Halve until it fits, as long as both sides are even.
 	while (maxDim > 0 && ((int)w > maxDim || (int)h > maxDim) &&
 			(w & 1) == 0 && (h & 1) == 0 && w > 1 && h > 1)
 		halve_rgba(rgba, &w, &h);
@@ -1253,8 +1158,7 @@ bool texpack_decode_entry_alpha_full(const TexPackEntry* e, C3D_Tex* tex,
 		if (rgba[i * 4 + 3] > peak)
 			peak = rgba[i * 4 + 3];
 	}
-	// See texpack.h. Nothing to rescale when the art is already opaque
-	// somewhere, or when it is empty (which would divide by zero).
+	// Nothing to do if it already reaches 255, or is empty (peak 0).
 	if (peak > 0 && peak < 255) {
 		for (size_t i = 0; i < npix; i++) {
 			const unsigned a = (unsigned)rgba[i * 4 + 3] * 255u / peak;
@@ -1280,7 +1184,7 @@ C2D_Image texcache_get(TexCache* c, const TexPack* pack, u32 hash) {
 		return zero;
 
 	TexCacheSlot* slot = &c->slots[c->count];
-	// #113: parked by an earlier screen, the same pixels -- taken back whole.
+	// Left behind by an earlier screen? Then take it back.
 	for (int i = 0; i < s_poolCount; i++) {
 		const TexPoolSlot* p = &s_pool[i];
 		if (p->s.hash != hash || p->w != e->width || p->h != e->height ||
@@ -1297,6 +1201,7 @@ C2D_Image texcache_get(TexCache* c, const TexPack* pack, u32 hash) {
 		return slot->image;
 	}
 
+	// From the RAM store, or decode it now.
 	if (ramUpload(e, &slot->tex, &slot->subtex)) {
 		s_ramHits++;
 	} else {
@@ -1334,9 +1239,6 @@ C2D_Image texcache_find(const TexCache* c, u32 hash) {
 	return zero;
 }
 
-// The port's own sheets (data/buttons3ds.bin) go up the same way a pack's
-// textures do -- the 8x8-tile Morton swizzle above is the only one confirmed
-// on hardware, so there is no second copy of it anywhere in the port.
 u8* texpack_decode_rgba(const TexPackEntry* e, u16* w, u16* h) {
 	u8* rgba = decode_entry_rgba(e);
 	if (rgba) {

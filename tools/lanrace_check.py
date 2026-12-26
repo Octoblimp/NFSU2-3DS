@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 """Checks a LAN race's setup and states (`3DS Files/source/lanrace.c`).
 
-TASKS #321c: after lanlobby's GO each racer sends the server its car, the
-server sends every racer the table, each loads, the server starts every
-racer at once, and from then on each car's state goes to the server and on
-to the other racers. tools/src/lanrace_test.c runs up to six consoles of it
-in one process over a fake star whose reliable links have a window and
-whose unreliable channel loses; its header lists what it checks.
+After lanlobby's GO each racer sends the server its car, the server sends every
+racer the table, each loads, the server starts every racer at once, and from
+then on each car's state goes to the server and on to the other racers.
+tools/src/lanrace_test.c runs up to six consoles of it in one process over a
+fake star whose reliable links have a window and whose unreliable channel
+loses; its header lists what it checks.
 
     python tools/lanrace_check.py [-v]
 """

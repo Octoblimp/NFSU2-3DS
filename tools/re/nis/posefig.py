@@ -1,5 +1,5 @@
 """Skin one End NIS crowd model on host with an anim frame and plot it (front + side), to check
-the palette, the skeleton chain and the anim decode together. TASKS.md #354.
+the palette, the skeleton chain and the anim decode together.
 usage: posefig.py <bundleB.bun> <PART> <anim name> <frames comma list> <out.png>"""
 import sys, os, struct
 import numpy as np
@@ -8,10 +8,13 @@ sys.path.insert(0, os.path.join(HERE, "..", ".."))
 sys.path.insert(0, HERE)
 import car_pack, niscrowd, skel, nisanim, skincheck  # noqa: E402
 
+# Skeleton of each part; any other uses Bip02.
 BIP = {'CROWD_FEMALE_01': 'Bip03', 'CROWD_FEMALE_02': 'Bip03'}
 
 
 def load_part(b, name):
+    """A part's vertices, indices and subsets (first index, count, the byte at
+    +0x20, bone palette)."""
     for off, sub, parts in niscrowd.solids(b):
         for p in parts:
             if p['name'] == name:
@@ -32,6 +35,8 @@ def load_part(b, name):
 
 
 def skin(V, I, subs, bones, g):
+    """Skinned position of every vertex used, up to three weights each; `g` is
+    the bones' global matrices."""
     out = {}
     for first, cnt, npal, pal in subs:
         for vi in set(I[first:first + cnt]):
@@ -68,6 +73,7 @@ if __name__ == '__main__':
         if t is None:
             g = skincheck.globals_(bones)
         else:
+            # Start from the bind pose; the anim overwrites the channels it has.
             pose = [0.0] * (12 * len(bones))
             for i, bn in enumerate(bones):
                 pose[i * 12:i * 12 + 12] = list(bn['scale']) + [1.0] + list(bn['q']) + list(bn['t'][:3]) + [0.0]

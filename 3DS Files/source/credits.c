@@ -1,3 +1,5 @@
+// Loads the credits text and splits it into lines the way retail does. See
+// credits.h for the file and the rules.
 #include "credits.h"
 
 #include <stdio.h>
@@ -5,8 +7,7 @@
 #include <string.h>
 
 // The parsed roll: every line UTF-8 and NUL-terminated, back to back in one
-// pool, with an offset per line. One allocation each, sized exactly, once the
-// parse below has counted what it produced.
+// pool, with an offset per line.
 static char* g_pool;
 static int* g_off;
 static int g_count;
@@ -29,9 +30,7 @@ const char* credits_line(int i) {
 	return g_pool + g_off[i];
 }
 
-// One UTF-16 code unit out of the raw bytes. Read a byte at a time: the file
-// is read straight into a malloc'd buffer and nothing guarantees the odd
-// halves line up with the 3DS's alignment rules.
+// One UTF-16LE code unit from the raw bytes.
 static unsigned unit(const unsigned char* p, int i) {
 	return (unsigned)p[i * 2] | ((unsigned)p[i * 2 + 1] << 8);
 }
@@ -83,14 +82,11 @@ static unsigned codePoint(const unsigned char* p, int n, int i, int* used) {
 	return u;
 }
 
-// Where 0x5113F0 would cut [start, end) -- the unit index one past the last
-// line that fits, or `end` when the whole run fits. Retail counts characters,
-// takes the first space of a space-run as the candidate break (and only from
-// the second character on, so a leading space is never one), and commits to
-// the candidate the moment the count reaches the limit; the run of spaces
-// itself becomes terminators, so it belongs to neither line.
-//
-// `skipTo` comes back as the first unit of the next line, past that run.
+// Where to cut the line [start, end): the unit index one past the last text
+// that fits, or `end` when it all fits (retail 0x5113F0). Retail counts
+// characters, remembers the first space of each space-run as a possible break
+// (never a leading space), and breaks there once the count reaches the limit.
+// The run of spaces belongs to neither line; `skipTo` is the first unit past it.
 static int wrapCut(const unsigned char* p, int start, int end, int* skipTo) {
 	int count = 0;
 	int cand = -1;
@@ -114,9 +110,8 @@ static int wrapCut(const unsigned char* p, int start, int end, int* skipTo) {
 	return end;
 }
 
-// Walks the file once, calling back with each finished line's unit range.
-// Both passes below are the same walk, so neither can disagree with the other
-// about how many lines there are or where they break.
+// Walks the file once, calling back with each finished line's unit range. Both
+// passes below use it, so they always agree on the lines.
 typedef void (*LineFn)(const unsigned char* p, int from, int to, void* ctx);
 
 static void walkLines(const unsigned char* p, int n, LineFn fn, void* ctx) {
@@ -150,6 +145,7 @@ static void walkLines(const unsigned char* p, int n, LineFn fn, void* ctx) {
 	}
 }
 
+// Running totals of a pass over the lines, plus the output for the second one.
 typedef struct {
 	int lines;
 	int bytes;
@@ -157,6 +153,7 @@ typedef struct {
 	int* off;
 } Build;
 
+// First pass: counts lines and UTF-8 bytes.
 static void measure(const unsigned char* p, int from, int to, void* ctx) {
 	Build* b = (Build*)ctx;
 	b->lines++;
@@ -168,6 +165,7 @@ static void measure(const unsigned char* p, int from, int to, void* ctx) {
 	b->bytes++; // terminator
 }
 
+// Second pass: writes each line into the pool.
 static void emit(const unsigned char* p, int from, int to, void* ctx) {
 	Build* b = (Build*)ctx;
 	b->off[b->lines++] = b->bytes;
@@ -188,8 +186,8 @@ bool credits_load(const char* path) {
 	fseek(f, 0, SEEK_END);
 	const long size = ftell(f);
 	fseek(f, 0, SEEK_SET);
-	// Two bytes is the BOM alone. Anything shorter, or not a whole number of
-	// UTF-16 units, is not the file the reader at 0x525A30 expects.
+	// The BOM alone is two bytes. Anything that short, not a whole number of
+	// UTF-16 units, or absurdly large is not a credits file.
 	if (size < 4 || (size & 1) != 0 || size > (16 << 20)) {
 		fclose(f);
 		return false;
@@ -205,8 +203,8 @@ bool credits_load(const char* path) {
 		free(raw);
 		return false;
 	}
-	// 0x525A30 steps over the BOM and reads UTF-16LE from there. A file
-	// without one is not retail's, so it is refused rather than guessed at.
+	// Retail (0x525A30) steps over the BOM and reads UTF-16LE from there. A file
+	// without one is refused rather than guessed at.
 	if (raw[0] != 0xFF || raw[1] != 0xFE) {
 		free(raw);
 		return false;

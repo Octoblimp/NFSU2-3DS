@@ -14,18 +14,18 @@ u = lambda b, o: struct.unpack_from('<I', b, o)[0]
 
 
 def parse(path):
+    """(resources, widgets) of a .fng, each a list of dicts in file order."""
     b = open(path, 'rb').read()
-    # Resource table: the run of 24-byte records that precede the first ObjD.
     first = b.find(b'ObjD')
     res, names = [], {}
     ro = b.find(b'RECs')
-    # Names live in a string blob; recover them by scanning for the .tga/.ffn/.bmp
-    # text and pairing each 24-byte record's nameOffset against that blob.
+    # The resource names are one string blob starting at "(Untextured".
     nb = b.find(b'(Untextured')
     blob = b[nb:b.find(b'\x00\x00', nb)] if nb != -1 else b''
     o = nb - 0x30
-    # Records are 24 bytes: hash, nameOffset, kind, f3, f4, f5 -- walk back from
-    # the name blob until the hashes stop looking like a table.
+    # The resource table starts at 0x120: 24-byte records of hash, name offset
+    # into the blob, kind and three more dwords. It ends at the first ObjD or
+    # at the first record whose kind is not a plausible one.
     ro = 0x120
     while ro + 24 <= first:
         h = u(b, ro); no = u(b, ro + 4); kind = u(b, ro + 8)
@@ -33,6 +33,7 @@ def parse(path):
         nm = blob[no:blob.find(b'\x00', no)].decode('ascii', 'replace') if blob else '?'
         res.append(dict(hash=h, name=nm, kind=kind))
         ro += 24
+    # One widget per ObjD, its fields picked out of the tag stream.
     widgets = []
     o = first
     while o != -1:
@@ -74,6 +75,7 @@ def main(path):
     byg = {w['guid']: w for w in W if w['guid'] is not None}
 
     def world(w):
+        """Position with every parent's added; n guards against a loop."""
         x, y, z = w['px'], w['py'], w['pz']; p = byg.get(w['par']); n = 0
         while p is not None and n < 32:
             x += p['px']; y += p['py']; z += p['pz']; p = byg.get(p['par']); n += 1

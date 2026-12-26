@@ -1,10 +1,8 @@
-// NFSU2-3DS hardware audio mixer -- see audio.h for the design and bus layout.
+// The audio mixer; audio.h has the design and the bus layout.
 //
-// Music lives on the SD card as Nintendo DSPADPCM (4 bits/sample). The
-// streaming thread below reads it block by block, expands it to PCM16 and
-// hands NDSP one channel per stream (#310: the DSP's own ADPCM decode and
-// polyphase filter were the EA Trax's crackle on the 3DS -- see musicDecode).
-// Resampling and mixing stay on the DSP. The effects stay DSPADPCM on the DSP.
+// Threads: streamThread (core 2) reads and decodes music and speech,
+// packetThread refills the engine synth's packets, and the DSP's frame callback
+// runs the output stage (mixPump). The rest is called from the game thread.
 
 #include "audio.h"
 #include "aems.h"
@@ -18,8 +16,8 @@
 
 // ---------------------------------------------------------------- .dspm
 
-// Written by tools/src/dspenc.c; keep the two in lockstep. Field order and
-// sizes are fixed, so this maps straight onto the first 0x28 bytes of the file.
+// Header of a .dspm file, written by tools/src/dspenc.c; keep the two in step.
+// After it come the coefficients and one ndspAdpcmData per block and channel.
 typedef struct {
 	char magic[4];       // "DSPM"
 	u32  version;        // 1
@@ -51,6 +49,7 @@ typedef struct {
 
 #define AUDIO_HEADROOM 0.8f     // NDSP master volume, about -2 dB (audioInit)
 
+// One streaming slot (AudioMusicSlot).
 typedef struct {
 	bool   active;
 	FILE*  fp;
@@ -79,9 +78,9 @@ typedef struct {
 	float  fadeTarget;
 	float  fadeRate;                // gain units per second, 0 = no fade
 
-	// A start audioMusicPlay asked for that the streaming thread has not
-	// opened yet (#342, musicStartPending). Read without the lock by the
-	// queries, so it is set and cleared with release stores, last.
+	// A start audioMusicPlay asked for that the streaming thread has not opened
+	// yet. The queries read it without the lock, so it is set and cleared last,
+	// with release stores.
 	bool   pending;
 	bool   failed;                  // the last start found no file, or a bad one
 	u32    reqGen;                  // bumped by every Play and Stop on the slot
@@ -90,6 +89,7 @@ typedef struct {
 	char   why[200];                // the last start's steps (audioMusicStartBreakdown)
 } MusicStream;
 
+// One sound effect: a menu or world one-shot, or an AEMS voice.
 typedef struct {
 	bool  active;
 	int   chan;                     // its NDSP channel; -1 while an AEMS loop is virtual
@@ -107,13 +107,15 @@ typedef struct {
 	float pitch, gain, panL, panR;
 	bool  paused;                   // aemsVoicePause, kept for a channel taken back
 	s8    fadeChan;                 // the channel its stop is fading out on, which
-	                                // still reads `wb` (#351); -1 none
-	u8    orphan;                   // frames no graph has held it (#351)
+	                                // still reads `wb`; -1 none
+	u8    orphan;                   // frames no graph has held it (aemsVoiceReap)
 } SfxVoice;
 
 // ---------------------------------------------------------------- FESFX bank
 
-// Written by tools/fesfx_build.py; keep the two in lockstep.
+// Header of a menu sound bank (FESFX.BIN, FEMB.BIN), written by
+// tools/fesfx_build.py; keep the two in step. A table of {offset, size}
+// pairs follows, one per clip, each pointing at a whole one-block .dspm.
 typedef struct {
 	char magic[4];       // "FSFX"
 	u32  version;        // 1
@@ -134,52 +136,37 @@ typedef struct {
 #define SFX_BANK_MAX 72   // FE_MB.abk has 68
 
 static bool        s_ready;
-// Two locks, deliberately. The streaming thread holds s_musicLock across its
-// SD reads, and audioUpdate() runs on the render thread every frame -- sharing
-// one lock made the render thread block on file I/O from a higher-priority
-// thread, which starved input polling badly enough to wedge the title screen.
+// Two locks, deliberately. The streaming thread holds s_musicLock for longer
+// than a frame can wait, so what audioUpdate() touches every frame on the render
+// thread has its own.
 static LightLock   s_musicLock;
 static LightLock   s_sfxLock;
 static Thread      s_thread;
 static volatile bool s_threadRun;
-// Wakes the streaming thread before its tick is up, for a start (#342).
+// Wakes the streaming thread before its tick is up, for a start.
 static LightEvent  s_streamWake;
 
 static MusicStream s_music[AUDIO_MUSIC_SLOTS];
-// Debug: the fewest blocks a playing stream had queued when the pump came
-// round, since audioDebugMix(). 0 = the DSP ran dry.
+// Debug: the fewest blocks a playing stream had queued when the pump came round,
+// since audioDebugMix(). 0 = the DSP ran dry.
 static volatile int s_dbgMusicLow = MUSIC_BUFFERS;
 static SfxVoice    s_sfx[SFX_VOICES];
 static SfxClip     s_clip[AUDIO_FEBANK_COUNT][SFX_BANK_MAX];
 static int         s_clipCount[AUDIO_FEBANK_COUNT];
 static float       s_bus[AUDIO_BUS_COUNT];
 
-// Dialogue ducking. Retail does this in EA's AEMS sound script rather than in
-// code -- all Speed.elf keeps of it is the pair of script variable names
-// `Env_Duck` (0x803A3EA0) and `IntensityVsDucking` (0x803A3DBC), both .bss fed
-// from the sound bank's own data, which this port does not parse. So the
-// amount and the two times below are the port's own, not recovered constants.
+// Dialogue ducking, for music no mix map drives (the frontend). The amount and
+// the times are the port's own: retail ducks in its AEMS sound script. In the
+// world the mix map has retail's duck in it, and this one stands aside
+// (audioSetMusicMapGain).
 //
-// It is driven from the speech slot here and not by the game, for the same
-// reason retail puts it in the sound script: it is a property of the mix, so
-// every caller that ever starts a line gets it without having to remember to,
-// and nothing can leave the music held down after a line is cut short, which
-// is exactly what a flag set by gameplay code would eventually do.
-//
-// The factor rides on top of the bus gain rather than replacing it, so the
-// player's Music Volume setting still means what it says and the duck never
-// has to remember what the volume was before it.
-//
-// In the world, retail's own duck is in the mix map after all: MAPOUTPUT.mxb's
-// Main state sub channel 1 has envelopes keyed on SFXObj_Speech's output 1
-// (-13.2 dB and others) on the way to SFXObj_Music. While the map drives the
-// music (audioSetMusicMapGain), that is the duck and this one stands aside;
-// it stays for the frontend, which runs no map.
+// It is driven from the speech slot rather than by the game, so nothing can
+// leave the music held down after a line is cut short.
 #define DUCK_ATTACK  0.15f   // s, down -- fast enough to be under the first word
 #define DUCK_RELEASE 0.50f   // s, back up -- slow, so it is not a pop
 
 static float       s_duckLevel = 0.30f;  // where music sits while a voice plays
-static float       s_duck = 1.0f;
+static float       s_duck = 1.0f;        // the factor now, moving to s_duckTarget
 static float       s_duckTarget = 1.0f;
 static float       s_duckRate;           // gain units per second, 0 = settled
 
@@ -201,31 +188,27 @@ static float busGain(int bus)
 
 // ---------------------------------------------------------------- output stage
 //
-// The port's, not retail's (#310). On the 3DS the DSP takes a channel's new
-// mix at its next 160-sample frame as a step, and a channel cleared mid-wave
-// drops to zero in one sample. A game frame there is 20-50 ms, so a skid's or
-// a scrape's gain moved in big steps, and every skid layer swap and scrape
-// stop cut a voice dead: dozens of clicks a second in a drift or along a
-// wall, which the 3DS's speaker turns into static. And a wall hit stacks the
-// impact, the scrape and the skids on the engine and the music past full
-// scale, into the DSP's clipper. So every mix the port sets goes through here:
+// PORT: not retail's. The 3DS DSP applies a new mix as a step at its next
+// 160-sample frame, and a channel cleared mid-wave drops to zero in one sample.
+// Set directly, that makes audible clicks, and stacked sounds sum past full scale
+// into the DSP's clipper. So every mix the port sets goes through here:
 //  * a running voice's gain glides to its new value, a step per DSP frame
 //    (mixPump(), from the frame callback, every ~4.9 ms);
-//  * a stopped AEMS voice fades out over MIX_FADE_FRAMES, and its channel is
-//    cleared, and free again, only then;
-//  * the master volume comes down at once when what is sounding could sum
-//    past full scale (every source counted at full scale: the EA Trax and
-//    Ginsu's engines both reach it), and goes back up slowly.
+//  * a stopped AEMS voice fades out over MIX_FADE_FRAMES, and only then is its
+//    channel cleared and free again;
+//  * the master volume comes down at once when what is sounding could sum past
+//    full scale (every source counted at full scale), and goes back up slowly.
 
 #define MIX_CHANNELS    24
 #define MIX_GLIDE       0.3f    // of the way to the new gain per DSP frame, ~14 ms
-#define MIX_SETTLE      0.0005f
+#define MIX_SETTLE      0.0005f // close enough to the target to land on it
 #define MIX_FADE_FRAMES 6       // ~29 ms
 #define MIX_CEILING     1.0f    // the summed front gain the master keeps under
 #define MIX_RELEASE     0.01f   // of the way back up per DSP frame, ~0.5 s
 
 enum { MIX_IDLE, MIX_ON, MIX_FADING };
 
+// The output stage's record of one NDSP channel.
 typedef struct {
 	float tgt[2], cur[2];   // front left / right
 	u8    state;
@@ -239,7 +222,7 @@ static float     s_dbgLoad, s_dbgMasterLow = AUDIO_HEADROOM;   // since audioDeb
 static int       s_dbgRefused;                                  // starts with no voice free
 static int       s_dbgStolen;                                   // channels taken off a quieter voice
 
-// Caller holds s_mixLock.
+// Sends front gains to NDSP. Caller holds s_mixLock.
 static void mixWrite(int ch, const float g[2])
 {
 	float mix[12];
@@ -380,12 +363,9 @@ static void mixPump(void)
 // Fills a 12-entry NDSP mix for one source channel. `pan` -1 = hard left,
 // 0 = centre, +1 = hard right.
 //
-// Front pair only (entries 0/1). In NDSP_OUTPUT_STEREO the DSP folds the back
-// pair into the front one (left = front left + back left), so a sound written
-// to both pairs comes out at twice its level. That was this port's static: the
-// EA Trax masters peak at 0 dBFS with a tenth of their samples above half
-// scale, and doubled, every one of those clipped. NFSHP2-3DS (bsnd.c hw_mix,
-// jbstream.c) has always set the front pair alone, on Azahar and hardware.
+// Front pair only (entries 0/1): in stereo output the DSP folds the back pair
+// into the front one, so a sound written to both comes out at twice its level
+// and clips.
 static void buildMix(float mix[12], float gain, float pan)
 {
 	float l = gain * (pan <= 0.0f ? 1.0f : 1.0f - pan);
@@ -399,23 +379,20 @@ static void packetBusChanged(void);
 
 // ------------------------------------------------- SFX voices and channels
 //
-// The port's voice manager, not retail's. Retail's AEMS had the GameCube's
-// 64 AX voices (and the PC DirectSound's) and stole by priority; the 3DS has
-// 24 NDSP channels, 18 of them for effects. Three opponents' engines alone
-// hold a dozen AEMS loops, out of earshot most of a race, and with a channel
-// each they left the player's own sounds none (#298: 21 starts refused in
-// five seconds). So a voice is a record, and a channel goes to the loudest:
+// PORT: the voice manager is the port's own. Retail had 64 hardware voices; the
+// 3DS has 24 channels, 18 of them for effects, and three opponents' engines
+// alone hold a dozen AEMS loops, mostly out of earshot. So a voice is a record,
+// and a channel goes to the loudest:
 //
 //   - A voice starts on a free channel, else on the most faded of the ones
-//     fading out (as every stop was before #310), else on the channel of the
-//     quietest AEMS voice under half its own level, which it takes: a loop
-//     gives it up and plays on virtual, a one-shot ends.
-//   - An AEMS loop with no channel starts virtual: alive to its graph, which
-//     steers it as ever, but silent and holding nothing.
-//   - Each frame audioUpdate gives the loudest virtual loops that are no
-//     longer silent a channel the same way, from the top of the clip -- they
-//     come back from silence, so the jump is not heard.
-//   - Anything else that finds no channel is refused, as before.
+//     fading out, else on the channel of the quietest AEMS voice under half its
+//     own level: a loop gives it up and plays on virtual, a one-shot ends.
+//   - An AEMS loop with no channel is virtual: alive to its graph, which steers
+//     it as ever, but silent.
+//   - Each frame audioUpdate gives the loudest virtual loops that are no longer
+//     silent a channel the same way, from the top of the clip. They come back
+//     from silence, so the jump is not heard.
+//   - Anything else that finds no channel is refused.
 
 #define SFX_SILENT 0.0005f   // a voice's level at or under this is not heard (-66 dB)
 #define SFX_STEAL  0.5f      // a channel is taken only off a voice under this much of the taker
@@ -442,10 +419,9 @@ static float sfxLevel(const SfxVoice* v)
 
 // A free voice record's index, or -1. Caller holds s_sfxLock.
 //
-// #351: a record whose stop is still fading out is the last choice, and its
-// fade is cut first. Its channel reads the record's `wb` until the fade ends,
-// and set up for a new clip, the same wave buffer would be on two channels'
-// queues at once.
+// A record whose stop is still fading out is the last choice, and its fade is
+// cut first: its channel reads the record's `wb` until the fade ends, and reused
+// at once the same wave buffer would be on two channels' queues.
 static int sfxVoiceFree(void)
 {
 	int fading = -1;
@@ -468,10 +444,9 @@ static int sfxVoiceFree(void)
 // Takes the voice off its channel now: a loop goes virtual, anything else
 // ends. Caller holds s_sfxLock.
 //
-// #330: a loop whose wave buffer already reads DONE is dead -- its player has
-// seen aemsVoiceAlive() false and dropped the handle -- so it ends as well.
-// Sent virtual it was an active voice nobody held, which came back on a
-// channel after its bank was freed (the 11-02 data abort).
+// A loop whose wave buffer already reads DONE ends as well: its player has seen
+// aemsVoiceAlive() false and dropped the handle. Sent virtual, it would be a
+// voice nobody holds, still pointing at its clip after the bank is freed.
 static void sfxChanDrop(SfxVoice* v)
 {
 	const int ch = v->chan;
@@ -542,14 +517,13 @@ static bool busIsMusic(AudioBus bus)
 	return bus == AUDIO_BUS_FE_MUSIC || bus == AUDIO_BUS_IG_MUSIC;
 }
 
-// #491 (the user: "Equalize the music ... just equalize it everywhere"): the
-// world's mix map plays SFXObj_Music at 0x2D41 of 0x7FFF (-9 dB) under the
-// sliders when nothing ducks it ("MIXMAP music: slots 23fd / 2d41"), so music
-// the map does not drive -- the frontend's, and the in-game stream before the
-// map's first level -- sits at that same level instead of the sliders' full
-// one (the frontend was about 9 dB louder, and the world's first second too).
+// The world's mix map plays the music at this level (-9 dB) under the sliders
+// when nothing ducks it. PORT: music the map does not drive (the frontend's, and
+// the in-game stream before the map's first level) sits at the same level, so
+// the two match.
 #define MUSIC_UNMAPPED_LEVEL (0x2D41 / 32767.0f)
 
+// A stream's gain after its fade, bus, duck or mix map level.
 static float musicEffectiveGain(const MusicStream* s)
 {
 	// The map's level already has the sliders and retail's own speech duck.
@@ -569,8 +543,8 @@ static void musicApplyMix(MusicStream* s)
 	mixSet(s->chan, g, g);
 }
 
-// The file and the buffers, and nothing of the DSP's. Also used on a start
-// being built off to one side (musicPrepare), which owns no channel yet.
+// Frees the file and the buffers, nothing of the DSP's; a start still being
+// built (musicPrepare) owns no channel yet.
 static void musicRelease(MusicStream* s)
 {
 	for (int i = 0; i < MUSIC_BUFFERS; i++) {
@@ -599,14 +573,10 @@ static void musicTeardown(MusicStream* s)
 // `out`. Nintendo's decode: the history from the block's index record, the
 // predictor and scale from each frame's header byte, saturated at s16.
 //
-// On the ARM11 and not the DSP (#310). The EA Trax masters sit at 0 dBFS, and
-// their ADPCM runs past s16 tens of times a second on a loud track (track00's
-// left channel: 21365 samples in 374 s, by up to ~2000), and between samples
-// a band-limited reconstruction goes up to ~24% past full scale. On
-// the 3DS that crackled whatever the volume; Azahar saturates its decode and
-// plays NDSP_INTERP_POLYPHASE as linear, so it never did. NFSHP2-3DS streams
-// its EA Trax the same way as this -- decoded on the ARM11, PCM16, linear --
-// and plays clean at full volume. A block costs well under a millisecond.
+// Done on the ARM11 rather than the DSP: the EA Trax masters sit at 0 dBFS and
+// their ADPCM runs past s16, which crackles with the DSP's own decode on a real
+// 3DS (Azahar saturates it and never shows this). For the same reason these
+// streams use linear interpolation, which cannot overshoot full scale.
 static void musicDecode(const u8* src, u32 frames, const u16 coefs[16],
                         const ndspAdpcmData* ctx, s16* out, int step)
 {
@@ -675,7 +645,8 @@ static bool musicSubmit(MusicStream* s, int i, u32 b)
 	return true;
 }
 
-// One streaming tick for a single slot. Caller must hold the lock.
+// One streaming tick for a slot: fade, then refill at most one buffer, then end a
+// stream that has played out. Caller must hold the lock.
 static void musicPump(MusicStream* s, float dt)
 {
 	if (!s->active) return;
@@ -732,8 +703,7 @@ static void musicPump(MusicStream* s, float dt)
 	}
 }
 
-// The duck, advanced once per tick and not once per stream. Call with
-// s_musicLock held.
+// Moves the duck, once per tick for all streams. Caller holds s_musicLock.
 static void duckPump(float dt)
 {
 	const MusicStream* voice = &s_music[AUDIO_MUSIC_SPEECH];
@@ -767,21 +737,18 @@ static void duckPump(float dt)
 //
 // SND's packet player (SNDPKTPLAY) on NDSP. A voice keeps PACKETS_IN_FLIGHT
 // waveBufs queued and refills each one that has played, oldest first, through
-// its owner's fill. Retail keeps two packets in flight (GinsuSynthesis's two
-// buffers, 0x800B1094); the port keeps three, so a refill that comes a frame
-// late still finds one queued. That is the port's choice, not retail's.
+// its owner's fill. PORT: three packets where retail keeps two, so a refill that
+// comes a frame late still finds one queued.
 //
-// The refill runs on its own thread, which the DSP's frame callback (every 160
-// output samples, ~4.9 ms) wakes (#310). It used to run in the callback, and
-// libctru calls that before it hands the DSP the frame's channel updates: the
-// fill takes the synth's lock and the packet lock, both of which the game
-// thread holds every frame, and each packet's cache flush is a request to the
-// DSP service. A callback held up there is a frame the DSP gets late.
-// NFSHP2-3DS, clean on the user's 3DS, does no work in that callback at all.
+// The refill runs on its own thread, which the DSP's frame callback wakes. Never
+// refill in the callback itself: libctru calls it before handing the DSP the
+// frame's updates, and the fill waits on locks the game thread holds, so the DSP
+// would get its frame late.
 
 #define CH_PACKET_FIRST   6
 #define PACKETS_IN_FLIGHT 3
 
+// One packet voice (NDSP channels 6 and 7).
 typedef struct {
 	bool            active;
 	int             chan;
@@ -794,7 +761,7 @@ typedef struct {
 	void*           user;
 	AudioBus        bus;
 	float           gain, panL, panR;
-	float           rateSent;       // what NDSP was last given (#310)
+	float           rateSent;       // what NDSP was last given
 	float           lowpassSent;    // 0 = filter off, -1 = not given yet
 } PacketVoice;
 
@@ -804,23 +771,22 @@ static LightEvent    s_pktWake;
 static Thread        s_pktThread;
 static volatile bool s_pktRun;
 
-// Debug (#310), since audioDebugDsp(): the DSP thread's frame callback (its
-// longest run and the longest gap between two), how long the packet thread
-// took to answer a wake, and the fewest packets a voice had left queued when
-// it was refilled (0 = it ran dry).
+// Debug, since audioDebugDsp(): the frame callback's longest run and longest gap,
+// how long the packet thread took to answer a wake, and the fewest packets a
+// voice had left queued when it was refilled (0 = it ran dry). Times in ticks.
 static u64          s_dbgCbLast;
 static volatile u32 s_dbgWokeAt, s_dbgCbMax, s_dbgCbGap, s_dbgWakeMax;
 static int          s_dbgPktLow = PACKETS_IN_FLIGHT, s_dbgPktDry;
 static u32          s_dbgFrames, s_dbgDropped;
 
-// Caller holds s_pktLock.
+// Sends the voice's gain and pan to the output stage. Caller holds s_pktLock.
 static void packetApplyMix(PacketVoice* v)
 {
 	const float g = clamp01(v->gain) * busGain(v->bus);
 	mixSet(v->chan, g * clamp01(v->panL), g * clamp01(v->panR));
 }
 
-// Every played packet refilled, on the packet thread.
+// Refills every played packet, on the packet thread.
 static void packetRefill(void)
 {
 	LightLock_Lock(&s_pktLock);
@@ -872,13 +838,14 @@ static void frameCallback(void* data)
 		s_dbgWokeAt = (u32)t0;
 		LightEvent_Signal(&s_pktWake);
 	} else {
-		packetRefill();   // no thread: the old way, in the callback
+		packetRefill();   // the thread could not be made: do it here
 	}
 	mixPump();
 	const u32 d = (u32)(svcGetSystemTick() - t0);
 	if (d > s_dbgCbMax) s_dbgCbMax = d;
 }
 
+// Sets the packet voices, their thread and the DSP frame callback up.
 static void packetInit(void)
 {
 	LightLock_Init(&s_pktLock);
@@ -929,6 +896,7 @@ static void packetExit(void)
 	LightLock_Unlock(&s_pktLock);
 }
 
+// A bus volume changed: the running packet voices take it.
 static void packetBusChanged(void)
 {
 	LightLock_Lock(&s_pktLock);
@@ -939,10 +907,10 @@ static void packetBusChanged(void)
 
 #define START_MS(a, b) ((double)((b) - (a)) * 1000.0 / (double)SYSCLOCK_ARM11)
 
-// A start, built in `p` off to one side: the file opened, its header and
-// index read, the buffers made and every one of them primed with a decoded
-// block. No lock and no channel -- all of it is the card and the ARM11, and
-// none of it touches a stream that is playing. On failure `p` holds nothing.
+// Builds a start in `p`, off to one side: opens the file, reads its header and
+// index, makes the buffers and primes them all with decoded blocks. Takes no
+// lock and no channel, so nothing playing is disturbed. `why` gets the timings,
+// or the reason it failed; on failure `p` holds nothing.
 static bool musicPrepare(MusicStream* p, const char* path, char* why, size_t n)
 {
 	const u64 t0 = svcGetSystemTick();
@@ -1005,10 +973,9 @@ static bool musicPrepare(MusicStream* p, const char* path, char* why, size_t n)
 	return true;
 }
 
-// Hands a prepared start to its slot and starts the channel. `s` keeps what
-// the ask set -- bus, loop, gain -- and whatever the caller changed since: a
-// fade, a gain, a pause. Caller must hold the lock; `p`'s resources are the
-// slot's afterwards.
+// Hands a prepared start to its slot and starts the channel. `s` keeps what the
+// ask set (bus, loop, gain) and whatever the caller changed since. Caller must
+// hold the lock; `p`'s resources are the slot's afterwards.
 static void musicInstall(MusicStream* s, MusicStream* p, int slot)
 {
 	s->fp = p->fp;
@@ -1025,8 +992,8 @@ static void musicInstall(MusicStream* s, MusicStream* p, int slot)
 	s->drained = false;
 	s->chan = CH_MUSIC_BASE + slot * 2;
 
-	// Linear, as NFSHP2-3DS's EA Trax: it cannot overshoot full scale, and the
-	// polyphase filter does on these masters (#310, musicDecode()).
+	// Linear: the polyphase filter overshoots full scale on these masters
+	// (musicDecode).
 	ndspChnReset(s->chan);
 	ndspChnSetInterp(s->chan, NDSP_INTERP_LINEAR);
 	ndspChnSetRate(s->chan, (float)s->hdr.sampleRate);
@@ -1047,12 +1014,9 @@ static void musicInstall(MusicStream* s, MusicStream* p, int slot)
 	s->active = true;
 }
 
-// The starts audioMusicPlay queued (#342). The frame that asks never waits on
-// the card: a speech line's open, in a folder of ~870 files, and its first
-// four blocks cost 50-90 ms on Azahar, and on the main thread that was a
-// hitch at every Outrun start. Here it all runs outside s_musicLock -- the
-// card, the decode -- and only the hand-over takes it, on core 2 (audioInit)
-// where none of it is the game's time.
+// Opens the starts audioMusicPlay queued. A line's open and first blocks take
+// tens of ms on the card, so it all runs here, outside s_musicLock; only the
+// hand-over takes the lock.
 static void musicStartPending(void)
 {
 	for (int slot = 0; slot < AUDIO_MUSIC_SLOTS; slot++) {
@@ -1090,6 +1054,7 @@ static void musicStartPending(void)
 	}
 }
 
+// Opens queued starts, then keeps every stream fed, once per tick.
 static void streamThread(void* arg)
 {
 	(void)arg;
@@ -1119,6 +1084,8 @@ static void streamThread(void* arg)
 // a sleep or a HOME-Menu trip.
 static void* s_dspFirm;
 
+// Reads the DSP firmware into s_dspFirm and hands it to ndsp. False, with a line
+// in the log, when the card has none.
 static bool loadDspFirm(void)
 {
 	char msg[128];
@@ -1156,12 +1123,10 @@ bool audioInit(void)
 {
 	if (s_ready) return true;
 
-	// The DSP firmware (dumped with Rosalina), at sdmc:/3ds/ or the SD root
-	// (#562; the CIA looks at the root first). libctru's ndspInit() would only
-	// read sdmc:/3ds/dspfirm.cdc, and faults deep inside ndspSetCounter rather
-	// than failing when there is none, so the file is read here and handed over
-	// with ndspUseComponent (libctru's own masks for it); without one, ndsp is
-	// never touched.
+	// The user dumps the DSP firmware with Rosalina, to sdmc:/3ds/ or the SD root
+	// (the CIA looks at the root first). libctru's ndspInit() would only read
+	// sdmc:/3ds/dspfirm.cdc, and crashes in ndspSetCounter when there is none, so
+	// the file is read here, and without one ndsp is never touched.
 	if (!loadDspFirm())
 		return false;
 	if (R_FAILED(ndspInit()))
@@ -1169,10 +1134,8 @@ bool audioInit(void)
 
 	ndspSetOutputMode(NDSP_OUTPUT_STEREO);
 	ndspSetClippingMode(NDSP_CLIP_SOFT);
-	// Headroom on the summed mix, before the DSP clips it: music alone can
-	// reach full scale, and speech and the effects land on top of it. The
-	// port's own value (retail mixes for a TV's amplifier, not two small
-	// speakers); NDSP_CLIP_SOFT rounds off whatever still gets over.
+	// Headroom on the summed mix: music alone can reach full scale, and speech and
+	// effects land on top of it. NDSP_CLIP_SOFT rounds off what still gets over.
 	ndspSetMasterVol(AUDIO_HEADROOM);
 
 	LightLock_Init(&s_musicLock);
@@ -1193,12 +1156,9 @@ bool audioInit(void)
 	svcGetThreadPriority(&prio, CUR_THREAD_HANDLE);
 	prio -= 1;                       // lower number = higher priority on the 3DS
 	if (prio < 0x18) prio = 0x18;
-	// On the New 3DS's third core (#342, the user's suggestion), so its card
-	// waits and its block decodes never take time from the game's core. Core 2
-	// is shared with the world loader (world.c, a step below the game) and the
-	// boot movie's decoder. This thread is above both, as it was above the game,
-	// and idle almost all the time. Each decode and its cache flush run on the
-	// same thread, so the PCM reaches the DSP from this core.
+	// On the New 3DS's core 2, so its card waits and decodes never take time from
+	// the game's core. The world loader (world.c) and the boot movie's decoder
+	// share that core; this thread is above both, and idle almost all the time.
 	s_thread = threadCreate(streamThread, NULL, 16 * 1024, prio, 2, false);
 	if (s_thread) {
 		dbglog_line(NULL, "audio: streaming thread on core 2");
@@ -1297,10 +1257,9 @@ bool audioMusicPlay(AudioMusicSlot slot, const char* path, AudioBus bus, bool lo
 	const size_t len = strlen(path);
 	if (len == 0 || len >= MUSIC_PATH_MAX) return false;
 
-	// The ask, and only the ask: the streaming thread opens the file and primes
-	// the buffers (#342, musicStartPending). What was in the slot stops now, as
-	// it always has, and the settings below are the new stream's from here, so
-	// a gain, a fade or a pause given before it is playing still holds.
+	// The streaming thread opens the file (musicStartPending). What was in the
+	// slot stops now, and the settings below are the new stream's from here, so a
+	// gain, a fade or a pause given before it is playing still holds.
 	LightLock_Lock(&s_musicLock);
 	MusicStream* s = &s_music[slot];
 	musicTeardown(s);
@@ -1452,7 +1411,7 @@ bool audioMusicFinished(AudioMusicSlot slot)
 
 // ---------------------------------------------------------------- cutscenes
 
-// The movie voice's mix: the front pair at the speech bus's gain (#99).
+// The movie voice's mix: the front pair at the speech bus's gain.
 static void cutsceneApplyMix(void)
 {
 	float mix[12];
@@ -1498,8 +1457,8 @@ void audioCutsceneStop(void)
 
 // ---------------------------------------------------------------- sfx
 
-// Minimal RIFF/WAVE PCM16 reader. SFX are short, so the whole clip goes into
-// linear memory as a single waveBuf and the DSP plays it without further help.
+// Minimal RIFF/WAVE PCM16 reader: the whole clip into linear memory, to be freed
+// by the caller. NULL if it is not a file it can read.
 static s16* loadWav(const char* path, u32* outSamples, u32* outRate, u32* outCh)
 {
 	FILE* f = fopen(path, "rb");
@@ -1661,7 +1620,7 @@ bool audioSfxBankLoad(AudioFeBank bank, const char* path)
 			c->data = NULL;
 			break;
 		}
-		// dspenc's index is 0 (#310): the first frame header is the real one.
+		// dspenc's index is 0; the first frame's header byte is the real one.
 		c->start.index = c->data[0];
 		DSP_FlushDataCache(c->data, c->bytes);
 		n++;
@@ -1698,7 +1657,7 @@ int audioSfxBankPlay(AudioFeBank bank, int index, AudioBus bus, float gain, floa
 	buildMix(mix, g, pan);
 
 	ndspChnReset(v->chan);
-	ndspChnSetInterp(v->chan, NDSP_INTERP_LINEAR);   // #310, as musicDecode()
+	ndspChnSetInterp(v->chan, NDSP_INTERP_LINEAR);   // as musicDecode() says
 	ndspChnSetRate(v->chan, (float)c->rate);
 	ndspChnSetFormat(v->chan, NDSP_FORMAT_ADPCM);
 	ndspChnSetAdpcmCoefs(v->chan, c->coefs);
@@ -1728,7 +1687,7 @@ int audioSfxBankPlay(AudioFeBank bank, int index, AudioBus bus, float gain, floa
 
 static int s_aemsGen;
 
-// Caller holds s_sfxLock.
+// The voice a handle names, or NULL if it has ended. Caller holds s_sfxLock.
 static SfxVoice* aemsVoiceGet(int h)
 {
 	if (h < 0) return NULL;
@@ -1744,6 +1703,7 @@ static void aemsApplyMix(SfxVoice* v)
 	mixSet(v->chan, g * clamp01(v->panL), g * clamp01(v->panR));
 }
 
+// Sends clip rate * pitch to NDSP, within what it can take.
 static void aemsApplyRate(SfxVoice* v)
 {
 	if (v->chan < 0) return;
@@ -1753,13 +1713,13 @@ static void aemsApplyRate(SfxVoice* v)
 	ndspChnSetRate(v->chan, rate);
 }
 
-// The voice's clip from the top on the channel it has just been given.
+// Starts the voice's clip from the top on the channel it has just been given.
 // Caller holds s_sfxLock.
 static void aemsChanStart(SfxVoice* v)
 {
 	const AemsClip* clip = v->clip;
 	ndspChnReset(v->chan);
-	ndspChnSetInterp(v->chan, NDSP_INTERP_LINEAR);   // #310, as musicDecode()
+	ndspChnSetInterp(v->chan, NDSP_INTERP_LINEAR);   // as musicDecode() says
 	aemsApplyRate(v);
 	ndspChnSetFormat(v->chan, NDSP_FORMAT_ADPCM);
 	ndspChnSetAdpcmCoefs(v->chan, (u16*)clip->coefs);
@@ -1887,8 +1847,8 @@ void aemsVoiceStop(int voice)
 	LightLock_Lock(&s_sfxLock);
 	SfxVoice* v = aemsVoiceGet(voice);
 	if (v) {
-		// Faded, not cut (#310): the channel stays out of the pool until
-		// mixPump() ends the fade and clears it.
+		// Faded, not cut: the channel stays out of the pool until mixPump() ends
+		// the fade and clears it.
 		if (v->chan >= 0) {
 			mixFadeStop(v->chan);
 			v->fadeChan = (s8)v->chan;
@@ -1924,10 +1884,7 @@ int aemsVoicesPlaying(void)
 	return n;
 }
 
-// #351: a traffic horn was heard on for minutes, through the pause menu, its
-// channel at one level all the while -- nothing steering it, nothing to stop
-// it. Whatever left it, it is ended here once it has been so for half a
-// second, and the log says what it was.
+// How many frames an orphan voice or channel gets before aemsVoiceReap ends it.
 #define REAP_FRAMES 30
 
 static u8 s_chanOrphan[MIX_CHANNELS];
@@ -1963,6 +1920,7 @@ int aemsVoiceReap(const int32_t* held, int n)
 		v->orphan = 0;
 		cut++;
 	}
+	// Channels sounding with no voice record behind them.
 	for (int k = 0; k < SFX_CHANNELS; k++) {
 		const int ch = s_sfxChan[k];
 		if (s_chanVoice[ch] >= 0 || mixFading(ch) || !ndspChnIsPlaying(ch)) {
@@ -2046,13 +2004,9 @@ void aemsVoiceCutFades(void)
 	mixCutFades();
 }
 
-// PORT (#330): a bank's players stop their voices as its modules go, but a
-// voice record keeps its clip pointer for as long as it is active, and a loop
-// that is virtual when its bank is freed is given a channel back whenever it
-// is loud enough -- aemsChanStart then reads the freed clip table. A tester's
-// 11-02 hardware crash was exactly that: a data abort in
-// ndspChnSetAdpcmCoefs from audioUpdate, coefs 0x02960296, three Quick Races
-// in. So whatever lost the voice, it never outlives the samples.
+// PORT: a safety net for a bank about to be freed. A voice keeps its clip pointer
+// for as long as it is active, and a virtual loop is given a channel back
+// whenever it is loud enough, which would read the freed clip table and crash.
 int aemsVoiceDropClips(const AemsClip* clips, uint32_t count)
 {
 	if (!s_ready || !clips || !count) return 0;
@@ -2074,6 +2028,7 @@ void audioUpdate(void)
 {
 	if (!s_ready) return;
 	LightLock_Lock(&s_sfxLock);
+	// Reclaim the voices whose clip has played out.
 	for (int i = 0; i < SFX_VOICES; i++) {
 		SfxVoice* v = &s_sfx[i];
 		if (!v->active || v->chan < 0 || v->wb.status != NDSP_WBUF_DONE) continue;
@@ -2136,7 +2091,7 @@ bool audioPacketStart(int voice, uint32_t rate, int capacity, int silentLen,
 	memset(v->buf, 0, (size_t)PACKETS_IN_FLIGHT * (size_t)capacity * sizeof(s16));
 	DSP_FlushDataCache(v->buf, (u32)(PACKETS_IN_FLIGHT * capacity * sizeof(s16)));
 	ndspChnReset(v->chan);
-	// #310, as musicDecode(): Ginsu's packets peak at full scale too.
+	// Linear, as musicDecode() says: Ginsu's packets peak at full scale too.
 	ndspChnSetInterp(v->chan, NDSP_INTERP_LINEAR);
 	ndspChnSetRate(v->chan, (float)rate);
 	ndspChnSetFormat(v->chan, NDSP_FORMAT_MONO_PCM16);
@@ -2175,7 +2130,7 @@ void audioPacketSetRate(int voice, float rate)
 	if (rate > AEMS_RATE_MAX) rate = AEMS_RATE_MAX;
 	LightLock_Lock(&s_pktLock);
 	PacketVoice* v = &s_pkt[voice];
-	// #310: the engine sets it every frame; NDSP hears only of a change.
+	// The engine sets it every frame; NDSP hears only of a change.
 	if (v->active && rate != v->rateSent) {
 		ndspChnSetRate(v->chan, rate);
 		v->rateSent = rate;
@@ -2204,8 +2159,8 @@ void audioPacketSetLowpass(int voice, float hz)
 	PacketVoice* v = &s_pkt[voice];
 	// NDSP mixes at 32728 Hz: a cutoff at or past its Nyquist is open.
 	const float want = hz > 0.0f && hz < 16000.0f ? hz : 0.0f;
-	// #310: the engine sets it every frame, and libctru marks the filter dirty
-	// on every call, changed or not; NDSP hears only of a change.
+	// The engine sets it every frame, and libctru marks the filter dirty on every
+	// call, changed or not; so NDSP hears only of a change.
 	if (v->active && want != v->lowpassSent) {
 		if (want == 0.0f) {
 			ndspChnIirMonoSetEnable(v->chan, false);

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Reads the GameCube disc's NFSUNDER/ZDIR.BIN index and pulls files out of
-the ZZDATA0..3.BIN archives beside it (#467: the GC button art).
+the ZZDATA0..3.BIN archives beside it.
 
 ZDIR.BIN is 24-byte little-endian entries sorted by name hash:
     u32 hash      bStringHash of the path, upper case, backslashes
@@ -23,6 +23,7 @@ GC = ROOT / "Gamecube Files" / "NFSUNDER"
 
 
 def bhash(s):
+    """bStringHash, the game's string hash."""
     h = 0xFFFFFFFF
     for c in s.encode("ascii"):
         h = (h * 33 + c) & 0xFFFFFFFF
@@ -30,6 +31,7 @@ def bhash(s):
 
 
 def entries():
+    """ZDIR.BIN as {name hash: (archive, sector, size)}."""
     d = (GC / "ZDIR.BIN").read_bytes()
     out = {}
     for i in range(0, len(d), 24):
@@ -39,6 +41,7 @@ def entries():
 
 
 def names():
+    """{hash: path} for every path in the PC's filelist.txt."""
     out = {}
     for line in (ROOT / "PC Files" / "filelist.txt").read_text(errors="replace").splitlines():
         parts = line.split(",", 2)
@@ -49,6 +52,7 @@ def names():
 
 
 def read(ent):
+    """The bytes of one entries() value."""
     arc, sec, size = ent
     with open(GC / ("ZZDATA%d.BIN" % arc), "rb") as f:
         f.seek(sec * 2048)

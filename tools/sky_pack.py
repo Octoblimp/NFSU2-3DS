@@ -42,6 +42,7 @@ import track_pack
 
 SKY_MODEL = "SKYDOME"
 DYNTEX_NAME = "LOC4DYNTEX.BIN"
+# time of day -> (band texture, cap texture)
 SKY_SETS = {
     "night": ("SKY_NIGHT_A", "SKY_NIGHT_A_CAP"),
     "sunrise": ("SKY_SUNRISE_A", "SKY_SUNRISE_A_CAP"),

@@ -1,4 +1,5 @@
-// lanrace -- a LAN race's cars, start and states: see lanrace.h.
+// A LAN race: exchanging the cars, starting together, relaying each car's state, and the
+// Outrun lead game. See lanrace.h for the design.
 
 #include "lanrace.h"
 
@@ -20,6 +21,7 @@ static void say(LanRace *R, const char *fmt, ...)
     R->log(line);
 }
 
+// Little-endian pack / unpack.
 static void put16(uint8_t *b, uint32_t v)
 {
     b[0] = (uint8_t)v;
@@ -67,6 +69,7 @@ static int bits(uint8_t v)
     return n;
 }
 
+// Queues an event for main.c; when the queue is full the oldest is dropped.
 static void push_event(LanRace *R, LanRaceEvKind kind, int console)
 {
     LanRaceEvent *e;
@@ -83,6 +86,8 @@ static void push_event(LanRace *R, LanRaceEvKind kind, int console)
 
 // ------------------------------------------------------------ the wire
 
+// A car on the wire: a 17-byte header whose last byte counts the ride entries, then
+// slot (1) + hash (4) for each slot that isn't empty.
 void lanrace_encode_car(const LanRaceCar *c, uint8_t *b, uint16_t *n)
 {
     int      k, o = 17, count = 0;
@@ -180,6 +185,7 @@ int lanrace_decode_state(LanRaceState *s, int *console, const uint8_t *b,
 
 // ------------------------------------------------------------ sending
 
+// Sends to one console; a message to ourselves counts as sent. 0 when it was not queued.
 static int send(LanRace *R, int console, uint8_t type, const void *d,
                 size_t n, int reliable)
 {
@@ -187,7 +193,8 @@ static int send(LanRace *R, int console, uint8_t type, const void *d,
     return R->net->send(R->net->ctx, console, type, d, n, reliable);
 }
 
-// A reliable message in pieces, from the next frame on; `d` stays put.
+// Starts sending a long reliable message in pieces. `d` is not copied, so it must stay
+// valid until pump_out() has sent it all.
 static void queue_out(LanRace *R, int console, uint8_t type,
                       const uint8_t *d, uint16_t n)
 {
@@ -199,6 +206,7 @@ static void queue_out(LanRace *R, int console, uint8_t type,
     o->off  = 0;
 }
 
+// Sends as many queued pieces as the links will take; the rest go next frame.
 static void pump_out(LanRace *R)
 {
     uint8_t b[WL_MSG_MAX];
@@ -219,8 +227,52 @@ static void pump_out(LanRace *R)
     }
 }
 
-// A piece into `buf`: 1 once the whole has come. Pieces come in order on
-// the reliable link, so `*got` is where the next one starts.
+// Sends a short reliable message that must arrive. When the link is full, or a longer
+// message is still going out in pieces, it waits for pump_late().
+static void send_sure(LanRace *R, int console, uint8_t type, const void *d, size_t n)
+{
+    LanRaceLate *q;
+
+    if (console == R->self) return;
+    if (!R->lateN[console] && !R->out[console].d &&
+        send(R, console, type, d, n, 1))
+        return;
+    if (!R->net->alive(R->net->ctx, console)) return;
+    if (R->lateN[console] >= LANRACE_LATE_MAX || n > LANRACE_LATE_WIRE) {
+        say(R, "lanrace: message %d to console %d lost, its queue full", type, console);
+        return;
+    }
+    q = &R->late[console][R->lateN[console]++];
+    q->type = type;
+    q->n    = (uint8_t)n;
+    memcpy(q->d, d, n);
+}
+
+// Sends what send_sure() had to hold back, in order, as far as the links have room. What
+// is owed to a lost console is dropped.
+static void pump_late(LanRace *R)
+{
+    int c, k;
+
+    for (c = 0; c < LAN_CONSOLES; c++) {
+        if (!R->lateN[c]) continue;
+        if (!R->net->alive(R->net->ctx, c)) {
+            R->lateN[c] = 0;
+            continue;
+        }
+        // Out of the race, a longer message is never finished, so nothing waits for it.
+        if (R->out[c].d && R->stage != LANRACE_OFF) continue;
+        for (k = 0; k < R->lateN[c]; k++) {
+            const LanRaceLate *q = &R->late[c][k];
+            if (!send(R, c, q->type, q->d, q->n, 1)) break;
+        }
+        R->lateN[c] = (uint8_t)(R->lateN[c] - k);
+        memmove(R->late[c], R->late[c] + k, R->lateN[c] * sizeof R->late[c][0]);
+    }
+}
+
+// Adds a piece to `buf`; returns 1 once the whole message has come. The reliable link
+// delivers in order, so `*got` is where the next piece must start.
 static int take_piece(uint8_t *buf, size_t cap, uint16_t *len, uint16_t *got,
                       const uint8_t *d, size_t n)
 {
@@ -240,39 +292,31 @@ static int take_piece(uint8_t *buf, size_t cap, uint16_t *len, uint16_t *got,
 
 // ------------------------------------------------------------ an Outrun
 
-// The PC's LAN / online Outrun (#488) is no track race: race type 7 on an
-// Outrun spawn (tracks 4091..4094, which have a grid and no finish line), and
-// the server's UpdateOutrun (SPEED2.EXE 0x5F9CD0, from 0x60AEE0 while the race
-// type is 7) plays a lead game over the racers' cars:
-//   * no leader, or the leader gone: the first racer still in takes the lead
-//     (grid order);
-//   * a racer more than GetGetAwayDistance (0x5EEEA0: 300 m, or 300 + 4.9 --
-//     1000 ft -- off the metric option) from the leader is out (message 0x10,
-//     its time);
-//   * one within 30 m (0x7A56B0) that is ahead of the leader and facing its
-//     way, at 10 m/s (0x7A56A8) or more or with the leader under that, takes
-//     the lead -- the one furthest ahead, and not within 8000 ticks (2 s) of
-//     the last change (message 0xF);
-//   * none left within the distance: the leader wins (0x5F9C80);
-//   * the room's time limit (0x7A5474: 0, 2, 5, 8, 10 minutes) up: everyone
-//     else is out, the leader wins.
-// Points to Win is the room's to show (0x4B3640, 0x4D27FF); no race code
-// reads it.
-// PORT: "ahead" is along the leader's heading (its velocity, or its nose
-// under 10 m/s), as retail's slow-leader arm has it; retail's fast arm reads
-// the cars' road positions, which the server here has no road for. The time
-// limit runs from START, the countdown in it.
-static const uint8_t kOtrMinutes[5] = { 0, 2, 5, 8, 10 };
-#define OTR_PASS_M     30.0f
-#define OTR_PASS_MS    10.0f
-#define OTR_COOL_MS    2000u
+// The LAN Outrun is not a track race. It is race type 7 on an Outrun spawn (tracks
+// 4091..4094, a grid with no finish line), and the server plays a lead game over the
+// racers' cars (retail UpdateOutrun, SPEED2.EXE 0x5F9CD0):
+//   * no leader, or the leader gone: the first racer still in, in grid order, leads;
+//   * a racer further from the leader than GetGetAwayDistance (0x5EEEA0: 300 m, or
+//     1000 ft off the metric option) is out;
+//   * a racer within 30 m (0x7A56B0), ahead of the leader and facing its way, takes the
+//     lead if it does 10 m/s (0x7A56A8) or the leader does less; the furthest ahead wins,
+//     and not within 2 s of the last change;
+//   * nobody else left in range: the leader wins (0x5F9C80);
+//   * the room's time limit (0x7A5474) up: everyone else is out and the leader wins.
+// Points to Win is only shown in the room; no race code reads it.
+// PORT: "ahead" is measured along the leader's velocity, or its nose under 10 m/s. Retail
+// uses road positions above that speed, but the server here may have no road loaded. The
+// time limit runs from START, so it includes the countdown.
+static const uint8_t kOtrMinutes[5] = { 0, 2, 5, 8, 10 };   // by outrunTime, 0 no limit
+#define OTR_PASS_M     30.0f    // how close a racer must be to take the lead
+#define OTR_PASS_MS    10.0f    // the speed, m/s
+#define OTR_COOL_MS    2000u    // least time between lead changes
 
 static int is_racer(const LanRace *R, int c);
 
-// The lead and the outs each racer has not been told yet, again each frame
-// until its link takes them. The outs go in the order they fell, the win
-// only after every one of them: a racer places each car out in the lowest
-// place still free (race_retire), so the order is the result.
+// Tells each racer the leader and who is out, repeating each frame until its link has
+// taken it all. The outs go in the order they fell, and the win last: a racer gives each
+// car that is out the lowest place still free (race_retire), so the order is the result.
 static void otr_tell(LanRace *R)
 {
     uint8_t b[6];
@@ -305,6 +349,7 @@ static void otr_tell(LanRace *R)
     }
 }
 
+// Gives console `c` the lead, `t` ms after START.
 static void otr_lead(LanRace *R, int c, uint32_t t)
 {
     R->leader   = (int8_t)c;
@@ -314,6 +359,7 @@ static void otr_lead(LanRace *R, int c, uint32_t t)
     if (R->racing) push_event(R, LANRACE_EV_LEAD, c);
 }
 
+// Takes console `c` out of the Outrun at `t`, or records its win.
 static void otr_out(LanRace *R, int c, uint32_t t, int won)
 {
     R->otrOut |= (uint8_t)(1u << c);
@@ -324,6 +370,7 @@ static void otr_out(LanRace *R, int c, uint32_t t, int won)
     if (R->racing) push_event(R, LANRACE_EV_OUT, c);
 }
 
+// One server frame of the Outrun rules above.
 static void outrun_frame(LanRace *R)
 {
     const uint32_t t    = R->now - R->otrStart;
@@ -351,6 +398,7 @@ static void outrun_frame(LanRace *R)
         otr_out(R, L, t, 1);
         return;
     }
+    // Without the leader's own state there is nothing to measure from yet.
     if (!((R->stIn >> L) & 1)) return;
     ls    = &R->st[L];
     lspd2 = ls->vel[0] * ls->vel[0] + ls->vel[1] * ls->vel[1] +
@@ -363,6 +411,7 @@ static void outrun_frame(LanRace *R)
         dy = ls->fwd[1];
     }
     dl = dx * dx + dy * dy;
+    // Drop who is too far away and find the best passer; `near` counts who is still close.
     for (c = 0; c < LAN_CONSOLES; c++) {
         const LanRaceState *s = &R->st[c];
         float rx, ry, rz, d2, spd2, ahead;
@@ -406,14 +455,17 @@ static int is_racer(const LanRace *R, int c)
     return c >= 0 && c < LAN_CONSOLES && ((R->in >> c) & 1);
 }
 
+// The server's: passes a message on to every other racer.
 static void relay(LanRace *R, int from, uint8_t type, const uint8_t *d,
                   size_t n, int reliable)
 {
     int c;
 
-    for (c = 0; c < LAN_CONSOLES; c++)
-        if (c != from && c != R->self && is_racer(R, c))
-            send(R, c, type, d, n, reliable);
+    for (c = 0; c < LAN_CONSOLES; c++) {
+        if (c == from || c == R->self || !is_racer(R, c)) continue;
+        if (reliable) send_sure(R, c, type, d, n);
+        else          send(R, c, type, d, n, 0);
+    }
 }
 
 static void abort_race(LanRace *R, const char *why)
@@ -423,7 +475,8 @@ static void abort_race(LanRace *R, const char *why)
     R->stage = LANRACE_OFF;
 }
 
-// The server's: racer `c` out of the race, the others told.
+// The server's: takes racer `c` out of the race and tells everyone. Before START, a race
+// left with fewer than two racers is called off.
 static void drop(LanRace *R, int c, const char *why)
 {
     uint8_t b = (uint8_t)c;
@@ -432,20 +485,22 @@ static void drop(LanRace *R, int c, const char *why)
     R->in &= (uint8_t)~(1u << c);
     say(R, "lanrace: console %d leaves the race (%s), %d still in", c, why,
         bits(R->in));
-    if (c != R->self) send(R, c, LANRACE_MSG_LEFT, &b, 1, 1);  // to itself too
+    R->out[c].d = NULL;
+    send_sure(R, c, LANRACE_MSG_LEFT, &b, 1);     // to itself too
     relay(R, c, LANRACE_MSG_LEFT, &b, 1, 1);
     if (R->racing && c != R->self) push_event(R, LANRACE_EV_LEFT, c);
-    R->out[c].d = NULL;
     if (R->stage < LANRACE_RACING && bits(R->in) < 2) {
         uint8_t k;
         for (k = 0; k < LAN_CONSOLES; k++)       // the last one out too
             if (is_racer(R, k) && k != R->self)
-                send(R, k, LANRACE_MSG_LEFT, &k, 1, 1);
+                send_sure(R, k, LANRACE_MSG_LEFT, &k, 1);
         R->in = 0;
         abort_race(R, "fewer than two racers left");
     }
 }
 
+// Builds the cars' table: racer count, the grid order (0xff for one who left), then for
+// each racer still in its length and its car as it came.
 static void build_table(LanRace *R)
 {
     int i, o = 1 + LAN_CONSOLES;
@@ -463,6 +518,8 @@ static void build_table(LanRace *R)
     R->tableLen = (uint16_t)o;
 }
 
+// The server's frame: drops lost racers, then moves the stage on once everyone's car is
+// in and everyone has loaded, dropping whoever takes longer than LANRACE_PATIENCE_MS.
 static void server_frame(LanRace *R)
 {
     int c;
@@ -502,7 +559,7 @@ static void server_frame(LanRace *R)
         if (R->stage == LANRACE_LOADING) return;   // its own still loading
         for (c = 0; c < LAN_CONSOLES; c++)
             if (c != R->self && is_racer(R, c))
-                send(R, c, LANRACE_MSG_START, "", 1, 1);
+                send_sure(R, c, LANRACE_MSG_START, "", 1);
         say(R, "lanrace: every racer loaded -- START, %d racers", bits(R->in));
         R->stage = LANRACE_RACING;
         R->since = R->now;
@@ -516,6 +573,7 @@ static void server_frame(LanRace *R)
     }
 }
 
+// The server's handler for one racer's message.
 static void server_message(LanRace *R, int c, uint8_t type,
                            const uint8_t *d, size_t n)
 {
@@ -572,6 +630,7 @@ static void server_message(LanRace *R, int c, uint8_t type,
 
 // ------------------------------------------------------------ a racer
 
+// A racer's: unpacks the finished table and moves on to loading the race.
 static void take_table(LanRace *R)
 {
     int i, o = 1 + LAN_CONSOLES, n = R->table[0];
@@ -605,6 +664,7 @@ bad:
     abort_race(R, "the cars' table unreadable");
 }
 
+// A racer's handler for a message from the server.
 static void racer_message(LanRace *R, int from, uint8_t type,
                           const uint8_t *d, size_t n)
 {
@@ -742,6 +802,7 @@ void lanrace_message(LanRace *R, int console, uint8_t type,
 void lanrace_frame(LanRace *R, uint32_t nowMs)
 {
     R->now = nowMs;
+    pump_late(R);        // also once out of the race: the LEFT may still be owed
     if (R->stage == LANRACE_OFF) return;
     if (R->server) {
         server_frame(R);
@@ -761,7 +822,7 @@ void lanrace_loaded(LanRace *R)
         say(R, "lanrace: loaded (the server)");
         server_frame(R);
     } else {
-        send(R, 0, LANRACE_MSG_LOADED, "", 1, 1);
+        send_sure(R, 0, LANRACE_MSG_LOADED, "", 1);
         say(R, "lanrace: loaded, START waited for");
     }
 }
@@ -790,7 +851,7 @@ void lanrace_finished(LanRace *R, uint32_t ms)
     b[0] = (uint8_t)R->self;
     put32(b + 1, ms);
     if (R->server) relay(R, R->self, LANRACE_MSG_FINISH, b, 5, 1);
-    else           send(R, 0, LANRACE_MSG_FINISH, b, 5, 1);
+    else           send_sure(R, 0, LANRACE_MSG_FINISH, b, 5);
     say(R, "lanrace: finished at %lu ms", (unsigned long)ms);
 }
 
@@ -807,7 +868,7 @@ void lanrace_leave(LanRace *R)
                 R->stage = LANRACE_OFF;
             return;                            // it still relays the rest
         }
-        send(R, 0, LANRACE_MSG_LEFT, &b, 1, 1);
+        send_sure(R, 0, LANRACE_MSG_LEFT, &b, 1);
         say(R, "lanrace: left the race");
     }
     R->racing = 0;

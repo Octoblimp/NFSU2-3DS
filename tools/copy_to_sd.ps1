@@ -8,16 +8,14 @@
     copies the set that has actually changed rather than the whole tree, and
     skips files whose size and timestamp already match.
 
-    TRACKS/L4RA is copied file by file since 2026-10-26: WORLD.NFSZ is
-    required and holds every section and the texture bank, so the loose
-    section .nfsc files and WORLD.NFSB are no longer read and are not copied
-    (TASKS.md #270). pack_world.py deletes them once the archive is verified
-    (2026-10-29), and a card that still has them can delete them too.
+    TRACKS\<set> is copied file by file. WORLD.NFSZ is required and holds every
+    section and the texture bank, so loose section .nfsc files and WORLD.NFSB are
+    not copied; a card that still has them can delete them.
 
     WORLD.NFST is the one that matters most: without it the port has no retail
     collision data and falls back to colliding with the drawn geometry, which
-    puts walls on kerbs, hedges and overhangs (TASKS.md #231). A version 1 file
-    (before TASKS.md #232) loads but leaves every race's barriers solid.
+    puts walls on kerbs, hedges and overhangs. A version 1 file loads but leaves
+    every race's barriers solid.
 
     Run it with the card in the reader and nothing on the 3DS using it.
 
@@ -75,11 +73,10 @@ $folders = @(
     @{ Path = 'audio';           Why = "each movie's soundtrack as PCM (Scene01.wav and the 23 in-game career movies' DragTut.wav .. UpperClass.wav, #268 J), FESFX.BIN, the menus' sounds (#259; optional), FEMB.BIN, the shop's install sounds (#298; optional), NOS\*.aem, the nitrous banks, ENGINE\*.aem and *.gin, the engine banks (SWTN_CAR_*_MB.aem the shift sweeteners) and Ginsu recordings, SHIFTING\*.aem, the gear banks, TURBO\*.aem, the turbo banks, SKIDS\*.aem, the tyre screech banks, IG_GLOBAL\*.aem, the road and wind noise banks (WIND_00_MB also the weather's wind), the collisions' (MB_Stich_Collision, MB_Stitch_Whoosh, FX_Misc_MB) ENV_COMMON_MB, the stereos and the traffic's horns, and TRAFFIC_MB, the traffic's engines (#316), and MIXMAPS\MAPOUTPUT*.mxb, the mix maps: free roam's and the drift, drag and URL races' (#298; optional)" }
     @{ Path = 'CREDITS';         Why = "Credits.fng's roll, retail's own UTF-16 text files copied verbatim (#259; optional, the screen opens with the roll empty without them)" }
 )
-# Each packed track set (#271): L4RA is the city, L4RG the URL speedways, L4RB
-# and L4RD the drag strips (#268 D). The world loads the set of the track it is
-# entered for, so every set a race can be on needs its folder, its retail .BUN
-# and its ROUTES folder. A set the source has not been packed for is skipped
-# with the missing-file warning.
+# Each packed track set: L4RA is the city, L4RG the URL speedways, L4RB and L4RD
+# the drag strips. The world loads the set of the track it is entered for, so
+# every set a race can be on needs its folder, its retail .BUN and its ROUTES
+# folder. A set the source has not been packed for is skipped with a warning.
 $trackSets = @('L4RA', 'L4RG', 'L4RB', 'L4RD', 'L4RC', 'L4RF')
 $setFiles = @(
     @{ Name = 'WORLD.NFSZ';   Why = 'every section and the texture bank in one LZ4 archive -- required since #270' }
@@ -183,6 +180,7 @@ $files += @(
     @{ Path = 'NIS\Scene_IntroNis27_EvtTrk.txt'; Why = "retail's own, the scene's engine revs (CAR_AUDIO_PATTERN, #497/#520; optional)" }
 )
 
+# List what there is to copy and how big it is.
 $total = 0L
 foreach ($f in $folders + $files) {
     $src = Join-Path $Source $f.Path
@@ -236,6 +234,7 @@ foreach ($f in $files) {
     }
 }
 
+# The build itself, for the Homebrew Launcher.
 if (Test-Path -LiteralPath $Build) {
     $dst = Join-Path $SdRoot '3ds'
     if ($PSCmdlet.ShouldProcess((Join-Path $dst 'NFSU2-3DS.3dsx'), 'copy build')) {

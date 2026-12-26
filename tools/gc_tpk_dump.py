@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Dumps the GameCube GLOBALB.BUN's GlobalTexturesGAMECUBE.tpk to PNGs (#467:
-the GC button icons, a style reference only -- nothing here ships).
+"""Dumps the GameCube GLOBALB.BUN's GlobalTexturesGAMECUBE.tpk to PNGs. Used to
+look at the GC button icons as a style reference; nothing here ships.
 
 Get the .BUN first: python tools/gc_zdir.py --get "GLOBAL\\GLOBALB.BUN"
 
@@ -20,6 +20,7 @@ from PIL import Image
 
 
 def rgb5a3(v):
+    """GX RGB5A3 to RGBA8: top bit set = opaque RGB555, clear = ARGB3444."""
     if v & 0x8000:
         r, g, b = (v >> 10) & 31, (v >> 5) & 31, v & 31
         return (r * 255 // 31, g * 255 // 31, b * 255 // 31, 255)
@@ -28,6 +29,7 @@ def rgb5a3(v):
 
 
 def chunks(d, o, end):
+    """(offset, id, size) of each chunk between o and end."""
     while o + 8 <= end:
         cid, sz = struct.unpack_from("<II", d, o)
         yield o, cid, sz
@@ -35,6 +37,7 @@ def chunks(d, o, end):
 
 
 def find(d, o, end, want):
+    """(offset, size) of the first `want` chunk, searching nested ones too."""
     for co, cid, sz in chunks(d, o, end):
         if cid == want:
             return co, sz
@@ -46,6 +49,7 @@ def find(d, o, end, want):
 
 
 def decode(d, base, rec, fmt):
+    """The texture of one record as an image, or None if it is not C4 / C8."""
     tex_off, pal_off = struct.unpack_from("<II", rec, 0x30)
     w, h = struct.unpack_from("<HH", rec, 0x44)
     img = Image.new("RGBA", (w, h))
@@ -75,6 +79,7 @@ def decode(d, base, rec, fmt):
 def main():
     src, out = Path(sys.argv[1]), Path(sys.argv[2])
     d = src.read_bytes()
+    # The container to use is the last 0xB3300000 before the name.
     i = d.find(b"GlobalTexturesGAMECUBE.tpk")
     tpk = max(o for o, cid, sz in chunks(d, 0, len(d)) if o < i and cid == 0xB3300000)
     tsz = struct.unpack_from("<I", d, tpk + 4)[0]

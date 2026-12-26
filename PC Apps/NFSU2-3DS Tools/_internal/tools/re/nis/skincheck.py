@@ -1,5 +1,5 @@
 """Check the EAGL skin chain on host: still pose -> PoseSQTToGlobal -> x inverse bind ~ identity.
-Row-vector matrices (translation in row 3); global = local @ parentGlobal. TASKS.md #354."""
+Row-vector matrices (translation in row 3); global = local @ parentGlobal."""
 import sys, os
 import numpy as np
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -7,6 +7,7 @@ import skel
 
 
 def quat_mat(q, transpose=False):
+    """Quaternion (x, y, z, w) to a 3x3 rotation; `transpose` gives the other convention."""
     x, y, z, w = q
     m = np.array([[1 - 2 * (y * y + z * z), 2 * (x * y + z * w), 2 * (x * z - y * w)],
                   [2 * (x * y - z * w), 1 - 2 * (x * x + z * z), 2 * (y * z + x * w)],
@@ -15,6 +16,7 @@ def quat_mat(q, transpose=False):
 
 
 def sqt(s, q, t, transpose=False):
+    """A bone's 4x4 local matrix from scale, quaternion and translation."""
     m = np.eye(4)
     m[:3, :3] = np.diag(s) @ quat_mat(q, transpose)
     m[3, :3] = t[:3]
@@ -22,6 +24,8 @@ def sqt(s, q, t, transpose=False):
 
 
 def globals_(bones, pose=None, transpose=False):
+    """Each bone's global matrix, from the bind pose or from a pose buffer (12 floats a
+    bone: scale at 0, quaternion at 4, translation at 8)."""
     g = []
     for i, b in enumerate(bones):
         if pose is None:
@@ -39,6 +43,7 @@ def globals_(bones, pose=None, transpose=False):
 if __name__ == '__main__':
     b = open(sys.argv[1], 'rb').read()
     for off, nm, h, bones in skel.skeletons(b):
+        # Try both quaternion conventions; the right one gives an error near 0.
         for tr in (False, True):
             g = globals_(bones, None, tr)
             err = max(np.abs(gi @ bn['ib'] - np.eye(4)).max() for gi, bn in zip(g, bones))

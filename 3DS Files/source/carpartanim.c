@@ -1,4 +1,4 @@
-// The car's opening parts (TASKS.md #372 step 7); see carpartanim.h.
+// Plays the hood, trunk and door swings of the customisation shops; see carpartanim.h.
 #include "carpartanim.h"
 
 #include <3ds.h>
@@ -7,12 +7,14 @@
 #include <stdlib.h>
 #include <string.h>
 
+// CARS/<CAR>.nfsa: a marker matrix (64 bytes) then a table entry (16) per entity.
 #define NFSA_MAGIC    0x4153464Eu  // "NFSA"
 #define NFSA_ENTITIES 21
 #define NFSA_MARKERS  0x10
 #define NFSA_TABLE    0x550
 
-// The entity order of tools/carpartanim_pack.py.
+// The file's entities: one swing of one panel each, in tools/carpartanim_pack.py's
+// order. The WIDE ones, four a side, are the widebody kits' scissor doors.
 enum {
 	E_HOOD_REG, E_HOOD_FRONT, E_LEFT_HOOD_SPLIT, E_RIGHT_HOOD_SPLIT,
 	E_FRONT_HOOD_SPLIT, E_BACK_HOOD_SPLIT,
@@ -22,6 +24,7 @@ enum {
 	E_LEFT_DOOR_WIDE1, E_RIGHT_DOOR_WIDE1 = E_LEFT_DOOR_WIDE1 + 4,
 };
 
+// One swing's keyframes; the pointers go into s_file.
 typedef struct {
 	int numQ, numT;
 	const float* q;   // x y z w per key
@@ -30,22 +33,21 @@ typedef struct {
 	const float* marker;  // row-major bMatrix4, row vectors
 } Entity;
 
-// CarPartAnimInstanceMapping: one per location once it has moved.
+// A location's animation, live once it has moved (retail CarPartAnimInstanceMapping).
 typedef struct {
 	bool live;
-	int state;
+	int state;        // CARANIM_OPEN...
 	float start;      // s, the clock at which the current swing's time 0 lies
-	int style;
+	int style;        // hood or door style, see carpartanim_set_styles()
 	bool hood22;
-	// CarPartAnimInstanceMapping+8: the swing's speed, AnimateCarPart's
-	// float -- 1 from the shops and Show Off, 20 from FEDoCarPartAnimNow
-	// on a magazine cover's setup.
+	// Playback speed: 1 in the shops and Show Off, 20 when posing a magazine cover.
 	float speed;
 } Inst;
 
 static u8* s_file;
 static Entity s_ent[NFSA_ENTITIES];
 static Inst s_inst[4];
+// The styles fitted now, and the style each door last opened with (-1 none).
 static int s_hoodStyle, s_doorStyle, s_doorStyleOnOpen[4];
 static bool s_hood22;
 
@@ -124,8 +126,8 @@ void carpartanim_reset(void) {
 		s_doorStyleOnOpen[i] = -1;
 }
 
-// GetCarPartEntity (0x8005256c): the entity a location's style draws, for
-// the hood's model 0 or 1 (GetCarPartAnimMatrix's choice); -1 none.
+// The entity to play for a location and style, -1 if the car has none. `model` picks the
+// half of a split hood (GetCarPartEntity, 0x8005256c).
 static int entity_of(int loc, int style, int model) {
 	int e = -1;
 	switch (loc) {
@@ -153,6 +155,7 @@ static int entity_of(int loc, int style, int model) {
 	return s_ent[e].numQ ? e : -1;
 }
 
+// An entity's length in seconds at normal rate.
 static float raw_length(int e) {
 	if (e < 0)
 		return 0.0f;
@@ -165,8 +168,8 @@ static bool split_hood(int loc, const Inst* in) {
 	                               in->style == 4 || in->style == 5);
 }
 
-// GetCarPartAnimMatrix's dVar13: the swing's length. A split hood's is taken
-// at 0.75 times the rate, the slower half's.
+// A location's swing length at speed 1. A split hood takes as long as its slower half,
+// which runs at 0.75.
 static float eval_length(int loc, const Inst* in) {
 	const float raw = raw_length(entity_of(loc, in->style, 0));
 	return split_hood(loc, in) ? raw / 0.75f : raw;
@@ -178,8 +181,9 @@ float carpartanim_length(int loc) {
 	return eval_length(loc, &s_inst[loc]);
 }
 
-// ChangeCarPartAnimationState (0x80052904). GetAnimLength there is the
-// location's style-0 entity's.
+// Moves a location to a new state. Reversing mid-swing shifts the start time so the panel
+// carries on from where it is, measured on the style 0 swing as retail does
+// (ChangeCarPartAnimationState, 0x80052904).
 static void change_state(int loc, Inst* in, int to) {
 	const int from = in->state;
 	if (from == to)
@@ -213,8 +217,8 @@ void carpartanim_trigger_speed(int loc, bool open, float speed) {
 	int style = loc == CARANIM_HOOD ? s_hoodStyle : door ? s_doorStyle : 0;
 	Inst* in = &s_inst[loc];
 	if (!in->live) {
-		// A new instance starts opening, whichever way it was asked
-		// (CarPartAnimInstanceMapping's constructor).
+		// A location's first trigger always opens it, whichever way was asked, as in
+		// retail.
 		s_doorStyleOnOpen[loc] = style;
 		in->live = true;
 		in->state = CARANIM_OPENING;
@@ -238,6 +242,7 @@ void carpartanim_trigger_speed(int loc, bool open, float speed) {
 			style = s_doorStyleOnOpen[loc];
 	}
 	in->style = style;
+	// Keep the panel where it is when the speed changes mid-swing.
 	if (in->state == CARANIM_OPENING || in->state == CARANIM_CLOSING) {
 		const float t = now_s();
 		in->start = t - (t - in->start) * in->speed / speed;
@@ -260,8 +265,8 @@ void carpartanim_kill_doors_and_split_hood(void) {
 	}
 }
 
-// The entity's key pose at time t (s): rotation (column form) and
-// translation, the keys linearly blended (nlerp).
+// An entity's pose at time t (s), the keys linearly blended: rotation (for column
+// vectors) and translation.
 static void sample(const Entity* E, float t, float R[3][3], float T[3]) {
 	float k = t * E->fps;
 	if (k < 0.0f)
@@ -288,8 +293,7 @@ static void sample(const Entity* E, float t, float R[3][3], float T[3]) {
 	R[0][0] = 1 - 2 * (y * y + z * z); R[0][1] = 2 * (x * y - z * w); R[0][2] = 2 * (x * z + y * w);
 	R[1][0] = 2 * (x * y + z * w); R[1][1] = 1 - 2 * (x * x + z * z); R[1][2] = 2 * (y * z - x * w);
 	R[2][0] = 2 * (x * z - y * w); R[2][1] = 2 * (y * z + x * w); R[2][2] = 1 - 2 * (x * x + y * y);
-	// GetCarPartAnimMatrix: a translation within 1e-6 of zero on every axis
-	// is the marker's.
+	// An all-zero translation means "use the marker's".
 	const float* M = E->marker;
 	T[0] = M[12]; T[1] = M[13]; T[2] = M[14];
 	if (E->numT) {
@@ -305,10 +309,10 @@ static void sample(const Entity* E, float t, float R[3][3], float T[3]) {
 	}
 }
 
-// Render's part matrix: the animation matrix after the inverse of the rest
-// one, v' = R(q) Rrest^-1 (v - T0) + T, T0 the marker's translation. The
-// rest rotation is the marker's for the hood and the scissor-type doors
-// (GetCarPartInitAnimMatrix), none for the trunk and the hinged doors.
+// The transform that moves a panel from its rest place to its pose at time t:
+// v' = R Rrest^-1 (v - T0) + T, with T0 the marker's translation. The rest rotation is
+// the marker's for hoods and scissor doors, none for the trunk and hinged doors
+// (GetCarPartInitAnimMatrix).
 static void frame_of(int loc, int style, int e, float t, float rot[3][3], float tr[3]) {
 	const Entity* E = &s_ent[e];
 	float R[3][3], T[3];
@@ -339,8 +343,7 @@ void carpartanim_pose(Model3DPartPose* p, bool fe) {
 		Inst* in = &s_inst[loc];
 		if (!in->live || in->state == CARANIM_CLOSED)
 			continue;
-		// In wall seconds: GetAnimLengthInSeconds after the rate is set
-		// (the speed, times 0.75 on a split hood).
+		// `len` and `el` are real seconds; `et` is how far into the opening swing we are.
 		const float len = eval_length(loc, in) / in->speed;
 		const float el = now - in->start;
 		float et;
@@ -357,12 +360,11 @@ void carpartanim_pose(Model3DPartPose* p, bool fe) {
 		}
 		if (et < 0.0f)
 			et = 0.0f;
-		// The trunk underside shows once the trunk is all the way open
-		// (Render's TRUNK_UNDER test); every other conditional part as soon
-		// as its location leaves closed.
+		// The trunk's underside only shows once it is fully open; other parts that depend
+		// on a panel being open show as soon as it leaves closed.
 		p->open[loc] = loc == CARANIM_TRUNK ? in->state == CARANIM_OPEN
 		                                    : in->state != CARANIM_CLOSED;
-		// GetCurAnimNormalizedTime (0x80053e14): eval time / length.
+		// How far open, 0..1 (GetCurAnimNormalizedTime, 0x80053e14).
 		p->animT[loc] = len > 0.0f ? et / len : 1.0f;
 		if (p->animT[loc] > 1.0f)
 			p->animT[loc] = 1.0f;
@@ -371,10 +373,9 @@ void carpartanim_pose(Model3DPartPose* p, bool fe) {
 			const int e = entity_of(loc, in->style, m);
 			if (e < 0)
 				continue;
-			// GetCarPartAnimMatrix's eval rate: the speed; a split
-			// _STYLE22_ hood's halves at 0.75 and 1.25 of it; any other split
-			// hood at 1 whatever the speed (so a fast one stops short of its
-			// end, as retail's does). The eval clamps at the swing's end.
+			// A split _STYLE22_ hood's halves run at 0.75 and 1.25 of the speed. Any
+			// other split hood runs at 1 whatever the speed, so a fast one stops short
+			// of its end; retail does the same.
 			float rate = in->speed;
 			if (split_hood(loc, in))
 				rate = in->hood22 ? in->speed * (m ? 1.25f : 0.75f) : 1.0f;
@@ -382,10 +383,12 @@ void carpartanim_pose(Model3DPartPose* p, bool fe) {
 			const float raw = raw_length(e);
 			if (t > raw)
 				t = raw;
+			// Pose slots: 0 and 1 the hood's halves, 2 trunk, 3 and 4 the doors.
 			const int f = loc == CARANIM_HOOD ? m : loc + 1;
 			frame_of(loc, in->style, e, t, p->rot[f], p->t[f]);
 			p->moved[f] = true;
 		}
+		// A one-piece hood moves both halves alike.
 		if (loc == CARANIM_HOOD && !p->moved[1] && p->moved[0]) {
 			memcpy(p->rot[1], p->rot[0], sizeof(p->rot[0]));
 			memcpy(p->t[1], p->t[0], sizeof(p->t[0]));

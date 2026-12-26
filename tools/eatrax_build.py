@@ -28,52 +28,27 @@ Track metadata is the real table reverse-engineered out of PC Files/SPEED2.EXE:
 
 STREAM MAPPING
 --------------
-MusicSFx.mus is a flat concatenation of 73 EA SCHl streams (walk the file for
-the 'SCHl' magic; stream N occupies [offs[N], offs[N+1]) and each such range is
-a valid standalone EA stream file that vgmstream reads).  They fall into two
-codec groups:
+MusicSFx.mus is 73 EA SCHl streams back to back (walk the file for the 'SCHl'
+magic; stream N occupies [offs[N], offs[N+1]) and each such range is a valid
+standalone EA stream file that vgmstream reads), in two codec groups:
 
     raw  0..42  EALayer3 (0x80=2, 0xA0=23), 32 kHz stereo   -- 43 streams
     raw 43..72  EA-XA 4-bit ADPCM (0x80=1), 44.1 kHz stereo -- 30 streams
 
-MusicSFx.mpf indexes only 43 of the 73 -- 16 of the EALayer3 group (raw 0,
-11-16, 23-28, 40-42) plus all 30 EA-XA.  Those are the adaptive/interactive
-cues the MPF sequencer drives, and the durations say so plainly: every
-MPF-indexed EALayer3 stream is 1:04-2:27 and clusters near 2:00, and the EA-XA
-group runs to 9:33 and contains exact duplicate pairs (raw 53/55 and 54/56 have
-byte-for-byte equal lengths) -- intensity layers, not songs.
+MusicSFx.mpf indexes 43 of the 73: 16 of the EALayer3 group (raw 0, 11-16,
+23-28, 40-42) plus all 30 EA-XA. Those are the adaptive cues the MPF sequencer
+drives. The 27 EALayer3 streams it does NOT index are the EA Trax songs, which
+play standalone.
 
-The 27 EALayer3 streams the MPF does NOT index are the EA Trax songs.  That is
-why a record carries no stream id: the position in this list is the selector,
-because EA Trax plays standalone rather than through the MPF sequencer.
+The songs are not in record order, and nothing in the shipped data gives the
+order: the record table carries no stream id, the SCHl headers have no name,
+and the executable holds no 27-entry table of these streams. EATRAX_STREAMS
+below was recovered from the audio itself, by cross-correlating the spectrogram
+of each stream against the retail songs. Every stream matched a different
+record, so nothing is left ambiguous.
 
-They are NOT laid out in record order, and the order is not derivable: it is an
-arbitrary permutation.  Nothing in the shipped data spells it out -- the record
-table carries no stream id, the SCHl headers are a bare 40 bytes with no name
-(PT, then 0x80/0x82/0x84/0x85/0xA0, 0xFF), MusicSFx.mpf holds only beat/section
-data for the adaptive cues, and scanning the whole executable finds no 27-entry
-table whose values are this stream set.  Two successive guesses at a structure
-(file order, then FE/IG run grouping) each shipped the wrong songs.
-
-The mapping below was therefore recovered from the audio itself, matching each
-of the 27 game streams against the corresponding retail track:
-
-  * decode both sides to mono 11.025 kHz; take a 24-band log-spaced
-    log-magnitude spectrogram (1024-pt FFT, 512 hop); z-normalise per band
-  * FFT cross-correlate three 30 s windows of the game edit (at 18/42/68% in,
-    so intros, outros and loop seams cannot dominate) against the full retail
-    track, scoring by the best lag
-  * take the argmax per stream
-
-Every stream argmax landed on a distinct record -- a complete bijection, no
-conflicts and nothing unclaimed -- which makes it provably the maximum-sum
-assignment rather than a greedy approximation.  It independently reproduces the
-two tracks that had been identified by ear (raw 1 = "Switch/Twitch", raw 17 =
-"Black Betty"), and agrees with every stream whose duration matches a retail
-track to within 0.15 s.  Runner-up margins ranged from +0.05 to +0.60.
-
-The IG entries frequently run longer than their album versions; those are the
-looped/extended game edits, which is exactly what in-race music needs.
+The IG entries often run longer than their album versions: those are the
+looped/extended game edits.
 
 Usage:
     python tools/eatrax_build.py --out <dir> [--tracks 0,1,2] [--rate 32000]
@@ -104,9 +79,9 @@ VGMSTREAM_CANDIDATES = [
 ]
 
 # Indexed by record number, so EATRAX_STREAMS[record] == raw SCHl stream.
-# Recovered by spectral cross-correlation against the retail tracks -- see the
-# STREAM MAPPING section above.  This is an arbitrary permutation; do not try to
-# "simplify" it into ranges, and do not reorder it without redoing the match.
+# Matched by ear and spectrum against the retail songs -- see STREAM MAPPING
+# above. It is an arbitrary permutation: do not "simplify" it into ranges or
+# reorder it.
 EATRAX_STREAMS = [
     38,   # rec  0  FE  Riders on the Storm (Fredwreck Remix)   6:13.6
      3,   # rec  1  FE  I Need Speed                            3:27.5
@@ -235,6 +210,7 @@ def find_vgmstream():
 
 
 def run(cmd, **kw):
+    """Run a tool quietly; on failure print the end of its output and exit."""
     env = kw.pop("env", None) or os.environ.copy()
     p = subprocess.run(cmd, capture_output=True, text=True, env=env, **kw)
     if p.returncode != 0:
@@ -260,6 +236,7 @@ def write_manifest(outdir, rate):
 
 
 def probe():
+    """List the raw streams, marking the ones that are EA Trax songs."""
     offs, size = schl_offsets(MUS)
     print("%s: %d SCHl streams, %d bytes" % (os.path.basename(MUS), len(offs), size))
     rev = {s: i for i, s in enumerate(EATRAX_STREAMS)}

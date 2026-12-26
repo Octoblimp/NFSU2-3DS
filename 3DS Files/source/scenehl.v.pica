@@ -1,5 +1,5 @@
-; scene.v.pica with the player's projected headlight (TASKS.md #296), for the
-; world batches inside the headlight's frustum -- SPEED2.EXE's
+; scene.v.pica with the player's projected headlight beam, for the world
+; batches inside the headlight's frustum: SPEED2.EXE's
 ; worldheadlight.efx vertex shader on top of the world's own:
 ;
 ;   oT1 = pos * HeadlightWVP              the HEADLIGHTS texture, projective
@@ -22,28 +22,17 @@
 ; GPU_TEX_PROJECTION), so it divides texcoord0 by texcoord0w itself. Unit 1
 ; is the batch's diffuse and unit 2 the clip, a 2D lookup at (clip, 0.5).
 ;
-; texcoord0w rides in texcoord0's spare third component, as devkitPro's
-; cubemap example has it. Every output register is written whole, each
-; component exactly once: the PICA freezes on a component of an output it
-; was told about that is left unwritten or written twice (3dbrew's
-; GPU/Pitfalls). Azahar does not, so this shader drew there and hung the
-; 3DS's first world frame with outtc0.w and outtc2.zw never written (#327).
+; texcoord0w rides in texcoord0's spare third component. Every output register
+; is written whole, each component exactly once: the PICA200 freezes on an
+; output component that is declared but left unwritten, or is written twice
+; (3dbrew's GPU/Pitfalls). Azahar does not, so a mistake here only shows on
+; hardware.
 
 .fvec mvp[4]
 .fvec shade
 .fvec uvoff
-; posoff - a whole-metre point near the camera, subtracted from the position
-;            before the matrix (TASKS.md #376-#378, #382, #387), which has it
-;            folded in on the CPU; zero for everything but the world's
-;            sections. The PICA200's shader floats have a 16-bit mantissa, and
-;            a section's vertices sit a kilometre out in world space: dp4 over
-;            those cancels its big terms to about a centimetre of depth, and the
-;            rounding moves with the camera, so surfaces a few centimetres
-;            apart -- a decal on the ground, a door over its interior -- took
-;            turns in front frame to frame on the 3DS (the emulator's floats
-;            are 32-bit and never showed it). Whole metres are exact in those
-;            floats, so the subtraction is exact and the dp4 works on small
-;            numbers.
+; posoff - a whole-metre point near the camera, taken off the position to keep
+;          depth precise on the PICA200's 24-bit floats (scene.v.pica has why).
 .fvec posoff
 .fvec hl[4]
 
@@ -114,6 +103,6 @@
 	end
 .end
 
-; #352: one of the shared worldsh blob's programs (shaders.h); its
-; main has the file's name so the blob can hold them all.
+; One of the programs in the shared worldsh blob (shaders.h); main has the
+; file's name so the blob can hold them all.
 .entry main_scenehl

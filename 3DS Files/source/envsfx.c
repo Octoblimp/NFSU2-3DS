@@ -1,4 +1,4 @@
-// The world's planes, trains and fountains (#509). See envsfx.h.
+// The world's planes, trains and fountains. See envsfx.h.
 #include "envsfx.h"
 
 #include "aems.h"
@@ -11,6 +11,7 @@
 #include <stdio.h>
 #include <string.h>
 
+// printf to the debug log, tagged ENVSFX.
 static void envLog(const char* fmt, ...)
 {
 	char b[256];
@@ -28,11 +29,11 @@ static int32_t clampi(int32_t v, int32_t lo, int32_t hi)
 
 // ---------------------------------------------------------------- tables
 
-// An animated thing that can sound: the WorldAnimInstance's id (+0) and its
-// entity's node-name hash.
+// An animated thing that can sound: its WorldAnimInstance id and its entity's node-name
+// hash.
 typedef struct { uint32_t id, hash; } AnimRef;
 
-// CSTATEMGR_Planes' (0x803565CC.., PC 0x7ED690, the same).
+// The planes, by kind of race (CSTATEMGR_Planes, 0x803565CC.., PC 0x7ED690).
 static const AnimRef kPlanesDrag[] = {
 	{ 1, 0x09123e81u }, { 3, 0x09123ec8u }, { 5, 0x09123ec0u }, { 7, 0x09123ec3u },
 	{ 10, 0x09123ec5u },
@@ -45,9 +46,8 @@ static const AnimRef kPlanesURL[] = {
 	{ 1, 0x09123e81u }, { 2, 0x09123e82u }, { 3, 0x09123e83u },
 };
 
-// uTrainIDs (0x80356684, PC 0x7ED798). With the PC L4RA only instance 106's
-// three cars are found; the rest fail GetAnimPosition and are parked, as in
-// retail.
+// The trains (uTrainIDs 0x80356684, PC 0x7ED798). The PC's L4RA only has instance 106's
+// three cars; the others are never found and are skipped, as in retail.
 static const AnimRef kTrains[] = {
 	{ 132, 0x863f23f3u }, { 132, 0x863f23f2u }, { 132, 0x863f23f1u },
 	{ 126, 0x863f23f0u }, { 126, 0x863f23efu }, { 126, 0x863f23cbu },
@@ -60,9 +60,8 @@ static const AnimRef kTrains[] = {
 };
 #define TRAIN_N ((int)(sizeof(kTrains) / sizeof(kTrains[0])))
 
-// CSTATEMGR_Enviro's two passes: SmallFountain (0x803A5668, 7) then
-// FountainList (0x803A5478, 31), both written by the static init 0x800B6D38
-// (PC .data 0x7F0D70 / 0x7F0B80, the same). FountainList[3]'s signs are
+// The fountains, world positions: 7 small ones (SmallFountain 0x803A5668), then 31 big
+// ones (FountainList 0x803A5478; PC 0x7F0D70 / 0x7F0B80). The fourth big one's signs are
 // flipped against its neighbours in both builds; kept.
 static const float kFountains[][3] = {
 	{ -154, -615, 16 }, { -337, -702, 19 }, { -457, -1518, 13 }, { -133, -1388, 15 },
@@ -84,29 +83,31 @@ static const float kFountains[][3] = {
 
 enum { KIND_PLANE, KIND_TRAIN, KIND_FOUNTAIN, KIND_N };
 
-// A CSTATE_Plane / _Train / _Fountain with its SFXObj (one per mix-map copy).
+// One slot: what it is attached to and its sound (CSTATE_Plane / _Train / _Fountain
+// with its SFXObj).
 typedef struct {
 	bool      attached;    // +0x3C
 	int       entry;       // +0x40, the table entry it plays
-	bool      big;         // a fountain's +0x44: FountainList's (pass 1)
-	float     pos[3];      // SFXObj +0xC0: where its controller's object is
-	float     prev[3];     // +0xB0
+	bool      big;         // a fountain from the big list
+	float     pos[3];      // SFXObj +0xC0: where it is, world space
+	float     prev[3];     // +0xB0, last frame's
 	float     speed;       // +0xD0, m/s (retail: m per 60 Hz frame)
 	AemsInst  env;         // ENV_STATIC
 	AemsInst  mem;         // a plane's FX_MAIN_MEM
-	int32_t   envData[4];
-	int32_t   memData[5];
+	int32_t   envData[4];  // sample, volume, pitch, azimuth
+	int32_t   memData[5];  // 0, volume, pitch, azimuth, signed distance
 } EnvState;
 
+// One kind of sound: its table, its slots and their mix map objects.
 typedef struct {
 	const char*    name;
 	const AnimRef* table;  // NULL: the fountains' fixed points
-	int            n;
-	float          radius;
-	int            copies;
-	uint32_t       sfx, ctl;  // copy 0's ids
+	int            n;         // table entries
+	float          radius;    // m from the car within which an entry sounds
+	int            copies;    // slots in use
+	uint32_t       sfx, ctl;  // mix map ids of copy 0: the sound, its 3D position
 	EnvState       st[MIXMAP_TRAIN_COPIES];
-	uint8_t        status[TRAIN_N];  // the trains': 1 found, 2 parked till EnterWorld
+	uint8_t        status[TRAIN_N];  // trains only: 1 found, 2 not in this world, skip it
 } Mgr;
 
 static Mgr s_mgr[KIND_N] = {
@@ -119,12 +120,13 @@ static Mgr s_mgr[KIND_N] = {
 	  .ctl = MIXMAP_CTL_3DFOUNTAINPOS },
 };
 
-static bool        s_entered;
+static bool        s_entered;       // enterWorld has run
 static EnvSfxWorld s_world;
 static const WorldAnims* s_anims;
-static bool        s_fountainsOn;   // the update's gate, track - 4000 < 200
+static bool        s_fountainsOn;   // this track runs the fountains
 static AemsBank*   s_memBank;       // IG_GLOBAL/FX_MAIN_MEM_MB
 
+// The URL races' plane sound, except in a LAN Outrun.
 static bool planeUsesMem(void) { return s_world.url && !s_world.lanOutrun; }
 
 static float dist3(const float a[3], const float b[3])
@@ -133,8 +135,9 @@ static float dist3(const float a[3], const float b[3])
 	return sqrtf(x * x + y * y + z * z);
 }
 
-// GetAnimPosition (0x80055E80) for an animated entry, the table's point for
-// a fountain (never delaying).
+// Where table entry `e` is: the table's own point for a fountain, else the animated
+// entity (GetAnimPosition 0x80055E80). False if it is not in the world; *delaying is
+// set while its animation waits to start.
 static bool entryPos(const Mgr* m, int e, float pos[3], bool* delaying)
 {
 	if (!m->table) {
@@ -146,12 +149,14 @@ static bool entryPos(const Mgr* m, int e, float pos[3], bool* delaying)
 	return worldanim_position(s_anims, m->table[e].id, m->table[e].hash, pos, delaying);
 }
 
+// Drops our hold on an instance; its graph winds down on its own.
 static void letGo(AemsInst* inst)
 {
 	if (*inst) aemsRelease(*inst);
 	*inst = NULL;
 }
 
+// Creates an AEMS instance with cleared member data and m0 in field 0.
 static AemsInst makeInst(const char* cls, int32_t* data, int n, int32_t m0)
 {
 	memset(data, 0, sizeof(int32_t) * (size_t)n);
@@ -159,15 +164,15 @@ static AemsInst makeInst(const char* cls, int32_t* data, int n, int32_t m0)
 	return aemsCreate(aemsClass(cls), data);
 }
 
-// The plane's: ENV_STATIC sample 1, or FX_MAIN_MEM in a URL race that is not
-// a LAN Outrun.
+// Starts a plane's sound: ENV_STATIC sample 1, or the URL races' FX_MAIN_MEM.
 static void planeCreate(EnvState* s)
 {
 	if (!planeUsesMem()) s->env = makeInst("ENV_STATIC", s->envData, 4, 1);
 	else s->mem = makeInst("FX_MAIN_MEM", s->memData, 5, 0);
 }
 
-// NewAttachment (Plane 0x800A6AC8, Train 0x800A7794, Fountain 0x800A8C38).
+// Gives slot c of kind k to table entry e and starts its sound (NewAttachment: plane
+// 0x800A6AC8, train 0x800A7794, fountain 0x800A8C38).
 static void attach(Mgr* m, int k, int c, int e)
 {
 	EnvState* s = &m->st[c];
@@ -178,7 +183,7 @@ static void attach(Mgr* m, int k, int c, int e)
 	entryPos(m, e, s->pos, &delaying);
 	mixmapSetObjPos(MIXMAP_COPY_ID(m->ctl, c), s->pos);
 	switch (k) {
-	case KIND_PLANE:   // prevPos keeps its last attachment's
+	case KIND_PLANE:   // as in retail, prev keeps the last plane's position
 		planeCreate(s);
 		envLog("plane %d/%08x on copy %d at (%.0f, %.0f, %.0f)", (int)m->table[e].id,
 			(unsigned)m->table[e].hash, c, s->pos[0], s->pos[1], s->pos[2]);
@@ -190,14 +195,14 @@ static void attach(Mgr* m, int k, int c, int e)
 			(unsigned)m->table[e].hash, c, s->pos[0], s->pos[1], s->pos[2]);
 		break;
 	default:
-		s->env = makeInst("ENV_STATIC", s->envData, 4, 4);   // "SND: Fountain"
+		s->env = makeInst("ENV_STATIC", s->envData, 4, 4);
 		envLog("fountain %d (%s) on copy %d at (%.0f, %.0f, %.0f)", e,
 			s->big ? "big" : "small", c, s->pos[0], s->pos[1], s->pos[2]);
 		break;
 	}
 }
 
-// DetachOneShot: the sounds let go, AssignPositionVector(NULL).
+// Frees a slot and stops its sound (DetachOneShot).
 static void detach(Mgr* m, int c)
 {
 	EnvState* s = &m->st[c];
@@ -214,7 +219,8 @@ static void detachAll(void)
 		for (int c = 0; c < MIXMAP_TRAIN_COPIES; c++) detach(&s_mgr[k], c);
 }
 
-// The three EnterWorlds (0x800AAD5C, 0x800AB270, 0x800AB6B0).
+// Starts over for a new race or world: picks the planes' table and whether this track
+// has fountains (EnterWorld 0x800AAD5C, 0x800AB270, 0x800AB6B0).
 static void enterWorld(const EnvSfxWorld* w, const WorldAnims* anims)
 {
 	detachAll();
@@ -234,8 +240,8 @@ static void enterWorld(const EnvSfxWorld* w, const WorldAnims* anims)
 		p->table = kPlanesMain, p->n = 6, which = "PlanesMain";
 	}
 	memset(s_mgr[KIND_TRAIN].status, 0, sizeof(s_mgr[KIND_TRAIN].status));
-	// Enviro makes its fountains only for track - 4000 < 199 and runs its
-	// update only for < 200.
+	// Retail quirk kept: fountains are made for tracks under 4199 but updated for those
+	// under 4200.
 	s_mgr[KIND_FOUNTAIN].copies = w->track - 4000 < 199 ? MIXMAP_FOUNTAIN_COPIES : 0;
 	s_fountainsOn = w->track - 4000 < 200;
 	envLog("EnterWorld: track %d%s%s%s -- %s, %s, %d fountain states; %s", w->track,
@@ -244,8 +250,8 @@ static void enterWorld(const EnvSfxWorld* w, const WorldAnims* anims)
 		anims ? "world anims loaded" : "no world anims (planes and trains silent)");
 }
 
-// CSTATEMGR_Planes / _Trains / _Enviro::UpdateParams (0x800AAEB0, 0x800AB304,
-// 0x800AB734). The one player's car is every GetClosestPlayerCar.
+// Hands out one kind's slots by the distance from the car (UpdateParams 0x800AAEB0,
+// 0x800AB304, 0x800AB734).
 static void mgrUpdate(Mgr* m, int k, const float car[3])
 {
 	for (int e = 0; e < m->n; e++) {
@@ -267,8 +273,7 @@ static void mgrUpdate(Mgr* m, int k, const float car[3])
 			continue;
 		}
 		if (!inR || delaying) continue;
-		// GetFreeState, else steal the first attached state that is farther
-		// from the car than this entry.
+		// A free slot, else the first one whose entry is farther from the car.
 		for (int i = 0; i < m->copies && c < 0; i++)
 			if (!m->st[i].attached) c = i;
 		for (int i = 0; i < m->copies && c < 0; i++) {
@@ -284,7 +289,7 @@ static void mgrUpdate(Mgr* m, int k, const float car[3])
 	}
 }
 
-// Every 10 s, for the log: each attached state, its sound and its level.
+// Debug: every 10 s, each slot in use, its sound and its level.
 static void statusLog(float dt)
 {
 	static float sec;
@@ -340,8 +345,7 @@ void envsfxPreMix(const EnvSfxWorld* w, const WorldAnims* anims, const float car
 	mgrUpdate(&s_mgr[KIND_TRAIN], KIND_TRAIN, carPos);
 	if (s_fountainsOn) mgrUpdate(&s_mgr[KIND_FOUNTAIN], KIND_FOUNTAIN, carPos);
 	statusLog(dt);
-	// Each attached state's SFX UpdateParams: a plane's and a train's
-	// position off the animation, and the plane's speed.
+	// Planes and trains move with their animations; the plane's speed matters below.
 	for (int k = 0; k < KIND_FOUNTAIN; k++) {
 		Mgr* m = &s_mgr[k];
 		for (int c = 0; c < m->copies; c++) {
@@ -357,13 +361,13 @@ void envsfxPreMix(const EnvSfxWorld* w, const WorldAnims* anims, const float car
 	}
 }
 
-// 0.3 m per 60 Hz frame (0x8031F2E0), as a speed.
+// Under this speed a plane makes no sound (0x8031F2E0: 0.3 m per 60 Hz frame).
 #define PLANE_SILENT_SPEED (0.3f * 60.0f)
 
 void envsfxUpdate(void)
 {
 	if (!s_entered) return;
-	// SFXObj_Plane::ProcessUpdate (0x800A6F8C).
+	// The planes (SFXObj_Plane::ProcessUpdate 0x800A6F8C).
 	Mgr* m = &s_mgr[KIND_PLANE];
 	for (int c = 0; c < m->copies; c++) {
 		EnvState* s = &m->st[c];
@@ -377,6 +381,7 @@ void envsfxUpdate(void)
 		const uint32_t sfx = MIXMAP_COPY_ID(m->sfx, c), ctl = MIXMAP_COPY_ID(m->ctl, c);
 		const float dop = mixmapDoppler(ctl, MIXMAP_DOPPLER_PLANE);
 		if (s->mem) {
+			// FX_MAIN_MEM also takes the distance, negative when the plane is behind.
 			const int32_t az = clampi(mixmapAzim(sfx, 1), 0, 0xffff);
 			const int32_t* out = mixmapObjOut(ctl);
 			float d = out ? (float)out[1] : 0.0f;
@@ -398,7 +403,7 @@ void envsfxUpdate(void)
 			aemsSetMemberData(s->env, s->envData);
 		}
 	}
-	// SFXObj_Train::ProcessUpdate (0x800A7AC0): no Doppler.
+	// The trains, with no Doppler (SFXObj_Train::ProcessUpdate 0x800A7AC0).
 	m = &s_mgr[KIND_TRAIN];
 	for (int c = 0; c < m->copies; c++) {
 		EnvState* s = &m->st[c];
@@ -410,8 +415,8 @@ void envsfxUpdate(void)
 		s->envData[3] = clampi(mixmapAzim(sfx, 0), 0, 0xffff);
 		aemsSetMemberData(s->env, s->envData);
 	}
-	// SFXObj_Fountain::ProcessUpdate (0x800A8A58): a small one on slot 0 at
-	// pitch 0x1450, a big one on slot 1 at 0xFA0.
+	// The fountains (SFXObj_Fountain::ProcessUpdate 0x800A8A58). Small and big ones have
+	// their own map output and pitch.
 	m = &s_mgr[KIND_FOUNTAIN];
 	for (int c = 0; c < m->copies; c++) {
 		EnvState* s = &m->st[c];

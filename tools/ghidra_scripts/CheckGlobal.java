@@ -1,3 +1,5 @@
+// Prints the value of DAT_008650f8 in SPEED2.EXE and the 16 bytes from it. The
+// HUFF decoder (FUN_00573840) branches on this global.
 import ghidra.app.script.GhidraScript;
 import ghidra.program.model.address.Address;
 import ghidra.program.model.listing.Data;

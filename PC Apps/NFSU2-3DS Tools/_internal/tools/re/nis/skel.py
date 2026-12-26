@@ -1,7 +1,7 @@
 """EAGL skeleton chunk 0x00E34009 (an ELF like the anim banks): `__Skeleton:::<name>` points at
 +8 u32 bone count, then from +0x10 one 0x70-byte bone each: scale[3], parent (s32, -1 root),
 quat[4], translation[4], inverse bind matrix[16] (row-major, translation in the last row).
-`__Bone:::<skel>.<bone>` symbols name each bone index. Scratch tool for TASKS.md #354."""
+`__Bone:::<skel>.<bone>` symbols name each bone index. Run on a bundle to print its skeletons."""
 import struct, sys, os
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from niself import chunks
@@ -10,6 +10,7 @@ import numpy as np
 
 
 def skeletons(b):
+    """Every skeleton in the bundle: [(chunk offset, name, header word, bones)]."""
     out = []
     chunks(b, 0, len(b), 0, out)
     res = []

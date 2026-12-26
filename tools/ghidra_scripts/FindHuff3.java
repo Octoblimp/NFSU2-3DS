@@ -1,7 +1,7 @@
-// The magic bytes are inline CMP immediates inside code (cmp ecx, 'JDLZ'),
-// not Data-referenced strings -- so find the function *containing* each hit
-// address directly, decompile it, and also decompile everything it calls
-// (one level deep) to reach the actual HUFF bitstream decoder.
+// Finds the game's HUFF and JDLZ decompressors. The magic bytes are inline CMP
+// immediates in code (cmp ecx, 'JDLZ'), not referenced strings, so this looks up
+// the function containing each hit, then decompiles it and everything it calls
+// (one level deep) to reach the actual bitstream decoder.
 import ghidra.app.script.GhidraScript;
 import ghidra.app.decompiler.DecompInterface;
 import ghidra.app.decompiler.DecompileResults;

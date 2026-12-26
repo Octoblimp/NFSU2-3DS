@@ -1,14 +1,12 @@
 ; Lit, textured vertex shader for the real NFSU2 car meshes packed by
 ; tools/car_pack.py (CARS/<car>/GEOMETRY.BIN -> .nfsc).
 ;
-; The car FVF carries a real per-vertex normal but its D3DCOLOR slot is a
-; constant 0xFF000000 across every vertex of every part (checked on 240SX
-; BASE/BODY/BRAKELIGHT), i.e. there is no baked vertex shading to reuse -- so
-; lighting has to be computed here. Diffuse-only Lambert against a single
-; directional light, evaluated per vertex and interpolated, which is what the
-; PICA200 can do for free in the vertex stage; the fragment stage then just
-; modulates the texture (or, for the untextured "paint" subsets, a constant
-; colour) by this. See car3d.c for the matrix/uniform setup.
+; The car files store a real per-vertex normal, but their vertex colour is a
+; constant 0xFF000000: there is no baked lighting to reuse, so it is computed
+; here. Diffuse-only Lambert against a single directional light, per vertex; the
+; fragment stage then modulates the texture (or, for the untextured "paint"
+; batches, a constant colour) by it. model3d.c sets the matrices and uniforms.
+; Cars that carry light materials use carsh.v.pica instead.
 ;
 ; CPU side precomputes:
 ;   mvp        - projection * view * model, one combined 4x4
@@ -71,6 +69,6 @@
 	end
 .end
 
-; #352: one of the shared worldsh blob's programs (shaders.h); its
-; main has the file's name so the blob can hold them all.
+; One of the programs in the shared worldsh blob (shaders.h); main has the
+; file's name so the blob can hold them all.
 .entry main_car

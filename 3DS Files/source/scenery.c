@@ -1,5 +1,6 @@
-// Retail's scenery groups. See scenery.h for why, and tools/track_pack.py
-// (SceneryGroups) for the format this reads and where it came from.
+// Loads WORLD.NFSG and works out which tagged scenery is drawn for a race or
+// for free roam. See scenery.h for why, and tools/track_pack.py (SceneryGroups)
+// for the format and where it came from.
 #include "scenery.h"
 
 #include <stdarg.h>
@@ -11,8 +12,8 @@
 #define SCENERY_FILE     "WORLD.NFSG"
 #define SCENERY_MAGIC    0x4753464e   // 'NFSG' little-endian
 #define SCENERY_VERSION  1
-#define SCENERY_HDR      16
-#define SCENERY_NAME     32
+#define SCENERY_HDR      16   // file header bytes
+#define SCENERY_NAME     32   // bytes per group name, NUL-padded
 
 // The instance flags a set's direction byte carries (track_pack.py).
 #define INST_STARTFIN_FW  0x04   // hidden while the race runs backwards
@@ -22,19 +23,20 @@
 // for career free roam.
 #define MAX_ON 4
 
+// One set: the scenery instances that share the same groups and flags.
 typedef struct {
 	u8  hidden;     // the instances carry 0x10 and need a group to show
 	u8  direction;  // INST_STARTFIN_FW / _BW, 0 for neither
-	u16 count;
+	u16 count;      // how many groups can show it
 	u32 first;      // into Scenery.members
 } SetRec;
 
 struct Scenery {
 	u32     groupCount;
-	char  (*names)[SCENERY_NAME];
+	char  (*names)[SCENERY_NAME];  // group names, by group index
 	u32     setCount;
-	SetRec* sets;
-	u16*    members;
+	SetRec* sets;                  // by set id; 0 is "untagged"
+	u16*    members;               // group indices, sliced by SetRec.first/count
 };
 
 static void (*s_log)(const char*) = NULL;
@@ -152,12 +154,11 @@ bad:
 	return NULL;
 }
 
-// The global EnableGroup(name) (0x80196bd8), the scenery half. Like the
-// topology half (topology.c, enableGroup), it goes through
-// VisibleSectionManager::GetGroupInfo (0x8020bec4) first, which only knows
-// names starting "BARRIERS_", "PLAYER_BARRIERS_" or "FREE_ROAM" (any case);
-// then FindSceneryGroup looks the group up by name hash. The index of the
-// group, or -1 when nothing was switched on.
+// Looks up a group to switch on: its index, or -1 when there is nothing to do
+// (the scenery half of EnableGroup, 0x80196bd8). As in retail, only names
+// starting "BARRIERS_", "PLAYER_BARRIERS_" or "FREE_ROAM" (any case) count,
+// which is VisibleSectionManager::GetGroupInfo's (0x8020bec4) test. topology.c's
+// enableGroup is the other half.
 static int enableGroup(const Scenery* s, const char* name)
 {
 	if (strncasecmp(name, "BARRIERS_", 9) != 0 &&

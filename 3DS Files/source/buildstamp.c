@@ -1,7 +1,7 @@
-// The build's own date and time, for the log's first lines (#327: a 3DS ran an
-// older build than the one handed over, and nothing in its log said so).
-// tools/build_cia.ps1 touches this file before every make, so it is compiled
-// each time; another file's __DATE__ only changes when that file does.
+// The build's own date and time, for the log's first lines, so a log always
+// says which build wrote it. tools/build_cia.ps1 touches this file before every
+// make to force a recompile; __DATE__ in any other file only changes when that
+// file does.
 
 #include "buildstamp.h"
 

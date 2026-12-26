@@ -1,4 +1,4 @@
-// modfs.c -- data mods laid over the game data (TASKS.md #320); see modfs.h.
+// modfs.c -- data mods laid over the game data; see modfs.h.
 #include "modfs.h"
 #include "dbglog.h"
 #include "heapcfg.h"
@@ -15,30 +15,32 @@
 
 #define MODFS_MAX_MODS   32
 #define MODFS_MAX_FILES  32768
-#define MODFS_MAX_DEPTH  12
-#define MODFS_PATH       512
+#define MODFS_MAX_DEPTH  12      // folders deep inside a mod
+#define MODFS_PATH       512     // longest path handled, in bytes
 
+// The C library's own, behind the linker's --wrap.
 FILE* __real_fopen(const char* path, const char* mode);
 int __real_stat(const char* path, struct stat* st);
 
 typedef struct {
 	char* rel;               // folded: upper case, '/' separators, no leading '/'
 	unsigned char mod;       // index into s_mod
-	volatile unsigned char used;  // read through the wraps, not yet reported
+	volatile unsigned char used;  // 0 not read yet, 1 read, 2 read and logged, 3 shadowed
 } ModFile;
 
 static char s_gameDir[256];      // the config's GameDir, no trailing '/'
 static char s_gameDirFold[256];  // folded, with a leading '/'
 static size_t s_gameDirFoldLen;
-static char s_mod[MODFS_MAX_MODS][64];
+static char s_mod[MODFS_MAX_MODS][64];   // folder names, highest priority first
 static int s_modCount;
-static int s_modFiles[MODFS_MAX_MODS];
+static int s_modFiles[MODFS_MAX_MODS];   // files each mod provides, shadowed ones left out
 static ModFile* s_file;
 static int s_fileCount, s_fileCap;
-static int* s_table;             // open addressing, -1 empty
+static int* s_table;             // hash table of s_file indices, open addressing, -1 empty
 static unsigned s_tableMask;
-static volatile bool s_pending;
+static volatile bool s_pending;  // some file has used == 1, for modfs_report()
 
+// FNV-1a.
 static unsigned hashStr(const char* s) {
 	unsigned h = 2166136261u;
 	while (*s)
@@ -66,6 +68,7 @@ static bool foldPath(const char* in, char* out, size_t cap) {
 	return true;
 }
 
+// The index in s_file of a folded path relative to GameDir, or -1.
 static int lookup(const char* rel) {
 	if (!s_table)
 		return -1;
@@ -78,6 +81,7 @@ static int lookup(const char* rel) {
 	}
 }
 
+// Adds one file to the list; quietly ignored when the list or memory is full.
 static void addFile(const char* rel, int mod) {
 	if (s_fileCount >= MODFS_MAX_FILES)
 		return;
@@ -98,7 +102,7 @@ static void addFile(const char* rel, int mod) {
 	s_fileCount++;
 }
 
-// Every file under `dir` (a real path), recorded as `prefix` + its name.
+// Records every file under `dir` (a real path) as `prefix` + its name.
 static void walk(const char* dir, const char* prefix, int mod, int depth) {
 	if (depth > MODFS_MAX_DEPTH)
 		return;
@@ -140,6 +144,7 @@ static int cmpName(const void* a, const void* b) {
 	return strcasecmp((const char*)a, (const char*)b);
 }
 
+// Adds a mod to the list. False when the list is full or it is already there.
 static bool addMod(const char* name) {
 	if (s_modCount >= MODFS_MAX_MODS || !name[0] || strlen(name) >= sizeof(s_mod[0]))
 		return false;
@@ -223,6 +228,7 @@ void modfs_init(const char* gameDir, const char* modsCfg, void (*log)(const char
 		snprintf(dir, sizeof(dir), "%s/%s", modsDir, s_mod[m]);
 		walk(dir, "", m, 0);
 	}
+	// Build the hash table, at most half full.
 	if (s_fileCount > 0) {
 		unsigned size = 64;
 		while (size < (unsigned)s_fileCount * 2u)
@@ -251,6 +257,7 @@ void modfs_init(const char* gameDir, const char* modsCfg, void (*log)(const char
 		log("mods: none (the mods folder holds no mod folders)");
 		return;
 	}
+	// The rest is the boot log: each mod, with its first files.
 	int kept = 0;
 	for (int m = 0; m < s_modCount; m++)
 		kept += s_modFiles[m];
@@ -285,7 +292,7 @@ int modfs_file_count(void) {
 	return s_fileCount;
 }
 
-// The mod copy of `path`, into `out`, when a mod holds it.
+// If a mod holds `path`, writes the mod copy's path to `out` and marks it read.
 static bool redirect(const char* path, char* out, size_t cap) {
 	if (!s_table || !path)
 		return false;
@@ -296,6 +303,7 @@ static bool redirect(const char* path, char* out, size_t cap) {
 		return false;
 	if (strncmp(fold, s_gameDirFold, s_gameDirFoldLen) != 0 || fold[s_gameDirFoldLen] != '/')
 		return false;
+	// Paths already inside mods/ are taken as they are.
 	const char* rel = fold + s_gameDirFoldLen + 1;
 	if (strncmp(rel, "MODS/", 5) == 0)
 		return false;
@@ -311,7 +319,8 @@ static bool redirect(const char* path, char* out, size_t cap) {
 	return true;
 }
 
-// The files open now and the most there have been (#567).
+// The files open now and the most there have been. The 3DS allows only so many, and
+// past that fopen() fails as if the file were missing.
 static volatile int s_open, s_openMost;
 
 static FILE* counted(FILE* f) {
@@ -345,18 +354,20 @@ static void openFailed(const char* path) {
 	errno = e;
 }
 
+// Opens the file itself. The main thread's card time is reported to loadpump.
 static FILE* openStock(const char* path, const char* mode) {
 	const bool pumped = !threadGetCurrent();
 	const u64 t0 = pumped ? svcGetSystemTick() : 0;
 	FILE* f = counted(__real_fopen(path, mode));
 	if (pumped)
-		loadpump_add_card(svcGetSystemTick() - t0);   // #565
+		loadpump_add_card(svcGetSystemTick() - t0);
 	if (!f)
 		openFailed(path);
 	return f;
 }
 
 FILE* __wrap_fopen(const char* path, const char* mode) {
+	// Only plain reads are redirected, never "w", "a" or "r+".
 	if (s_table && mode && mode[0] == 'r' && !strchr(mode, '+')) {
 		char alt[MODFS_PATH];
 		if (redirect(path, alt, sizeof(alt))) {

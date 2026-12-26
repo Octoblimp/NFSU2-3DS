@@ -43,19 +43,20 @@ from dxt_transcode import decode_bgra, decode_dxt
 RAMP_NAME = "SHADOWRAMP"
 SHADOW_NAME = "SHADOW.nfsc"
 
-# How far round the disc, in vertices. The shadow is a few dozen pixels across
-# on a 400x240 panel, so this is already past the point where more segments
-# change the silhouette.
+# Vertices round the rim. The shadow is a few dozen pixels across on screen, so
+# more would not change its outline.
 SEGMENTS = 24
 
-# PORT. See the docstring.
+# PORT: not retail values; the docstring says why each is there. CENTRE_U keeps
+# off the texture seam the same way RIM_U does.
 SHADOW_STRENGTH = 0.62
 RIM_U = 0.99
 CENTRE_U = 0.004
 
 
 def find_ramp(path, name):
-    """(w, h, rgba) for one named texture in a GLOBAL .BUN, or None."""
+    """(container name, w, h, rgba) for one named texture in a GLOBAL .BUN, or
+    None."""
     with open(path, "rb") as fh:
         data = fh.read()
     for coff, csize in egt.find_containers(data):
@@ -96,6 +97,7 @@ def main():
     tex_entries = [(track_pack.bstring_hash(RAMP_NAME), w, h, fmt, 0)]
 
     n = max(3, args.segments)
+    # The disc: a centre vertex and n rim vertices, as a triangle fan.
     # Vertex colour is white: the scene shader hands it to the fragment stage
     # as the primary colour and the texture MODULATEs it, so white is "the ramp
     # unchanged" -- and the ramp's RGB is already black.

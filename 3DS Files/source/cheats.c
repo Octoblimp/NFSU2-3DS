@@ -1,10 +1,10 @@
-// The PC's cheat codes on 3DS buttons (#446). See cheats.h.
+// The PC's cheat codes on 3DS buttons. See cheats.h.
 #include "cheats.h"
 #include "cardb.h"
 
 #include <string.h>
 
-// The buttons of the GameCube table's joy events, as the 3DS has them.
+// The GameCube table's joypad events as 3DS buttons.
 #define B_U  KEY_DUP
 #define B_D  KEY_DDOWN
 #define B_L  KEY_DLEFT
@@ -13,6 +13,7 @@
 #define B_RS KEY_R      // R1
 #define B_SQ KEY_Y      // Square, the left face button
 
+// One cheat. The +0x offsets are the retail record's.
 typedef struct {
 	const char* pc;     // the code as typed on the PC
 	const char* hashOf; // the name 0x575770 hashes for the parameter, or NULL
@@ -23,11 +24,9 @@ typedef struct {
 	bool available;     // +0x32
 } CheatRec;
 
-// SPEED2.EXE 0x7FB960 in its own order, each record's (category, param) as
-// 0x575770 leaves it. Both gimmevisual records are (1, 2): the lookup finds
-// gimmevisual1's first, so gimmevisual2's active byte is never read. Kept.
-// The sequences are the GameCube table's for the same effect (its order puts
-// the visual codes before the performance ones).
+// The records in SPEED2.EXE 0x7FB960's order. Both gimmevisual records are (1, 2) and
+// the lookup only finds the first, so entering gimmevisual2 does nothing; kept as in
+// retail. The button sequences are the GameCube table's for the same effect.
 static CheatRec g_cheats[CHEAT_COUNT] = {
 	{ "needperformance1",  NULL, 2, 1, { B_LS, B_RS, B_LS, B_RS, B_L, B_L, B_R, B_U } },
 	{ "needperformance2",  NULL, 2, 2, { B_RS, B_RS, B_LS, B_RS, B_L, B_R, B_U, B_D } },
@@ -51,13 +50,13 @@ static CheatRec g_cheats[CHEAT_COUNT] = {
 	{ "ordermebaby",       NULL, 5, 4, { B_L, B_L, B_R, B_SQ, B_SQ, B_R, B_LS, B_RS } },
 };
 
-static bool g_entry;
-static u32 g_window[8];   // JoyHandler's ring, oldest first
-static int g_count;
-static unsigned g_bonus200;  // 0x86512C
-static unsigned g_bonus1000; // 0x865130
+static bool g_entry;         // the title screen is up
+static u32 g_window[8];      // the last presses, oldest first
+static int g_count;          // how many of them are filled
+static unsigned g_bonus200;  // cash cheat bonuses, 0 until entered (0x86512C)
+static unsigned g_bonus1000; // (0x865130)
 
-// bStringHash (0x43DB50), as the car parts' and presets' names are hashed.
+// bStringHash (0x43DB50), the hash used for car part and preset names.
 static u32 nameHash(const char* s) {
 	u32 h = 0xFFFFFFFFu;
 	for (const unsigned char* p = (const unsigned char*)s; *p; p++)
@@ -72,9 +71,8 @@ void cheats_init(int region) {
 			c->param = nameHash(c->hashOf);
 		c->active = false;
 		c->available = true;
-		// 0x575770's tail: the Best Buy vinyl's record is unavailable when
-		// 0x864F24 (the build region, 0x570A30) is non-zero.
-		// PORT (#455): Region=all keeps it, as the US build does.
+		// The Best Buy vinyl's code only works in the US build.
+		// PORT: Region=all keeps it too.
 		if (c->category == CHEAT_CAT_VINYL && c->param == nameHash("AD_BESTBUY") && region != 0 &&
 				region != CARDB_REGION_ALL)
 			c->available = false;
@@ -88,8 +86,8 @@ void cheats_set_entry(bool on) {
 	g_count = 0;
 }
 
-// 0x579CB0. The group clear (0x576050) is skipped: every shipped record's
-// group is 0, which it ignores.
+// Turns cheat `i` on (0x579CB0). Retail also clears the cheat's group (0x576050), but
+// every shipped record's group is 0, which that ignores.
 static CheatFeed activate(int i, bool careerStarted, unsigned cash) {
 	CheatFeed f = { -1, false, 0 };
 	CheatRec* c = &g_cheats[i];
@@ -99,8 +97,8 @@ static CheatFeed activate(int i, bool careerStarted, unsigned cash) {
 	f.wasActive = c->active;
 	c->active = true;
 	if (c->category == CHEAT_CAT_SPECIAL) {
-		// 0x5760A0: the bonus is set, not added, and paid in at once while
-		// no career has started and the wallet is empty.
+		// The bonus is set, not added. It is paid at once only while no career has
+		// started and the wallet is empty (0x5760A0).
 		unsigned amount = 0;
 		if (c->param == 2)
 			amount = g_bonus200 = 200;
@@ -117,8 +115,8 @@ CheatFeed cheats_feed(u32 kDown, bool careerStarted, unsigned cash) {
 	CheatFeed none = { -1, false, 0 };
 	if (!g_entry)
 		return none;
-	// Every button the pad has but the two that leave the screen, in a fixed
-	// order when a frame brings more than one.
+	// Every button except the two that leave the screen. The order only matters when
+	// several are pressed in the same frame.
 	static const u32 order[] = {
 		KEY_DUP, KEY_DDOWN, KEY_DLEFT, KEY_DRIGHT, KEY_L, KEY_R, KEY_X, KEY_Y,
 		KEY_B, KEY_ZL, KEY_ZR, KEY_SELECT,
@@ -162,6 +160,7 @@ bool cheats_perf_level(int level) { return cheats_lookup(CHEAT_CAT_PERF, (u32)le
 bool cheats_sponsor_car(u32 presetHash) { return cheats_lookup(CHEAT_CAT_SPONSOR, presetHash); }
 bool cheats_manufacturer_vinyl(u32 partHash) { return cheats_lookup(CHEAT_CAT_VINYL, partHash); }
 bool cheats_contest_vinyls(void) { return cheats_lookup(CHEAT_CAT_SPECIAL, 3); }
+// "regmebaby" unlocks the RX-8 (0x15) and the Skyline (0x1B) as stock cars.
 bool cheats_stock_car_type(int carType) {
 	return cheats_lookup(CHEAT_CAT_SPECIAL, 3) && (carType == 0x1B || carType == 0x15);
 }

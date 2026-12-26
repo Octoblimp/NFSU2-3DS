@@ -6,30 +6,27 @@
 #include "perfdb.h"
 #include "presetcar.h"
 
-// RideInfo (Speed.elf), the part of it an AI car needs: the visual parts it
-// wears and the PhysicsUpgradeSpecification that decides them (TASKS.md
-// #296). RaceStarter dresses every RANDOM opponent in three steps:
+// What an AI car wears: its visual parts and the performance parts that decide them (the
+// part of retail's RideInfo an opponent needs). opponent.c dresses each RANDOM opponent in
+// three steps:
 //
-//   PickRandomCarsOfSomeSort    Init(car) + SetStockParts(0)
-//   SyncVisualPartsWithPhysics  (0x80244A38, ride, true, random):
-//                               MatchUpgradeLevel the aero path (9) to the
-//                               mean of the tyre, weight and suspension
-//                               levels, BuildRandomRide (0x802470A8) when
-//                               random, then the ENGINE / FRONT_BRAKE parts
-//                               by the engine and brake packages fitted
-//   BuildRandomRide             ends in BuildRandomSkin (0x8024748C)
+//   rideinfo_init + rideinfo_set_stock_parts   the car as it leaves the showroom
+//   rideinfo_sync_visual                       the aero level matched to the tyres, weight
+//                                              and suspension, then random visual parts to
+//                                              suit the upgrade levels, then the engine and
+//                                              brake parts that match the packages fitted
+//   rideinfo_build_random_skin                 the last part of that: vinyls and paint
 //
-// and the second-to-last of a field takes the one before it's RideInfo with
-// a fresh BuildRandomSkin. Everything random draws on bRandom, the same state
-// the car picker shuffles with, so the order of the calls is retail's too.
+// The second-to-last car of a field copies the one before it, with a new skin. Everything
+// random draws on the same generator state as the car picker, so the order of the calls
+// matters: change it and every later pick differs from retail's.
 //
-// tools/randomride_check.py is the offline twin of BuildRandomRide and
-// BuildRandomSkin: given the levels and the bRandom state opponent.c logs, it
-// prints the parts this file should have chosen.
+// tools/randomride_check.py does the same dressing on the PC: from the levels and random
+// state opponent.c logs, it prints the parts this file should have chosen.
 
-#define RIDEINFO_PATHS 10   // ePhysicsUpgradePath
+#define RIDEINFO_PATHS 10   // upgrade paths, in perfdb.h's PERF_PKG_* order; 9 is aero
 
-// GC CAR_SLOT_IDs this file names.
+// The car part slots this file names, in the GameCube's numbering.
 #define RIDE_SLOT_FRONT_BUMPER  0x01
 #define RIDE_SLOT_REAR_BUMPER   0x02
 #define RIDE_SLOT_WIDE_BODY     0x06
@@ -52,14 +49,14 @@
 #define RIDE_SLOT_PAINT_EXHAUST 0x47
 #define RIDE_SLOT_VINYL_COLOUR  0x4D   // four per layer, ..0x5C
 
-// PhysicsUpgradeSpecification: +0x00 the per-path level SetNormalizedLevel
-// stores (0..3), +0x50 the 68 installed bytes. The junkman flags between
-// them are the player's alone.
+// The performance side of a car (PhysicsUpgradeSpecification): each upgrade path's level,
+// 0..3, and a flag for each of the 68 parts fitted.
 typedef struct {
 	float norm[RIDEINFO_PATHS];
 	u8 inst[PERFDB_NUM_PARTS];
 } RideSpec;
 
+// One car being dressed. `db` and `car` are borrowed and must outlive it.
 typedef struct {
 	const CarPartDb* db;
 	const CarRec* car;
@@ -67,60 +64,59 @@ typedef struct {
 	RideSpec spec;
 } RideInfo;
 
-// bRandom(n) on `state` (Speed.elf 0x800590C4): returns the state it came in
-// with, modulo n, and then advances it.
+// Retail's random number generator, bRandom (0x800590C4): returns 0..n-1 from the state it
+// was given, then advances the state.
 u32 rideinfo_random(u32* state, u32 n);
 
-// Init (0x802443B0): no parts, nothing installed.
+// Starts a ride for `car` with no visual parts and nothing installed (Init 0x802443B0).
 void rideinfo_init(RideInfo* r, const CarPartDb* db, const CarRec* car);
 
-// SetPart (0x80244E88) with UpdatePartsEnabled's derived slots: the hood's
-// underside and the door pieces, which follow the WIDE_BODY part. Slots
-// 0x19 and 0x61..0x68 are not set this way, as in retail.
+// Puts a part in a slot, or empties it with NULL, and updates the slots that follow from
+// others: the hood's underside and the door pieces. Those slots (0x19, 0x61..0x68) can't be
+// set directly, as in retail (SetPart 0x80244E88).
 void rideinfo_set_part(RideInfo* r, int slot, CarPart p);
 
-// SetStockParts(0) (0x80244784).
+// Fits the car's stock parts, paint and vinyl colours (SetStockParts 0x80244784).
 void rideinfo_set_stock_parts(RideInfo* r);
 
-// GetUpgradeLevel (0x801C41DC) and GetNormalizedLevel (0x801C4208).
+// A path's level rounded to 0..3 (GetUpgradeLevel 0x801C41DC), and on a 0..1 scale
+// (GetNormalizedLevel 0x801C4208).
 int rideinfo_upgrade_level(const RideSpec* s, int path);
 float rideinfo_normalized_level(const RideSpec* s, int path);
 
-// After RebuildPhysicsInfo: every path's level as ComputeUpgradeLevel stores
-// it, out of the installed parts.
+// Works out every path's level again from the installed parts.
 void rideinfo_compute_levels(RideSpec* s, const PerfDb* pdb);
 
-// MatchUpgradeLevel (0x801C48A8): per path in `paths` (all ten when NULL),
-// the installed parts that bring its level closest to `level` (0..1), found
-// the way retail searches for them. Returns the mean level reached.
+// Finds the performance parts that bring each path in `paths` (all ten when NULL) closest to
+// `level` (0..1), searching the way retail does, and installs them. Returns the mean level
+// reached (MatchUpgradeLevel 0x801C48A8).
 float rideinfo_match_upgrade_level(RideSpec* s, const PerfDb* pdb, float level,
 	const int* paths, int numPaths);
 
-// SetRandomPaint (0x80244DBC): one of the car's BASE_PAINT parts at random
-// (bRandom over every level), and the four vinyl layers emptied. Nothing
-// when the car has no paint.
+// Gives the car one of its base paints at random and takes its vinyls off. Does nothing if
+// the car has no paint (SetRandomPaint 0x80244DBC).
 void rideinfo_set_random_paint(RideInfo* r, u32* rng);
 
-// SetRandomPart (0x80244954): GetRandomPart(slot, level) set into `slot`
-// (emptied when the car has no part of that level).
+// Puts a random part of `level` in `slot`, or empties it when the car has none of that level
+// (SetRandomPart 0x80244954).
 void rideinfo_set_random_part(RideInfo* r, int slot, int level, u32* rng);
 
-// BuildRandomRide (0x802470A8), BuildRandomSkin (0x8024748C).
+// Random visual parts that suit the car's upgrade levels, skin included (BuildRandomRide
+// 0x802470A8), and the skin alone: vinyls, their colours and the paint (BuildRandomSkin
+// 0x8024748C).
 void rideinfo_build_random_ride(RideInfo* r, u32* rng);
 void rideinfo_build_random_skin(RideInfo* r, u32* rng);
 
-// FillWithPreset (0x80245BF8), past FindFEPresetCar and GetCarTypeInfoFromHash:
-// `car` is the record whose nameHash is FUN_00505450 of the preset's car name.
-// Init + SetStockParts(0) only when the ride holds another car, then every
-// slot from the preset (0 empties it, 1 keeps it, anything else is
-// NewGetCarPart of that name), TOP put back to the car's first part, the
-// preset's performance parts in, and RebuildPhysicsInfo's levels. `pdb` NULL
-// leaves the performance side alone. Returns how many of the parts it names
-// the database has no part for (retail empties those slots without a word).
+// Dresses the car as a preset (the named cars of the career and the menus) has it. `car` must
+// be the preset's own car record. Each of the preset's slots is 0 to empty it, 1 to leave it
+// alone, or a part's name hash. The performance parts are fitted and the levels worked out
+// too, unless `pdb` is NULL. Returns how many named parts the database doesn't have; their
+// slots end up empty, as in retail (FillWithPreset 0x80245BF8).
 int rideinfo_fill_with_preset(RideInfo* r, const CarPartDb* db, const CarRec* car,
 	const PresetCar* p, const PerfDb* pdb);
 
-// SyncVisualPartsWithPhysics(true, random) (0x80244A38).
+// Makes the visual parts agree with the performance parts; with `random`, dresses the rest of
+// the car at random first (SyncVisualPartsWithPhysics 0x80244A38).
 void rideinfo_sync_visual(RideInfo* r, const PerfDb* pdb, bool random, u32* rng);
 
 // The parts as a save's PresetCarSlot array, what carkit_assemble() takes:

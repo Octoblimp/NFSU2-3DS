@@ -1,10 +1,9 @@
-// Host driver for tools/custtune_check.py: the port's own cardb.c / perfdb.c /
-// ridephys.c / custtune.c over GLOBALB.BUN, building each career car of a
-// profile save the way RebuildPhysicsInfo (Speed.elf 0x801C89A8) does with its
-// saved CustomPhysicsTunings (TASKS.md #417). Per car: the build without the
-// tuning step (ridephys_build), the build with neutral all-100 bytes, and the
-// build with each of the five saved settings that is not neutral, printing the
-// CarPhysicsInfo floats that changed. The save is only read.
+// Host driver for tools/custtune_check.py: runs the port's own cardb.c / perfdb.c /
+// ridephys.c / custtune.c over GLOBALB.BUN and builds each career car of a profile
+// save the way RebuildPhysicsInfo (Speed.elf 0x801C89A8) does with its saved
+// CustomPhysicsTunings. Per car it builds without the tuning step (ridephys_build),
+// with neutral all-100 bytes, and with each of the five saved settings that is not
+// neutral, and prints the CarPhysicsInfo floats that changed. The save is only read.
 #include "cardb.h"
 #include "perfdb.h"
 #include "ridephys.h"
@@ -72,6 +71,8 @@ static const char* field_name(int off) {
 	return b;
 }
 
+// Prints every CarPhysicsInfo float that differs between two builds, then the
+// performance measure and top speed of both.
 static void diff(const RidePhys* a, const RidePhys* b) {
 	int n = 0;
 	for (int off = 0; off < RIDEPHYS_CPI_SIZE; off += 4) {
@@ -120,6 +121,7 @@ int main(int argc, char** argv) {
 	u8* comp = malloc(RIDEPHYS_COMPLEAT_SIZE);
 	static u8 neutral[CUSTTUNE_SIZE];
 	memset(neutral, CUSTTUNE_DEFAULT_BYTE, sizeof(neutral));
+	// Each career car: find it in the car database by hash, then build and compare.
 	for (int i = 0; i < NUM_CAREER; i++) {
 		const u8* rec = pay + OFF_CAREERCARS + i * STRIDE_CAREER;
 		const u32 hash = rd32(rec + REC_CARHASH);

@@ -13,8 +13,7 @@ GetDefaultCollisionVolumeNameHash, the plain "<CAR>_CV".
 
 This packs the default hull of every car that has one, model space as authored
 (+X front, +Y left, +Z up). carsim.c takes the centre of gravity off it, as
-MoveCenterOfGravity does. The kit hulls are not packed yet (nothing on the 3DS
-reads a kit's CV attribute).
+MoveCenterOfGravity does. The kit hulls are not packed.
 
 Output layout (little-endian):
 

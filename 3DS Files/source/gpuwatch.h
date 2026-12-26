@@ -1,24 +1,18 @@
-// A watchdog over the main loop and citro3d's GX queue (TASKS.md #307), and
-// a trace of the world's first frames on the GPU (#308).
+// A watchdog over the main loop and citro3d's GX queue, and a trace that finds
+// what the GPU hangs on. A GPU hang on a real 3DS can take the music and the log
+// with it, and emulators do not reproduce it, so both are built to get the
+// evidence onto the card first.
 //
-// The 3DS froze on the first world frame with the loading screen still up,
-// and the log stopped at the frame's first 2D line: the frame was recorded,
-// and the GPU never finished it. Azahar ran the same save at 60 FPS. The
-// second time the music stopped as well and the watchdog below, which then
-// also read the GPU's registers and replayed the interrupt it waited for,
-// said nothing: a GPU that hangs can take the console with it. So:
-//
-//   - The watchdog thread, above the main thread's priority, looks four times
-//     a second and only reads memory. GX queue commands out and no progress
-//     for a second: it logs the commands in flight (kind, addresses, the
-//     stage that queued a command list). No frame for five seconds with the
-//     queue idle: it logs the stage the main thread last named, and raises
-//     the log writer's priority so the line reaches the card past a main
-//     thread that never yields. Quiet while the app is suspended.
+//   - The watchdog thread runs above the main thread's priority, looks four times
+//     a second and only reads memory. If GX queue commands are out with no
+//     progress for a second, it logs the commands in flight (kind, addresses, the
+//     stage that queued a command list). If there is no frame for five seconds
+//     with the queue idle, it logs the stage the main thread last named. It raises
+//     the log writer's priority so the line gets past a main thread that never
+//     yields, and stays quiet while the app is suspended.
 //   - The trace: in a traced frame each gpuwatch_trace() puts its line on the
-//     card before the GPU sees a command of what it names, and then waits for
-//     the GPU to finish it. Whatever the GPU dies on, console and all, is the
-//     log's last line.
+//     card before the GPU sees a command of what it names, then waits for the GPU
+//     to finish it. Whatever the GPU dies on is the log's last line.
 #pragma once
 
 #include <3ds.h>

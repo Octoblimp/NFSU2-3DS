@@ -87,12 +87,13 @@ import extract_global_textures as egt  # noqa: E402
 from fng_parse import b_string_hash  # noqa: E402
 
 # 3: the TexEntry fmt field carries maxLevel in bits 8-11 and a texture's blob
-# run is its whole mip chain. A v2 reader would hand a chain to the GPU as one
-# image, so model3d.c requires the exact version rather than a minimum.
+# run is its whole mip chain. model3d.c requires the exact version: a reader
+# that ignored maxLevel would hand the chain to the GPU as one image.
 NFSC_VERSION = 3
 SHADING_LIT = 0              # attr1 is a normal, lit by car.v.pica
 SHADING_BAKED = 1            # attr1 is baked vertex RGB, passed by scene.v.pica
 
+# GEOMETRY.BIN field offsets and record sizes (docs/formats/geometry-bin.md).
 VERTEX_STRIDE = 36           # car FVF: pos3 nrm3 color1 uv2
 PART_RECORD_NAME_OFF = 0xa4  # 28-byte NUL-terminated name, truncated at 27 chars
 PART_NAME_MAX = 27           # so any longer name is stored cut to this length
@@ -113,11 +114,11 @@ PART_RECORD_SIZE = 0xc0
 MESH_HEADER_SIZE = 0x44
 SUBSET_STRIDE = 60
 
+# TexEntry pixel formats (bits 0-7 of its fmt field).
 FMT_RGB565 = 0
 FMT_RGBA4 = 1
-# 32bpp. Only tools/afx_pack.py writes it now, for the effects art retail ships
-# as raw 8-bit ARGB. A car's body used to carry a pack-time paint split in it;
-# that gave way to the runtime composite, FMT_SKIN (TASKS.md #296).
+# 32bpp. Only tools/afx_pack.py writes it, for the effects art retail ships as
+# raw 8-bit ARGB.
 FMT_RGBA8 = 2
 # The car skin retail composites on the CPU (CompositeSkin32, SPEED2.EXE
 # 0x611F10) and the runtime does too (3DS Files/source/carskin.c): a 32bpp
@@ -150,14 +151,13 @@ STOCK_SUFFIXES = [
     "_KIT00_TRUNK_A", "_KIT00_TRUNK_UNDER_A",
 ]
 
-# The traffic cars (CarTypeInfo +0x844 == 2; TASKS.md #110, #316) have no KIT00
-# parts: a body at three LODs and one tyre at two, <CAR>_BODY_A..C and
-# <CAR>_TIRE_FRONT_A/B. Each part carries the car LODs it is drawn at as
-# MODEL3D_BATCH_LOD_* bits (model3d.h), so one file serves every distance.
-# Their own TEXTURES.BIN is empty: the paint is <CAR>_SKIN1..8 in the shared
-# CARS/TEXTURES.BIN, one picked per car (StreamingTrafficCar::SetRandomSkin),
-# so every skin the car ships goes in the file and the runtime swaps SKIN1's
-# slot for the one it drew.
+# The traffic cars (CarTypeInfo +0x844 == 2) have no KIT00 parts: a body at
+# three LODs and one tyre at two, <CAR>_BODY_A..C and <CAR>_TIRE_FRONT_A/B. Each
+# part is paired with the car LODs it is drawn at as MODEL3D_BATCH_LOD_* bits
+# (model3d.h), so one file serves every distance. Their own TEXTURES.BIN is
+# empty: the paint is <CAR>_SKIN1..8 in the shared CARS/TEXTURES.BIN, one picked
+# per car (StreamingTrafficCar::SetRandomSkin), so every skin the car ships goes
+# in the file and the runtime swaps SKIN1's slot for the one it drew.
 TRAFFIC_PARTS = [
     ("_BODY_A", 0x1), ("_BODY_B", 0x2), ("_BODY_C", 0xC),
     ("_TIRE_FRONT_A", 0x1), ("_TIRE_FRONT_B", 0xE),
@@ -165,31 +165,27 @@ TRAFFIC_PARTS = [
 TRAFFIC_WHEEL_PARTS = ("_TIRE_FRONT_A", "_TIRE_FRONT_B")
 TRAFFIC_SKINS = 8
 BATCH_LOD_SHIFT = 16
-# Retail does set bit 16 of the sub-mesh word (29,586 car sub-meshes, e.g.
-# 4DR_SEDAN02_BODY_B's 0x14180). Neither renderer reads it -- SPEED2.EXE's
-# strip draw (0x5cf420) tests 0x1 and its shader setter (0x5bd4a0) 0x80/0x100;
-# Speed.elf's epRenderStrips keeps a u16 and tests 0x4180 -- but here it is the
-# LOD-A bit of the mask below, and left in it drew 4DR_SEDAN02's BODY_B sub-meshes
-# over its BODY_A up close. So it is cleared before the LODs go in (TASKS.md #107).
+# Retail does set bit 16 of the sub-mesh word (4DR_SEDAN02_BODY_B's 0x14180,
+# say), but neither renderer reads it: SPEED2.EXE's strip draw (0x5cf420) tests
+# 0x1 and its shader setter (0x5bd4a0) 0x80/0x100, and Speed.elf's epRenderStrips
+# tests 0x4180. Here it is the LOD-A bit of the mask below, so it is cleared
+# before the LODs go in; left in, a far body draws over the near one.
 BATCH_LOD_MASK = 0x000F0000
-# Batch flags bits 20-23 (model3d.h MODEL3D_BATCH_CORNER_* / _WHEEL_*): the
-# tyre a batch is -- bits 22-23 MODEL3D_WHEEL_RIM, bits 20-21 its corner, 0 FL,
-# 1 FR, 2 RR, 3 RL -- and 0 on every other batch. The runtime turns each tyre
-# with its corner's wheel (CarState::CalculateWheelMatrices, Speed.elf
-# 0x801aa974; RenderFast draws a traffic car's four by them) about the pivots
-# in the extras below. GLOBALB's parts database puts a traffic car's one tyre
-# part in the front wheel slot and has no rear wheel part at all, so its
-# REAR_WHEEL models are the same <CAR>_TIRE_FRONT_A/B: in game, at the car's
-# LOD A, CarRenderInfo::Render (0x8023d548 / 0x8023d6f8) draws a rear one whose
-# inner side faces the camera with its B model (+0x1b60), and traffic.c gives
-# the runtime the two rear tyres' inboard axes. Retail sub-mesh flags never use
-# these bits (over every CARS GEOMETRY.BIN they OR to 0x0001dd80).
+# Batch flags bits 20-23 (model3d.h MODEL3D_BATCH_CORNER_* / _WHEEL_*) say which
+# tyre a batch is: bits 22-23 are MODEL3D_WHEEL_RIM, bits 20-21 its corner (0 FL,
+# 1 FR, 2 RR, 3 RL). They are 0 on every other batch, and retail sub-mesh flags
+# never use them. The runtime turns each tyre with its corner's wheel
+# (CarState::CalculateWheelMatrices, Speed.elf 0x801aa974) about the pivots in
+# the extras below. A traffic car has no rear wheel part in GLOBALB's parts
+# database, so all four corners use <CAR>_TIRE_FRONT_A/B. At LOD A retail draws a
+# rear tyre whose inner side faces the camera with its B model
+# (CarRenderInfo::Render, 0x8023d548 / 0x8023d6f8).
 BATCH_CORNER_SHIFT = 20
 BATCH_WHEEL_MASK = 0x00F00000
 WHEEL_RIM = 1
 
-# A traffic car's extras (#316), in the block between the index pool and the
-# texture blob where a world section keeps its instance table:
+# A traffic car's extras, in the block between the index pool and the texture
+# blob where a world section keeps its instance table:
 #
 #   char magic[4] "TRFX"; u32 version 2; u32 numBatches; u32 numLights;
 #   u32 lightMaterial[numBatches]      the eLightMaterial each batch is authored
@@ -201,16 +197,13 @@ WHEEL_RIM = 1
 #                                      tyre's wheel matrix sits (carkit.c
 #                                      place_wheels); all 0 with no wheel table
 #
-# CarRenderInfo::Render lights a traffic car by its own materials -- TRAFFIC,
-# TRAFFICWINDOWS, MOLDINGS, BOTTOM, PLAINNOTHING, RUBBER -- none of which is a
-# paint it swaps, and CreateCarLightFlares (Speed.elf 0x80235e50) makes a
-# flare of each LEFT_/RIGHT_/CENTRE_ HEADLIGHT/BRAKELIGHT marker on model 0
-# of the car's slots, which for a traffic car is the BODY's: <CAR>_BODY_A
-# (traffic.c reads both). A light's pos is the marker's translation less
-# that BODY's pivot (CarRenderInfo+0x30, eModel::GetPivotPosition: its part
-# record matrix's translation), as CreateCarLightFlares places it; BUS, COUPE
-# and TAXI are the traffic bodies with one off zero, by up to 2.5 cm (BUS,
-# like AMBULANCE and FIRETRUCK, weighs 0 in every zone, so never streams).
+# lightMaterial matters because retail lights a traffic car by its own authored
+# materials (TRAFFIC, TRAFFICWINDOWS, MOLDINGS, BOTTOM, PLAINNOTHING, RUBBER)
+# and never swaps a paint in. The lights are the LEFT_/RIGHT_/CENTRE_ HEADLIGHT/
+# BRAKELIGHT markers on <CAR>_BODY_A, each of which gets a flare
+# (CreateCarLightFlares, Speed.elf 0x80235e50). A light's pos is the marker's
+# translation less that body's pivot (its part record matrix's translation),
+# which is off zero on BUS, COUPE and TAXI. traffic.c reads both.
 TRAFFIC_EXTRA_MAGIC = b"TRFX"
 TRAFFIC_EXTRA_VERSION = 2
 TRAFFIC_LIGHTS_MAX = 16        # carkit.h's CARKIT_LIGHTS
@@ -225,6 +218,8 @@ LIGHT_MARKERS = {              # hash -> (CARKIT_LIGHT_HEAD/_BRAKE, _LEFT/_RIGHT
 
 
 def traffic_extra(batch_mats, body_markers, pivot, wheel_pivots):
+    """Build the TRFX block described above. `body_markers` and `pivot` are the
+    BODY_A part's; `wheel_pivots` maps corner index -> (x, y, z)."""
     lights = [(LIGHT_MARKERS[h], m) for h, m in body_markers if h in LIGHT_MARKERS]
     lights = lights[:TRAFFIC_LIGHTS_MAX]
     out = struct.pack("<4sIII", TRAFFIC_EXTRA_MAGIC, TRAFFIC_EXTRA_VERSION, len(batch_mats),
@@ -304,14 +299,10 @@ def parse_geometry(data):
             parts.append(cur)
         elif ttype == 0x134012 and cur is not None:
             # 8-byte records {u32 nameHash; u32 runtimeTexturePtr (0 in file)}.
-            # Measured from the chunk payload with the leaf's own stride, which
-            # is what read_u32_table() already does: pre-skipping ran the 0x11
-            # run-length scan a second time, and a hash whose low byte is 0x11
-            # (XW_CHAIN_FENCEA hashes to 0x70a13911) is indistinguishable from
-            # one more filler byte -- so every slot in the leaf came out shifted
-            # down a byte and matched no texture at all. 26 of L4RA's leaves
-            # lead with such a hash, which is what drew the overpass fences and
-            # their posts as untextured grey panels (TASKS.md #225).
+            # Pass the raw chunk payload: read_u32_table() skips the 0x11 filler
+            # itself, and skipping it twice eats the first byte of a hash that
+            # begins with 0x11 (XW_CHAIN_FENCEA, 0x70a13911), which shifts every
+            # slot in the leaf.
             cur["textures"] = read_u32_table(data, payload, size, 8)
         elif ttype == 0x134013 and cur is not None:
             # The part's light-material keys, same 8-byte {key, runtime ptr}
@@ -340,6 +331,8 @@ def parse_geometry(data):
 
 
 def read_mesh(data, part):
+    """(verts, indices, subsets) of one part: verts are (pos3, normal3, uv2)
+    tuples, subsets are (first_index, index_count, texture slot, flags)."""
     m = part["mesh"]
     vs = leaf_start(data, m["vb"][0], m["vb"][1], VERTEX_STRIDE)
     verts = []
@@ -501,6 +494,9 @@ MAT_BLEND_NORMAL = 1
 
 
 def texture_material(t):
+    """Pack a texture's render state: blend in bits 0-1, alpha usage in 2-3,
+    depth write in 4, rendering order in 5-7. Out-of-range blend and usage
+    values fall back to normal blending and usage 2."""
     blend = t["alpha_blend"]
     if blend not in (0, 1, 2):
         blend = MAT_BLEND_NORMAL
@@ -527,6 +523,7 @@ TI_WRITE_DEPTH = 0x57
 
 
 def trailer_material(block):
+    """texture_material() of a decompressed TEXTURES.BIN block, from its trailer."""
     t = block[-BLOCK_TRAILER_SIZE:]
     return texture_material({"rendering_order": t[TI_RENDERING_ORDER],
                              "alpha_usage": t[TI_ALPHA_USAGE],
@@ -711,6 +708,7 @@ def _morton_xy(i):
     return x, y
 
 
+# Row-major position in an 8x8 tile -> its PICA200 in-tile index.
 _TILE = [0] * 64
 for _i in range(64):
     _x, _y = _morton_xy(_i)
@@ -768,12 +766,10 @@ def encode_texture(rgba, w, h, rgba8=False):
 def mip_max_level(w, h):
     """How many mip levels below level 0 the PICA200 will accept.
 
-    Mirrors citro3d's C3D_TexCalcMaxLevel exactly -- log2(min(w,h)) - 3 -- and
-    that -3 is not arbitrary: the hardware will not sample a level smaller than
-    8x8, so the chain stops there rather than at 1x1. Getting this wrong by one
-    is not a visual bug, it is a GPU that reads past the end of the allocation,
-    so it is derived from the same expression the runtime allocates with rather
-    than recomputed independently.
+    Mirrors citro3d's C3D_TexCalcMaxLevel, log2(min(w,h)) - 3: the hardware will
+    not sample a level smaller than 8x8, so the chain stops there. It has to
+    match what the runtime allocates with, since one level off makes the GPU
+    read past the end of the texture.
     """
     m = min(w, h)
     lvl = 0
@@ -795,10 +791,12 @@ def tex_fmt_field(fmt, maxlvl):
 
 
 def tex_fmt_of(field):
+    """The FMT_* half of a TexEntry's fmt field."""
     return field & 0xff
 
 
 def tex_fmt_level(field):
+    """The maxLevel half of a TexEntry's fmt field."""
     return (field >> 8) & 0xf
 
 
@@ -810,17 +808,12 @@ def encode_texture_chain(rgba, w, h, rgba8=False):
     is the layout C3D_TexGetImagePtr walks, since each level is exactly a
     quarter of the one above it.
 
-    **Why mips are generated here and not by C3D_TexGenerateMipmap:** the world
-    streams sections in mid-drive, and generating a chain on the GPU at load
-    time puts display-transfer work on exactly the frames that are already
-    paying for a section load. Doing it offline costs 33% more bytes and zero
-    runtime. It also means the downscale is the same box filter the rest of this
-    tool uses, on the un-quantised RGBA source, rather than a repeated filter
-    over already-quantised 565/4444 data.
-
-    The 33% is also what buys the port a per-console quality setting for free:
-    a memory-tight console can upload the chain starting at level 1 and get the
-    old 128px world out of the same 256px file, with no second pack (world.c).
+    Mips are made here rather than by C3D_TexGenerateMipmap because the world
+    streams sections in mid-drive, and building a chain on the GPU would add
+    display-transfer work to the very frames already paying for a section load.
+    It costs 33% more bytes, and downscales the un-quantised RGBA source rather
+    than 565/4444 data. It also lets a memory-tight console upload the chain
+    from level 1 and get a half-size texture out of the same file (world.c).
     """
     fmt, level0 = encode_texture(rgba, w, h, rgba8)
     blob = bytearray(level0)
@@ -841,22 +834,17 @@ def encode_texture_chain(rgba, w, h, rgba8=False):
 def merge_batches(batches, indices):
     """Collapse a batch list to one batch per (texture, flags) pair.
 
-    A track section is assembled from hundreds of prop instances, and each one
-    contributes its own sub-mesh per texture slot -- so a city block that uses
-    ninety textures still arrives as thirteen hundred draw calls, most of them a
-    dozen triangles wide. That is not a throughput problem, it is a hard limit:
-    every C3D_DrawElements() writes its own command words into citro3d's
-    command buffer, and at that count the buffer overruns inside a single frame
-    and the GPU never finishes it -- which on hardware and in Azahar alike looks
-    like the app freezing on the last frame it managed to present.
+    A track section is assembled from hundreds of prop instances, each with its
+    own sub-mesh per texture slot, so a city block of ninety textures arrives as
+    over a thousand draw calls a dozen triangles wide. That is a hard limit, not
+    just slow: every C3D_DrawElements() writes command words into citro3d's
+    command buffer, and enough of them overrun it within a frame and hang the
+    GPU.
 
-    So the index pool is reordered here, at pack time, into one run per
-    (texture, flags) pair, in first-appearance order. Nothing about the geometry
-    changes: the same triangles reference the same vertices, they are simply
-    grouped by what they are drawn with. Draw order within a texture is not
-    meaningful either -- the runtime alpha-tests cutouts rather than blending
-    them (see model3d.c's drawBatches), so it does not depend on the retail
-    file order that this destroys.
+    So the index pool is regrouped into one run per (texture, flags) pair, in
+    first-appearance order. The triangles and vertices are unchanged. Losing the
+    retail draw order within a texture is harmless, because the runtime
+    alpha-tests cutouts rather than blending them (model3d.c's drawBatches).
 
     Returns (batches, indices), both new lists.
     """
@@ -888,9 +876,8 @@ def pack_nfsc(tex_entries, tex_blob, batches, verts, indices, bbmin, bbmax, shad
     body = bytearray()
     for entry in tex_entries:
         # A 6th field is the packed TPK render state (texture_material()).
-        # World sections and cars carry one; the frontend rooms, the sky and
-        # the shadow do not yet, so they pass five and get material 0, which
-        # model3d.c reads as "no material data" and draws as before.
+        # Callers without one pass five and get material 0, which model3d.c
+        # reads as "no material data".
         th, w, h, fmt, off = entry[:5]
         mat = entry[5] if len(entry) > 5 else 0
         body += struct.pack("<IHHHHI", th, w, h, fmt, mat, off)
@@ -910,9 +897,8 @@ def pack_nfsc(tex_entries, tex_blob, batches, verts, indices, bbmin, bbmax, shad
 
     # 0x3c carries the LOD split, if the caller has one: the batch index the
     # near-LOD run starts at and the one the far-LOD run starts at. Both are
-    # biased by one so that an all-zero field keeps meaning "no LOD split" --
-    # which is every car, every room, the skydome, the shadow quad, and every
-    # world blob built before this field meant anything.
+    # biased by one so that an all-zero field means "no LOD split", as on every
+    # car, room, skydome and shadow quad.
     lod = 0
     if lod_split is not None:
         near_first, far_first = lod_split
@@ -940,27 +926,15 @@ def pack_nfsc(tex_entries, tex_blob, batches, verts, indices, bbmin, bbmax, shad
 #   +0x1c  f32     outer/fender line
 #   +0x20  f32     a second, wider lateral reference (widebody kits)
 #
-# Both lines are signed like the corner's y (left +, right -). The kit path
-# (carkit.c, TASKS.md #204) seats every rim's outer face on one of them, as
-# Render__13CarRenderInfo does; this file's own stock bake still centres the
-# wheel on the centre plane (part_placements()).
-#
-# Identified and checked three ways. The mirror invariants -- the front pair
-# and the rear pair differ only in the sign of y, and front x > rear x -- hold
-# for all 46 records. The radius and width agree with the car's own
-# FRONT_WHEEL_A mesh bounds (HUMMER ships a 0.284-wide wheel against a 0.285
-# table entry, TIBURON 0.318/0.217 against 0.307/0.210). And +0x1c tracks the
-# body part's own max |Y| to within a few mm on every car sampled, which is
-# what pins that field as the fender line.
+# Both lines are signed like the corner's y (left +, right -). Wheels and brakes
+# seat on the fender line, as Render__13CarRenderInfo does (part_placements()
+# here, place_wheels() in carkit.c).
 #
 # The anchor matters: the table belongs to the record it sits *inside*, 0xe0
-# past that record's own path string. Reading it at the superficially neater
-# -0x7b0 from the *next* record's path picks up the previous car's wheels and
-# is wrong by exactly one record -- yet it still satisfies the mirror
-# invariants for 45 of 46 cars, because every record is internally consistent.
-# Only PEUGOT, the first record and so the one with no predecessor to borrow
-# from, reads NaN under that anchor. The mesh-bounds check is what settled it:
-# +0xe0 matched the car's own wheel mesh 4/4, the shifted anchor did not.
+# past that record's own path string. Reading it at -0x7b0 from the *next*
+# record's path looks neater but gives the previous car's wheels, and still
+# passes a left/right symmetry check because every record is self-consistent.
+# The car's own FRONT_WHEEL_A mesh bounds are what confirm +0xe0.
 CAR_TYPE_INFO_BUN = os.path.join("GLOBAL", "GLOBALB.BUN")
 WHEEL_TABLE_REL = 0xe0
 WHEEL_RECORD_STRIDE = 0x30
@@ -975,15 +949,14 @@ WHEEL_CORNER_PARTS = {
     TRAFFIC_WHEEL_PARTS[0]: (0, 1, 2, 3),
     TRAFFIC_WHEEL_PARTS[1]: (0, 1, 2, 3),
 }
+# How part_placements() turns a mesh for the opposite side of the car.
 FLIP_MIRROR = "mirror"
 FLIP_TURN = "turn"
 
-# The stock exhaust tip, the EXHAUST slot's model 0. Render__13CarRenderInfo
-# draws it once per exhaust marker that FUN_00638190 found on model 0 of the
-# drawn slots, at R * marker (TASKS.md #204 slice 2; carkit.c's place_rear()
-# does the same for an assembled car). Placed by its own translation, which is
-# zero, the tip hung under the middle of every stock car (the COROLLA's 56 cm
-# pipe ran forward from the origin).
+# The stock exhaust tip, the EXHAUST slot's model 0. It is authored at the
+# origin, and Render__13CarRenderInfo draws it once per exhaust marker found on
+# model 0 of the drawn slots (FUN_00638190), at R * marker. carkit.c's
+# place_rear() does the same for an assembled car.
 STOCK_EXHAUST_PART = "_KIT00_EXHAUST_A"
 EXHAUST_MARKERS = (
     0xdf066a41,  # CENTRE_EXHAUST
@@ -1105,14 +1078,13 @@ def part_placements(suffix, part, wheels, depth, exhausts=()):
 
     Wheels and brakes are the exception: one mesh authored at the origin stands
     in for two or four corners, placed from the CarTypeInfo wheel table the way
-    Render__13CarRenderInfo places a stock wheel (TASKS.md #204 slice 3, and
-    carkit.c's place_wheels() for the same rule on an assembled car). The
-    wheel's outer face, its authored y = 0, sits on the corner's fender line
-    and the mesh runs inboard; a stock wheel is never scaled. The left corners
-    take it half a turn about z, which is a rotation and keeps a directional
-    spoke pattern's handedness. The brakes sit `depth` inboard of the
-    same line -- the wheel's MARKER_BRAKE depth, or half the authored 0.184
-    width without one -- and are mirrored, not turned, on the left.
+    Render__13CarRenderInfo places a stock wheel (carkit.c's place_wheels() does
+    the same on an assembled car). The wheel's outer face, its authored y = 0,
+    sits on the corner's fender line and the mesh runs inboard; a stock wheel is
+    never scaled. The left corners take it half a turn about z, a rotation, so
+    a directional spoke pattern keeps its handedness. The brakes sit `depth`
+    inboard of the same line (see brake_depth) and are mirrored, not turned, on
+    the left.
 
     The exhaust tip goes on every one of `exhausts` (exhaust_markers): its
     own translation, turned with it, then the marker's.
@@ -1130,25 +1102,12 @@ def part_placements(suffix, part, wheels, depth, exhausts=()):
     if not wheels:
         return []
 
-    # Which side it is authored for is settled by the normals, not by the sign
-    # of its vertices, and the two disagree here: a wheel's y runs 0 -> +0.18
-    # (FOCUS) but every normal on it points -Y (mean -0.68 on the FOCUS, -0.65
-    # on the COROLLA, -0.59 on the 240SX; the front brake matches at -0.49 /
-    # -0.44 / -0.52). Only the wheel's outboard half is modelled -- it is an
-    # open half-shell, which is why no normal on it is positive -- so the
-    # modelled face is the -Y one and the mesh runs inboard from there. -Y is
-    # the car's right: DOOR_RIGHT / RIGHT_SIDE_MIRROR ship at negative y with
-    # negative normals on all three cars, against the +y / +normal left pair.
-    #
-    # So the authored corner is the *right* one, and it is the left corners
-    # (cy > 0) that need flipping. This was inverted, which turned all four
-    # wheels and all four brakes inside out: what you saw was the open back of
-    # the half-shell -- the inside of the tyre and the reverse of the spoke
-    # disc -- reading as a dark, detail-free blob on every car (#126).
-    #
-    # Until #204 slice 3 the mesh was centred on the corner's centre plane y
-    # and mirrored. Retail seats it on the fender line instead, ~3 cm further
-    # out on the TIBURON, and turns the left wheels rather than mirroring them.
+    # The mesh is authored for the *right* side, so it is the left corners
+    # (cy > 0) that need flipping. Go by the normals, not the sign of the
+    # vertices: a wheel's y runs 0 -> +0.18, but its normals point to -Y, the
+    # car's right. Only the outboard half is modelled, an open half-shell, so
+    # flipping the wrong side shows the inside of the tyre and the back of the
+    # spokes.
     out = []
     for i in corners:
         cx, cy, cz = wheels[i]["pos"]
@@ -1164,33 +1123,17 @@ def part_placements(suffix, part, wheels, depth, exhausts=()):
 
 
 def build(car_dir, exe_path, maxdim, verbose):
+    """Pack one CARS/<CAR> folder. Returns (.nfsc bytes, stats dict)."""
     data = open(os.path.join(car_dir, "GEOMETRY.BIN"), "rb").read()
     parts = parse_geometry(data)
     car = os.path.basename(os.path.normpath(car_dir)).upper()
 
     # Parts are selected by the record's name *hash*, not by its name. The name
-    # field is cut at PART_NAME_MAX, and on a car whose name is long enough the
-    # cut lands before the part of the name that distinguishes it: all of
-    # IMPREZAWRX_KIT00_HEADLIGHT_LEFT_A, _LEFT_B, _LEFT_C, _RIGHT_A, _RIGHT_B
-    # and _RIGHT_C are stored as "IMPREZAWRX_KIT00_HEADLIGHT_". Matching that
-    # cut name first-wins handed the LEFT part to the RIGHT lookup as well, so
-    # the car was packed with its left headlight twice and no right one -- a
-    # black hole where the right headlight should be, since the slot its
-    # subsets name (HEADLIGHT_RIGHT, 0xa532fc46) was then never requested and
-    # never resolved. The same alias hit the right door panel and door sill.
-    # Reported on the Lancer Evolution and the Impreza WRX (TASKS.md #273).
-    #
-    # The hash at PART_RECORD_HASH_OFF is over the *untruncated* name, so it is
-    # exact and immune to the cut -- the same reason textures_by_name() hashes
-    # rather than compares. Checked over every car in PC Files/CARS: 1593
-    # suffix lookups, the hash finds a part everywhere the name did (no
-    # regression) and differs on exactly 9, each one a mirrored RIGHT part the
-    # cut was aliasing to its LEFT twin -- IMPREZAWRX and LANCEREVO8 (headlight,
-    # door panel, door sill), MUSTANGGT, NAVIGATOR and PEUGOT106 (door panel).
-    #
-    # Picking "_A" out of a LOD run needs no ordering rule any more either: the
-    # suffix names the LOD outright, so MUSTANGGT's three front wheels, all
-    # stored as "MUSTANGGT_KIT00_FRONT_WHEEL", are told apart by hash too.
+    # field is cut at PART_NAME_MAX, which on a long car name lands before the
+    # part that tells its models apart: IMPREZAWRX_KIT00_HEADLIGHT_LEFT_A and
+    # _RIGHT_A, and all their LODs, are stored as "IMPREZAWRX_KIT00_HEADLIGHT_".
+    # Matching on that packs the left headlight twice and no right one. The hash
+    # is over the uncut name, so it is exact.
     by_hash = {}
     for p in parts:
         by_hash.setdefault(p["hash"], p)
@@ -1199,6 +1142,7 @@ def build(car_dir, exe_path, maxdim, verbose):
                and b_string_hash(car + "_KIT00_BODY_A") not in by_hash)
     lods = dict(TRAFFIC_PARTS) if traffic else {}
     selected = []
+    # Pick the stock (or traffic) parts this car actually has.
     for suffix in ([s for s, _ in TRAFFIC_PARTS] if traffic else STOCK_SUFFIXES):
         part = by_hash.get(b_string_hash(car + suffix))
         if part is not None:
@@ -1208,6 +1152,7 @@ def build(car_dir, exe_path, maxdim, verbose):
     if not selected:
         raise SystemExit("no stock parts found for %s" % car)
 
+    # Textures: a traffic car's come from the shared CARS/TEXTURES.BIN.
     textures = load_textures(os.path.join(car_dir, "TEXTURES.BIN"), exe_path)
     if traffic:
         textures = load_textures(os.path.join(os.path.dirname(os.path.normpath(car_dir)),
@@ -1236,6 +1181,7 @@ def build(car_dir, exe_path, maxdim, verbose):
     batch_mats = []
     wheel_pivots = {}
 
+    # Emit every placement of every part into the shared vertex/index pools.
     for suffix, part in selected:
         pv, pi, psubs = read_mesh(data, part)
         pmats = subset_materials(data, part) if traffic else [0] * len(psubs)
@@ -1314,6 +1260,7 @@ def build(car_dir, exe_path, maxdim, verbose):
             tex_index[h] = len(tex_order)
             tex_order.append(h)
 
+    # Encode the textures in batch order.
     tex_entries, tex_blob = [], bytearray()
     fmt_name = {FMT_RGB565: "RGB565", FMT_RGBA4: "RGBA4444", FMT_SKIN: "SKIN"}
     for th in tex_order:
@@ -1367,22 +1314,15 @@ def main():
     ap.add_argument("car_dir", help="PC Files/CARS/<CAR>")
     ap.add_argument("out", help="output .nfsc path")
     ap.add_argument("--exe", default=None, help="path to SPEED2.EXE (for HUFF textures)")
-    # 512 is the retail source resolution for a car's skin, so this default
-    # means "do not downscale the player's car at all". Measured: TIBURON is
-    # 0.60 MB at 128, 1.00 MB at 256 and 2.50 MB at 512. The car is a single
-    # always-resident object held *outside* the world pager's budget (which is
-    # linearGot/3, ~32 MB), in the other two thirds alongside the frontend
-    # packs and the video decoder, so 2.5 MB there is not a meaningful cost --
-    # and unlike world art the car is permanently a few metres from the camera,
-    # which is exactly where the extra texels are visible.
-    #
-    # This is not a free lever for *every* car at once: a race grid of eight
-    # would be ~20 MB. If opponent/traffic cars ever load real models, they
-    # want a lower cap of their own rather than a lower cap here.
+    # 512 is the retail size of a car's skin, so the default does not downscale
+    # the car at all. A 512 car is about 2.5 MB (1 MB at 256), held outside the
+    # world pager's budget, and it is always a few metres from the camera where
+    # the texels show. Many cars at once want a lower cap of their own.
     ap.add_argument("--max-texture", type=int, default=512)
     ap.add_argument("-v", "--verbose", action="store_true")
     args = ap.parse_args()
 
+    # Without --exe, look for SPEED2.EXE in the car folder and its parents.
     exe = args.exe
     if exe is None:
         d = os.path.abspath(args.car_dir)

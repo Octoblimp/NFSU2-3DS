@@ -96,13 +96,8 @@ def walk_chunks(data, start, end):
 def expand_p8(indices, palette):
     """A P8 texture's index bytes -> BGRA bytes, through its 256-entry CLUT.
 
-    Returned as BGRA rather than as (indices, palette) so that every caller's
-    existing raw-BGRA path decodes a palettized texture with no change: the
-    container's own bytes are untouched, the expansion happens here. Palette
-    entries are BGRA in the same order decode_bgra() expects -- confirmed on
-    RDP_ROADSTRIP_COBBLEROA, whose crosswalk stripes come out yellow only in
-    that order.
-    """
+    Expanded here so that callers can treat a palettized texture as raw BGRA.
+    Palette entries are BGRA, the order decode_bgra() expects."""
     n = len(palette) // 4
     out = bytearray(len(indices) * 4)
     for j, v in enumerate(indices):
@@ -113,8 +108,9 @@ def expand_p8(indices, palette):
 
 
 def parse_container(data, container_off, container_size):
-    """Parse one 0xb3300000 container, returning a dict with the resolved
-    texture list (name, hash, width, height, fourcc, pixel bytes)."""
+    """Parses one 0xb3300000 container: {"name", "textures"}, each texture a dict
+    of its name, hash, size, fourcc, pixel bytes and render state. Textures in a
+    format this cannot read are left out."""
     end = container_off + 8 + container_size
     name_off = None
     info_records_off = None
@@ -136,34 +132,15 @@ def parse_container(data, container_off, container_size):
         elif tag == PIXEL_TAG:
             for itag, ioff, isize in walk_chunks(data, poff, poff + psize):
                 if itag == PIXEL_LEAF_TAG:
-                    # The leaf payload starts with a run of 0x11 filler bytes
-                    # that re-aligns the DXT block grid (the 8-byte chunk header
-                    # leaves the payload at 8 mod 16). Info-record pixel offsets
-                    # are relative to the position AFTER that filler -- 120 bytes
-                    # in every leaf in the shipped game. Skipping it is what
-                    # makes DXT3 decode correctly; without it the block grid is
-                    # 8 bytes off and images come out coherent but horizontally
-                    # wrapped.
+                    # The leaf payload starts with a run of 0x11 filler bytes that
+                    # aligns the pixel data to 16 bytes, and the records' pixel
+                    # offsets count from after it. Get this wrong and the DXT block
+                    # grid is off: images come out wrapped sideways or as static.
                     #
-                    # The run length alone cannot be trusted to find the end of
-                    # it, for exactly the reason TASKS.md #139 documents for the
-                    # geometry leaves: a *real* leading pixel byte of 0x11 is
-                    # indistinguishable from one more filler byte, so the scan
-                    # walks straight past it. One leaf in the game does this --
-                    # Global\InGameTextures.tpk in GLOBAL/InGameCommon.bun,
-                    # whose first three pixel bytes are 11 11 11 -- and the
-                    # 3-byte overrun shifted its whole block grid, which is what
-                    # rendered SFX_SMOKE_B_CS, SFX_NEONBARB, SFX_LIGHT_BEAMB and
-                    # OBJ_TRACKBARRIERB_NEON_ as coloured scanline static in the
-                    # world (TASKS.md #148).
-                    #
-                    # The filler exists to align, so the position after it is
-                    # 16-byte aligned -- true of 1420 of the game's 1421 pixel
-                    # leaves, the exception being the one the scan gets wrong.
-                    # Backing the run off to the last aligned position inside it
-                    # can therefore only ever shorten an overrun: a leaf whose
-                    # genuine filler already ends aligned is left exactly as it
-                    # was.
+                    # A real leading pixel byte of 0x11 looks like more filler, as in
+                    # Global\InGameTextures.tpk (GLOBAL/InGameCommon.bun), so the run
+                    # is backed off to the last aligned position inside it. That can
+                    # only shorten an overrun: genuine filler already ends aligned.
                     pad = 0
                     while pad < isize and data[ioff + pad] == 0x11:
                         pad += 1
@@ -188,30 +165,22 @@ def parse_container(data, container_off, container_size):
         return {"name": container_name, "textures": []}
 
     entries = []
+    # One dict per texture out of its info record, plus its format record.
     for i in range(n_records):
         roff = info_records_off + i * INFO_RECORD_SIZE
         tex_name = data[roff + 0xC:roff + 0x24].split(b"\x00")[0].decode("ascii", "replace")
         tex_hash = u32(data, roff + 0x24)
         has_primary = u32(data, roff + 0x38) != 0
         pixel_off_in_leaf = u32(data, roff + 0x30)
-        # Palette byte size: 0x400 (256 BGRA entries) on every P8 record and 0
-        # on every DXT/raw one, over all 1032 records of L4RA's Y0 library and
-        # all 396 textures in PC Files/GLOBAL/. This is what says a record is
-        # palettized independently of the format code, and what gives each
-        # CLUT its length for the offset walk below.
+        # Palette byte size: 0x400 (256 BGRA entries) on every P8 record, 0 on
+        # every other.
         palette_size = u32(data, roff + 0x3C)
         width = u16(data, roff + 0x44)
         height = u16(data, roff + 0x46)
-        # The material bytes. NFSU2's TextureInfo carries its render state in
-        # the record right after the dimensions, and nothing in this port read
-        # them before -- which is why every world surface drew with one blend
-        # state and the neon barriers came out as opaque black squares with a
-        # red chevron on them instead of glowing (see docs/formats/texture-tpk.md).
+        # The render state, stored right after the dimensions (see
+        # docs/formats/texture-tpk.md):
         #
-        # Derived by correlating all 22 records of the sections around the
-        # reference capture against what each texture visibly is:
-        #
-        #   0x48 shiftWidth   log2(width)  -- 07 on every 128px, 08 on every 256px
+        #   0x48 shiftWidth   log2(width)
         #   0x49 shiftHeight  log2(height)
         #   0x4A imageCompressionType  0x22 = DXT1, 0x24 = DXT3 (agrees with fourcc)
         #   0x4E numMipMapLevels (3..6)
@@ -219,24 +188,12 @@ def parse_container(data, container_off, container_size):
         #   0x51 renderingOrder  0 opaque; 1 blended; 5/7 on every glow
         #   0x54 applyAlphaSorting  1 on the transparent ones
         #   0x55 alphaUsageType   0 none, 1 punchthrough/cutout, 2 real alpha
-        #   0x56 alphaBlendType   0 opaque, 1 normal blend, 2 ADDITIVE
+        #   0x56 alphaBlendType   0 opaque, 1 normal blend, 2 ADDITIVE (neon, glows)
         #   0x57 writeDepth
         #
-        # Checked across all 396 distinct textures in PC Files/GLOBAL/: the
-        # (alphaUsageType, alphaBlendType) pairs are (2,1) x214 blended, (2,2)
-        # x128 additive, (0,0) x37 opaque and (1,0) x13 cutout, plus exactly
-        # four HUD/2D outliers -- GETAWAY_DISTANCE_BAR, RADIALMASKBW, TACH_NOS
-        # and SFX_FLARE_STREAK_A -- which are the only records with an
-        # alphaBlendType outside 0..2 or a writeDepth that disagrees with it.
-        # So writeDepth is carried as its own field rather than derived, and a
-        # blend type this port has not seen is treated as a normal blend rather
-        # than guessed at.
-        #
-        # alphaBlendType 2 covers OBJ_TRACKBARRIERB_NEON_, SFX_NEONBARA/B,
-        # SFX_LIGHT_BEAMA/B, NEONBLUR and every DECAL_ICON_*GLOW -- the neon
-        # and glow sprites. Type 1 covers OBJ_TRACKBARRIERB_B_BC,
-        # SFX_SMOKE_A/B_CS and SS_NOS_GLOW. Type 0 covers the opaque art such
-        # as OBJ_TRACKBARRIERB_BC.
+        # writeDepth mostly follows from the blend type, but a few HUD textures
+        # (GETAWAY_DISTANCE_BAR, RADIALMASKBW, TACH_NOS, SFX_FLARE_STREAK_A) break
+        # the pattern, so it is carried as its own field.
         rendering_order = data[roff + 0x51]
         alpha_sorting = data[roff + 0x54]
         alpha_usage = data[roff + 0x55]
@@ -244,9 +201,9 @@ def parse_container(data, container_off, container_size):
         write_depth = data[roff + 0x57]
         mip_levels = data[roff + 0x4E]
         tilable_uv = data[roff + 0x4F]
-        # The UV scroll (TASKS.md #269): the fields eDataRender::Render
-        # (Speed.elf 0x8031164C..0x803117D4) reads off this same record and
-        # hands to TextureInfo::GetScroll (0x800CFDAC) for a texture matrix.
+        # The UV scroll: the fields eDataRender::Render (Speed.elf 0x8031164C..
+        # 0x803117D4) reads off this same record and hands to
+        # TextureInfo::GetScroll (0x800CFDAC) for a texture matrix.
         #
         #   0x52 scrollType      0 none, 1 smooth, 2 stepped, 3 a fixed offset
         #   0x58 scrollTimeStep  s16, x 1/256 s: how long a stepped scroll holds
@@ -256,9 +213,8 @@ def parse_container(data, container_off, container_size):
         #   0x5E offsetS         s16, x 1/1024: type 3's fixed offset, negated
         #   0x60 offsetT         s16
         #
-        # 23 textures across the PC data set a type. OBJ_TRACKBARRIERB_NEON_,
-        # the race barriers' red chevrons, is type 2: S jumps by -0.3125 every
-        # 76/256 s, which is what makes them run along the barrier.
+        # OBJ_TRACKBARRIERB_NEON_, the race barriers' red chevrons, is type 2: S
+        # jumps by -0.3125 every 76/256 s, which makes them run along the barrier.
         scroll_type = data[roff + 0x52]
         scroll = struct.unpack_from("<5h", data, roff + 0x58)
         fourcc = b"DXT1"
@@ -271,49 +227,21 @@ def parse_container(data, container_off, container_size):
             if candidate in (b"DXT1", b"DXT3"):
                 fourcc = candidate
             elif code == 0x15:
-                # D3DFMT_A8R8G8B8 (21): raw, uncompressed BGRA8888 pixel data,
-                # not DXT-block-encoded -- matches 3DS Files/source/texpack.c's
-                # TEXFMT_RAW_BGRA8888 handling. Confirmed via PC_LOAD: its
-                # format record has no ASCII fourcc, only this numeric D3DFMT
-                # code, and decoding its pixel data as raw BGRA8888 (instead
-                # of the wrong DXT1 fallback) reproduces the real boot-screen
-                # background art matching example_load.webp exactly.
+                # D3DFMT_A8R8G8B8 (21): raw BGRA8888 pixels, no DXT blocks, as
+                # 3DS Files/source/texpack.c's TEXFMT_RAW_BGRA8888. These records
+                # have this numeric D3DFMT code instead of an ASCII fourcc.
                 fourcc = b"RAWB"
             elif code == 0x29 and palette_size:
-                # D3DFMT_P8 (41): 8-bit palettized. The CLUTs are NOT stored
-                # per texture next to its pixels -- they are packed together at
-                # the very START of the 0x33320002 pixel leaf, before the first
-                # texture's data, one per palettized record in record order.
-                #
-                # That is why the palette was never found: nothing in the info
-                # record points at it, and a P8 texture's own byte run is
-                # exactly its index mip chain with nothing appended (in Y0,
-                # RDP_LANEA_YS_AA_KT at 64x512 with 4 mips occupies precisely
-                # 32768+8192+2048+512 = 43520 bytes, the full gap to the next
-                # texture). Locating them by elimination: after laying every
-                # one of Y0's 1032 textures down at its recorded offset for its
-                # computed run length, the only unclaimed region in the leaf is
-                # the first 21504 bytes -- exactly 21 x 1024, against exactly 21
-                # P8 records, each of which declares palette_size 0x400.
-                #
-                # Verified by decoding: pairing the k-th P8 record with the k-th
-                # 1024-byte CLUT renders all 21 as coherent road art (asphalt
-                # with dashed white and solid yellow lane lines, yellow crosswalk
-                # stripes, cobbles, parking bays, gravel shoulders, sidewalk
-                # paving). Any other pairing renders noise.
-                #
-                # Record order and pixel-offset order are the same for all 21
-                # here, so this evidence cannot separate them; record order is
-                # used because that is the order everything else in the record
-                # arrays is keyed by.
+                # D3DFMT_P8 (41): 8-bit palettized. Nothing in the info record
+                # points at the palette: the CLUTs are packed together at the very
+                # start of the pixel leaf, before the first texture's data, one per
+                # palettized record in record order. The offsets are worked out
+                # after this loop.
                 palettized = True
                 fourcc = b"RAWB"
             elif code != 0 and candidate != b"DXT1":
-                # No ASCII DXT fourcc, not raw BGRA8888 (0x15) and not P8 with
-                # a declared CLUT. Skip rather than mis-decode as DXT1: a blind
-                # DXT1 fallback is what used to give the main menu its
-                # RGB-static/"interlaced" look, because the block math reads a
-                # different number of bytes than the real format occupies.
+                # Some other format. Skip it rather than mis-decode it as DXT1,
+                # which turns it into RGB static.
                 unsupported = True
         entries.append(dict(index=i, name=tex_name, hash=tex_hash,
                              has_primary=has_primary, poff=pixel_off_in_leaf,
@@ -329,19 +257,10 @@ def parse_container(data, container_off, container_size):
                              tilable_uv=tilable_uv,
                              scroll_type=scroll_type, scroll=scroll))
 
-    # Recover each texture's byte run length: sort by pixel offset and take
-    # the gap to the next texture (the format has no explicit size field).
-    # Unsupported-format entries (no real CLUT available) are excluded here,
-    # not just filtered from the output below -- matching texpack.c's `continue`,
-    # which skips them before they ever enter its equivalent sorted array. This
-    # keeps neighbor gap-length recovery identical between the two implementations.
-    # Walk the packed CLUT block at the head of the leaf: the k-th palettized
-    # record's palette starts where the previous one ended. If the block does
-    # not fit in front of the first texture's pixels then this container does
-    # not lay its palettes out the way Y0 does, and guessing would fabricate
-    # colour -- so drop back to skipping those records rather than inventing a
-    # palette, which is the rule this parser already applies to formats it
-    # cannot read.
+    # Give each palettized record its CLUT: the k-th one's starts where the
+    # previous one ended. If the block does not fit in front of the first
+    # texture's pixels, this container lays its palettes out some other way, so
+    # skip those records rather than make up colours.
     pal_cursor = 0
     for e in entries:
         if e["palettized"]:
@@ -357,6 +276,9 @@ def parse_container(data, container_off, container_size):
                     e["palettized"] = False
                     e["unsupported"] = True
 
+    # The format has no explicit size field: a texture's byte run is the gap to
+    # the next pixel offset. Unsupported records are left out of the sort, as
+    # texpack.c does, so both recover the same lengths.
     active = [e for e in entries if e["has_primary"] and not e["unsupported"]]
     active.sort(key=lambda e: e["poff"])
     for idx, e in enumerate(active):
@@ -399,15 +321,6 @@ def parse_container(data, container_off, container_size):
     return {"name": container_name, "textures": textures}
 
 
-# NOTE (resolved): this file used to carry a fix_u2_loading_bg_wrap() hack that
-# circularly shifted U2_LOADING_BG (hash 0x70eb2ccb) left by 85px, with a comment
-# admitting "the true root cause (why 85, specifically) is unconfirmed". The root
-# cause is now known and fixed properly in parse_container(): pixel offsets are
-# relative to the pixel leaf AFTER its leading 0x11 alignment filler, and reading
-# from the unaligned payload start rolled every texture in the pack. With the
-# filler skipped, U2_LOADING_BG decodes with no wrap at all, so the hack has been
-# removed rather than kept -- applying it now would corrupt a correct image.
-
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__,
@@ -439,7 +352,7 @@ def main():
         os.makedirs(cdir, exist_ok=True)
         for t in parsed["textures"]:
             if t["width"] == 0 or t["height"] == 0 or not t["pixel_data"]:
-                continue
+                continue  # a record with no pixels of its own
             base = f"{t['name'] or hex(t['hash'])}_{t['fourcc'].decode()}_{t['width']}x{t['height']}"
             try:
                 if t["fourcc"] == b"RAWB":

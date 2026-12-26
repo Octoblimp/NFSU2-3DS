@@ -1,4 +1,4 @@
-// The PC's display settings and their per-profile file (TASKS.md #326). See
+// The PC's display settings: caps, presets and the per-profile file. See
 // display.h.
 #include "display.h"
 
@@ -11,12 +11,10 @@
 
 DisplaySettings g_display;
 
-// The registry's value names, FUN_005BEA20 / FUN_005BEEA0, in the block's
-// order. g_PerformanceLevel is not in the block but is saved in the same key,
-// between g_RacingResolution and g_VSyncOn; the file keeps the PC's order.
-// NotFirstTime is a value of its own that FUN_005B76F0 reads and sets to 1
-// on every start (0x5B789E), so it is not written here: a file that exists is
-// a profile that has run.
+// The names the settings are saved under: the PC's registry value names
+// (FUN_005BEA20 / FUN_005BEEA0), in the PC's order. g_PerformanceLevel is not in
+// the block but is saved among its values. NotFirstTime is left out: a file that
+// exists is a profile that has run.
 typedef struct {
 	const char* name;
 	int index; // u32 index in the block, or -1 for g_PerformanceLevel
@@ -55,48 +53,43 @@ static const DisplayKey kKeys[] = {
 };
 #define KEY_COUNT ((int)(sizeof(kKeys) / sizeof(kKeys[0])))
 
-// PORT: the stereo settings' names.
+// PORT: the names of the stereo settings, which the PC does not have.
 #define KEY_STEREO "Stereo3D"
 #define KEY_STEREO_DEPTH "Stereo3DDepth"
 #define KEY_STEREO_FOCUS "Stereo3DFocus"
 #define KEY_STEREO_HUD "Stereo3DHud"
 #define KEY_STEREO_STYLE "Stereo3DStyle"
 
-// The caps, FUN_005BE200's table at 0x8764D0, one per value from envmap to
-// texFilter. The PC fills it from what the card can do; here a value's cap is
-// the highest level whose effect this port draws, so a row for an effect that
-// is not ported yet stays hidden as the PC hides a row its card cannot do,
-// and the cap rises when the effect lands. Above the cap a value is clamped,
-// as FUN_005BE690 clamps it.
+// The highest level of each setting this port draws, one per value from envmap to
+// texFilter. The PC fills the same table (0x8764D0, FUN_005BE200) from what the
+// graphics card can do. 0 hides the setting's menu row; anything above the cap is
+// clamped to it.
 static const u32 kCaps[DISPLAY_CAPPED] = {
 	3, // +0x08 envmap: envmap.c's schedules for levels 1, 2 and 3
 	1, // +0x0C envUpdate: 1 the scenery in the faces (FUN_005d6ad0), 0 none
 	2, // +0x10 shadow: 1 the grid shadow, 2 the hull shadow under it too (carshadow_draw_hull)
 	1, // +0x14 headlight
 	0, // +0x18 carLighting: 0 on every PC card too
-	1, // +0x1C carDamage: on the PC 0 on every card, read by nothing but the
-	   //       clamp; here the Gameplay page's Car Damage row (#324), whose
-	   //       cracked windows are ported (cardamage.c). No Customize row.
-	1, // +0x20 crowd: the NIS people (crowd.c) and the race-start scene (#326)
+	1, // +0x1C carDamage: 0 on every PC card; here the Gameplay page's Car Damage
+	   //       row, whose cracked windows are ported (cardamage.c)
+	1, // +0x20 crowd: the NIS people (crowd.c) and the race-start scene
 	3, // +0x24 roadRefl: 1 the world, 2 the cars too, 3 blurred (reflection_blur)
 	1, // +0x28 fog
-	1, // +0x2C motionBlur: smear.c, the GameCube's eMotionBlurEffect (#399)
-	1, // +0x30 lightStreaks: the flare pass's fading buffer, trails.c (#326)
+	1, // +0x2C motionBlur: smear.c, the GameCube's eMotionBlurEffect
+	1, // +0x30 lightStreaks: the flare pass's fading buffer, trails.c
 	1, // +0x34 lightGlow: the flares
-	1, // +0x38 animTex: the world's texture animations (model3d.c, #326)
+	1, // +0x38 animTex: the world's texture animations (model3d.c)
 	1, // +0x3C particles: afx.c
-	1, // +0x40 dof: an NIS camera's depth of field, trails.c (#326)
+	1, // +0x40 dof: an NIS camera's depth of field, trails.c
 	2, // +0x44 worldLod: FUN_005BE1C0 reads 3 as 2
 	1, // +0x48 carLod
-	1, // +0x4C overBright: the frame's glow into the light trail buffer, trails.c (#326)
-	1, // +0x50 bleach: the visual treatment's grade, bleach.c (#326)
+	1, // +0x4C overBright: the frame's glow into the light trail buffer, trails.c
+	1, // +0x50 bleach: the visual treatment's grade, bleach.c
 	1, // +0x54 tinting: never clamped (FUN_005BE690 skips it); the cap gates the row
-	0, // +0x58 fsaa: CUT (#473, the user 2026-11-09: "Cut FSAA, leave light trails.
-	   //       FSAA does a lot of damage to FPS."). Its 2x supersample cost the 3D's
-	   //       fill twice over and 1.5 MB of VRAM. The code is gone and so is the
-	   //       row; the value stays in the block (the PC's save layout), clamped 0.
+	0, // +0x58 fsaa: not supported. A 2x supersample doubles the 3D's fill cost and
+	   //       takes 1.5 MB of VRAM. The value stays for the PC's block layout.
 	1, // +0x5C horizonFog: hfog.c
-	1, // +0x60 rain: the Rain Splatter lens drops, rain.c (#406)
+	1, // +0x60 rain: the Rain Splatter lens drops, rain.c
 	1, // +0x64 the unnamed value
 	1, // +0x68 texFilter: the PICA200 has point and bilinear, no anisotropic
 };
@@ -139,7 +132,8 @@ void display_default_stereo(DisplaySettings* d) {
 	d->stereoStyle = DISPLAY_STEREO_INTO;
 }
 
-// FUN_005BE870, from g_PerformanceLevel.
+// Sets every value from the Level of Detail, unclamped: each step up turns on
+// more (retail FUN_005BE870).
 static void preset(DisplaySettings* d) {
 	DisplayBlock* b = &d->b;
 	const u32 L = d->performanceLevel;
@@ -217,8 +211,7 @@ void display_clamp(DisplaySettings* d) {
 		d->stereoStyle = DISPLAY_STEREO_POP;
 }
 
-// FUN_005BE9F0. Its ATI branch (vendor 0x1002 with FUN_005BF5A0 set turns
-// FSAA off) is for a card the 3DS is not.
+// PORT: retail (FUN_005BE9F0) also turns FSAA off on some ATI cards; left out.
 void display_apply_level(DisplaySettings* d) {
 	preset(d);
 	display_clamp(d);
@@ -230,10 +223,12 @@ void display_first_run(DisplaySettings* d) {
 	display_apply_level(d);
 }
 
+// The settings file's name for a save: "<savePath>.display<ext>".
 static void path(char* out, int outSize, const char* savePath, const char* ext) {
 	snprintf(out, outSize, "%s.display%s", savePath, ext);
 }
 
+// Sets the value saved under `name`; false when no setting has that name.
 static bool setByName(DisplaySettings* d, const char* name, u32 v) {
 	for (int k = 0; k < KEY_COUNT; k++) {
 		if (strcmp(kKeys[k].name, name) != 0)
@@ -265,6 +260,7 @@ bool display_load(DisplaySettings* d, const char* savePath) {
 		return false;
 	}
 	char line[128];
+	// "name=value" lines; # and ; start comments.
 	int read = 0, unknown = 0;
 	while (fgets(line, sizeof(line), f)) {
 		char* s = line;
@@ -286,9 +282,9 @@ bool display_load(DisplaySettings* d, const char* savePath) {
 			unknown++;
 	}
 	fclose(f);
-	// FUN_005CED60: a block of another version or size is not the PC's, and
-	// the game would not have read it; the defaults and the first-run pick
-	// stand in.
+	// A block of another version or size is not the PC's, so the defaults and the
+	// first-run pick stand in, as on the PC (FUN_005CED60). The stereo settings
+	// are not part of the block and are kept.
 	if (d->b.version != 1 || d->b.size != sizeof(DisplayBlock)) {
 		dlogf("display: %s has VERSION %lu SIZE %lu -- first-run pick", p,
 			(unsigned long)d->b.version, (unsigned long)d->b.size);

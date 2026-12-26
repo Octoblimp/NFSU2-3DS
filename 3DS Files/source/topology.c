@@ -1,6 +1,6 @@
-// The retail collision world. See topology.h for why, and
-// tools/topo_pack.py for the format this reads and where every field of it
-// came from.
+// The retail collision world: loads WORLD.NFST and answers ground and wall
+// queries from it. See topology.h for why, and tools/topo_pack.py for the format
+// this reads and where every field of it came from.
 #include "topology.h"
 #include "lz4dec.h"
 
@@ -14,6 +14,7 @@
 #define TOPO_FILE     "WORLD.NFST"
 #define TOPO_MAGIC    0x5453464e   // 'NFST' little-endian
 #define TOPO_VERSION  3            // 3 added the trees, 2 the groups; 1 and 2 still load
+// Record sizes in the file, in bytes.
 #define TOPO_HDR      0x40
 #define TOPO_POLY     32
 #define TOPO_GROUP    32           // one of retail's topology-group records
@@ -42,7 +43,7 @@
 // decides when to stop looking for something better.
 #define STACK_WINDOW  4.0f
 
-// TopologyCoordinate's numbers (TASKS.md #238).
+// TopologyCoordinate's constants, with where retail keeps them.
 #define ELEV_RADIUS      9.0f       // NewGetElevation's SetSectionPosition, 0x8033611c
 #define INTEREST_RADIUS  0.0f       // SetInterestBBox's, 0x8033607c
 #define NO_BEST_Z        -99999.0f  // NewGetElevation's starting best, 0x80336148
@@ -57,13 +58,15 @@
 #define Q_XY   0.125f          // the s16s are eighths of a metre
 #define Q_Z    0.00390625f     // and 256ths, relative to zbase
 
+// One collision polygon, exactly as the file stores it. A triangle leaves the
+// fourth vertex as a copy of the third.
 typedef struct {
 	s16 x[4];
 	s16 y[4];
 	s16 z[4];
 	s16 zbase;
-	u8  kind;
-	s8  terrain;
+	u8  kind;       // TK_* bits
+	s8  terrain;    // retail's terrain type; 1 is road
 	u8  group;      // topology group; 0 is "always there", see topo_set_groups()
 	u8  bbsel;      // four 2-bit vertex selectors for the XY bounding box
 	u8  rflags;     // retail's own flags byte, kept verbatim
@@ -94,17 +97,17 @@ _Static_assert(sizeof(TopoPoly) == TOPO_POLY, "TopoPoly is the file's record");
 _Static_assert(sizeof(TopoTree) == TOPO_TREE, "TopoTree is the file's record");
 _Static_assert(sizeof(TopoOutline) == TOPO_OUTLINE, "TopoOutline is the file's record");
 
-// TopologyCoordinate, the parts of it the queries use. The first four are its
-// VisibleSectionCoordinate (+0xc): where it last looked, the outline that was
-// in, and how far it can move before it has to look again.
+// One TopologyCoordinate, the parts of it the queries use. The first three
+// fields are its VisibleSectionCoordinate (+0xc): where it last looked, the
+// outline that was in, and how far it can move before it has to look again.
 typedef struct {
 	float at[2];
 	int   outline;        // into Topology.outlines, -1 none
 	float dist;
 	int   tree;           // into Topology.trees, -1 not connected
-	u32   cache[CACHE_MAX];
+	u32   cache[CACHE_MAX];   // recent polygons, most recent first
 	int   cacheN;
-	bool  logSwitches;
+	bool  logSwitches;    // report section changes (the player's car only)
 	int   logged;         // switches logged since the last clear
 } TopoCoord;
 
@@ -113,14 +116,15 @@ typedef struct {
 #define SWITCH_LOG_MAX  200
 
 struct Topology {
-	u8*   blob;
-	size_t bytes;
+	u8*   blob;        // polys, cells and entries, back to back (linear heap)
+	size_t bytes;      // total resident size
 
 	const TopoPoly* polys;
 	const u32*      cells;     // two u32 per cell: first entry, count
 	const u32*      entries;   // polygon indices
 	u32 polyCount, cellCount, entryCount;
 
+	// The merged grid: one for the whole world, the fallback for the trees.
 	float ox, oy, cellSize, invCell;
 	int   gw, gh;
 	float bbmin[3], bbmax[3];
@@ -132,17 +136,17 @@ struct Topology {
 	u8* stamp;
 	u8  gen;
 
-	// Retail's topology-group table, TopologyManager+0x82c, as topo_pack.py
+	// Retail's topology-group table (TopologyManager+0x82c), as topo_pack.py
 	// copied it: per record a u32 bStringHash of the name at +0, the name
-	// itself at +9. groupOn[] is the record's byte +8, the one thing the
-	// queries read; a polygon index is a u8, so 256 covers every one.
+	// itself at +9. groupOn[] is the record's byte +8, whether the group is
+	// solid; a polygon's group is a u8, so 256 covers every one.
 	u8* groups;
 	u32 groupCount;
 	u8  groupOn[256];
 
 	// Version 3: retail's per-section trees and the drivable outlines that
-	// choose between them (#238). treeCount is 0 for an older file, and then
-	// every query goes to the merged grid above.
+	// choose between them. treeCount is 0 for an older file, and then every
+	// query goes to the merged grid above.
 	TopoTree*    trees;
 	u8*          treeBlob;     // the cells, then the entries
 	const u16*   tcells;       // {first, count}, first relative to the tree
@@ -200,6 +204,7 @@ static void sectionName(int number, char out[8])
 }
 
 // --------------------------------------------------------------- dequantising
+// Vertex k of a polygon in metres, its vertex count, and its XY bounding box.
 
 static inline float pxOf(const TopoPoly* p, int k) { return (float)p->x[k] * Q_XY; }
 static inline float pyOf(const TopoPoly* p, int k) { return (float)p->y[k] * Q_XY; }
@@ -226,11 +231,10 @@ static inline void polyBox(const TopoPoly* p, float* x0, float* y0,
 	*y1 = (float)p->y[(b >> 6) & 3] * Q_XY;
 }
 
-// TrackPolygon::GetAmountOutside (0x801f0494): the largest signed edge
-// distance, so <= 0 is inside and anything positive is how far outside the
-// worst edge puts it. Retail stops at the first positive edge and starts the
-// running maximum at -1, both reproduced here because callers compare the
-// result against zero and nothing else.
+// How far (px, py) is outside the polygon in XY: < 0 strictly inside, 0 on an
+// edge, > 0 outside (TrackPolygon::GetAmountOutside, 0x801f0494). Only the sign
+// means anything: the edge distances are not normalised, the running maximum
+// starts at -1 and the search stops at the first positive edge, as in retail.
 static float amountOutside(const TopoPoly* p, float px, float py)
 {
 	const int n = pnOf(p);
@@ -249,10 +253,9 @@ static float amountOutside(const TopoPoly* p, float px, float py)
 	return worst;
 }
 
-// The plane through the first three vertices, unnormalised. The constructor
-// stores a normalised one at +0x64 and its d at +0x70; the port keeps the
-// quantised vertices instead and rebuilds it, which costs six multiplies on
-// the handful of polygons that get this far.
+// The plane through the first three vertices: unnormalised normal in out[0..2],
+// the first vertex in out[3..5]. Retail stores this per polygon; rebuilding it
+// for the few polygons that get this far is cheaper than the memory.
 static void polyPlane(const TopoPoly* p, float out[6])
 {
 	const float x0 = pxOf(p, 0), y0 = pyOf(p, 0), z0 = pzOf(p, 0);
@@ -310,22 +313,28 @@ static void freeTrees(Topology* t)
 	t->lod = 0;
 }
 
-// #270: WORLD.NFST is read front to back, and comes either whole or as LZ4
-// blocks (tools/topo_pack.py): 'NFTL', version 1, the raw size, the raw block
-// size, a u32 stored size per block (equal to the block's raw length: kept as
-// is), then the blocks. LZ4-HC has the file at about 64%, 2.5 MB less to
-// read off the card at every world entry, for ~30 ms of decoding.
+// WORLD.NFST is read front to back, and comes either whole or as LZ4 blocks
+// (tools/topo_pack.py): 'NFTL', version 1, the raw size, the raw block size, a
+// u32 stored size per block (equal to the block's raw length: kept as is), then
+// the blocks. The LZ4 form is there to cut SD card reading at world entry.
 #define TOPO_LZ4_MAGIC 0x4c54464e   // 'NFTL' little-endian
 #define TOPO_LZ4_HDR   16
 
+// Upper bounds on what a header may claim, far above any real pack, so that a damaged one
+// cannot overflow the sizes worked out from it.
+#define TOPO_MAX_RAW    (256u << 20)
+#define TOPO_MAX_BLOCKS (1u << 16)
+#define TOPO_MAX_COUNT  (1u << 24)
+
+// A sequential reader over either form.
 typedef struct {
 	FILE* f;
 	bool lz4;
-	u32* sizes;
+	u32* sizes;       // stored size of each block
 	u32 nBlocks, next, blockRaw, rawLeft;
-	u8* comp;
-	u8* raw;
-	u32 have, pos;
+	u8* comp;         // one stored block
+	u8* raw;          // the current block, decoded
+	u32 have, pos;    // bytes in `raw`, and how many are consumed
 	u32 rawSize, compSize;
 } TopoIn;
 
@@ -339,7 +348,8 @@ static void tinClose(TopoIn* in)
 	memset(in, 0, sizeof(*in));
 }
 
-// `f` (just opened) as either form. False on a damaged LZ4 header.
+// Starts reading `f` (just opened) as whichever form it is. False on a damaged
+// LZ4 header; the caller still has to tinClose().
 static bool tinAttach(TopoIn* in, FILE* f)
 {
 	memset(in, 0, sizeof(*in));
@@ -352,9 +362,12 @@ static bool tinAttach(TopoIn* in, FILE* f)
 	in->lz4 = true;
 	in->rawSize = in->rawLeft = rd32(h, 8);
 	in->blockRaw = rd32(h, 12);
-	if (rd32(h, 4) != 1 || !in->rawSize || !in->blockRaw || in->blockRaw > (4u << 20))
+	if (rd32(h, 4) != 1 || !in->rawSize || !in->blockRaw || in->blockRaw > (4u << 20) ||
+	    in->rawSize > TOPO_MAX_RAW)
 		return false;
 	in->nBlocks = (in->rawSize + in->blockRaw - 1) / in->blockRaw;
+	if (in->nBlocks > TOPO_MAX_BLOCKS)
+		return false;
 	in->sizes = (u32*)malloc((size_t)in->nBlocks * 4);
 	if (!in->sizes || fread(in->sizes, 4, in->nBlocks, f) != in->nBlocks)
 		return false;
@@ -371,6 +384,7 @@ static bool tinAttach(TopoIn* in, FILE* f)
 	return in->comp && in->raw;
 }
 
+// Loads and decodes the next block into in->raw.
 static bool tinBlock(TopoIn* in)
 {
 	if (in->next >= in->nBlocks || !in->rawLeft)
@@ -389,7 +403,7 @@ static bool tinBlock(TopoIn* in)
 	return true;
 }
 
-// Exactly `n` bytes, or false.
+// Reads exactly `n` bytes, or returns false.
 static bool tinRead(TopoIn* in, void* dst, size_t n)
 {
 	if (!in->lz4)
@@ -409,9 +423,9 @@ static bool tinRead(TopoIn* in, void* dst, size_t n)
 	return true;
 }
 
-// Version 3's trees and outlines, which follow the group table. False when
+// Reads version 3's trees and outlines, which follow the group table. False when
 // they are missing or do not hold together; the caller then keeps the merged
-// grid, which is what an older file gets anyway.
+// grid, as for an older file.
 static bool loadTrees(Topology* t, TopoIn* f)
 {
 	u8 h[16];
@@ -456,8 +470,8 @@ static bool loadTrees(Topology* t, TopoIn* f)
 	for (u32 i = 0; i < treeCount; i++) {
 		const TopoTree* tr = &t->trees[i];
 		const u32 entryEnd = (i + 1 < treeCount) ? t->trees[i + 1].firstEntry : entryCount;
-		if (!tr->w || !tr->h || tr->polyBase + tr->polyCount > t->polyCount ||
-		    tr->firstCell + (u32)tr->w * tr->h > cellCount ||
+		if (!tr->w || !tr->h || (u64)tr->polyBase + tr->polyCount > t->polyCount ||
+		    (u64)tr->firstCell + (u32)tr->w * tr->h > cellCount ||
 		    tr->firstEntry > entryEnd || entryEnd > entryCount)
 			return false;
 		const u32 entries = entryEnd - tr->firstEntry;
@@ -472,7 +486,7 @@ static bool loadTrees(Topology* t, TopoIn* f)
 	}
 	for (u32 i = 0; i < outlineCount; i++) {
 		const TopoOutline* o = &t->outlines[i];
-		if (!o->numPoints || o->firstPoint + o->numPoints > ptCount)
+		if (!o->numPoints || (u64)o->firstPoint + o->numPoints > ptCount)
 			return false;
 		// VisibleSectionManager::Loader adds them to the tail in file order.
 		t->mru[i] = (u16)i;
@@ -489,10 +503,8 @@ Topology* topo_open(const char* dirPath)
 	snprintf(path, sizeof(path), "%s/%s", dirPath, TOPO_FILE);
 	FILE* f = fopen(path, "rb");
 	if (!f) {
-		// Not an error: a pack made before #236 has no WORLD.NFST, and the
-		// drawn-geometry scans still answer. Said out loud all the same,
-		// because a card that is missing this file is a card that still has
-		// the phantom walls, and nothing on screen would say so.
+		// Not an error, since the drawn-geometry scans still answer, but logged
+		// because nothing on screen would explain the phantom walls.
 		tlog("topology: %s missing -- colliding against the drawn geometry "
 		     "(run tools/topo_pack.py)", TOPO_FILE);
 		return NULL;
@@ -526,7 +538,8 @@ Topology* topo_open(const char* dirPath)
 	const int gw = (int)rd32(hdr, 0x20);
 	const int gh = (int)rd32(hdr, 0x24);
 	if (!polyCount || !cellCount || gw <= 0 || gh <= 0 ||
-	    (u32)(gw * gh) != cellCount) {
+	    polyCount > TOPO_MAX_COUNT || cellCount > TOPO_MAX_COUNT ||
+	    entryCount > TOPO_MAX_COUNT || (u64)gw * (u64)gh != cellCount) {
 		tinClose(&tin);
 		tlog("topology: %s header is inconsistent -- ignored", TOPO_FILE);
 		return NULL;
@@ -537,10 +550,8 @@ Topology* topo_open(const char* dirPath)
 	const size_t entryBytes = (size_t)entryCount * 4;
 	const size_t want = polyBytes + cellBytes + entryBytes;
 
-	// The linear heap, not malloc: this is five and a half megabytes and the
-	// malloc heap is 28, while linear has a hundred spare after the world's
-	// own budget. Nothing here is touched by the GPU; linearAlloc is simply
-	// where the room is.
+	// The linear heap, not malloc: this is several megabytes and the malloc heap
+	// is small. The GPU never touches it; linearAlloc is simply where the room is.
 	u8* blob = (u8*)linearAlloc(want);
 	if (!blob) {
 		tinClose(&tin);
@@ -552,6 +563,21 @@ Topology* topo_open(const char* dirPath)
 		linearFree(blob);
 		tinClose(&tin);
 		tlog("topology: %s is short -- ignored", TOPO_FILE);
+		return NULL;
+	}
+	// Every query follows the cells into the entries and those into the polygons, so
+	// check once that they stay inside.
+	const u32* const gridCells = (const u32*)(blob + polyBytes);
+	const u32* const gridEntries = (const u32*)(blob + polyBytes + cellBytes);
+	bool sound = true;
+	for (u32 c = 0; c < cellCount && sound; c++)
+		sound = (u64)gridCells[c * 2] + gridCells[c * 2 + 1] <= entryCount;
+	for (u32 e = 0; e < entryCount && sound; e++)
+		sound = gridEntries[e] < polyCount;
+	if (!sound) {
+		linearFree(blob);
+		tinClose(&tin);
+		tlog("topology: %s's grid points outside itself -- ignored", TOPO_FILE);
 		return NULL;
 	}
 
@@ -596,9 +622,7 @@ Topology* topo_open(const char* dirPath)
 		t->groupOn[0] = 1;
 	} else {
 		// A version 1 pack has no table, so there is no telling one race's
-		// barriers from another's and they all stay solid -- the phantom
-		// walls of TASKS.md #232. Said out loud for the same reason as a
-		// missing file.
+		// barriers from another's and they all stay solid.
 		memset(t->groupOn, 1, sizeof(t->groupOn));
 		tlog("topology: %s has no group table -- every race's barriers are "
 		     "solid (re-run tools/topo_pack.py)", TOPO_FILE);
@@ -631,11 +655,8 @@ Topology* topo_open(const char* dirPath)
 			     "grid instead, and stacked roads can lift the car", TOPO_FILE);
 		}
 	} else {
-		// The grid every version before 3 had: one for the whole world. On
-		// a road with another above it, a section's tree can say "this is
-		// the only surface" about the upper one while another section's
-		// says both are stacked, and the merged grid cannot keep them apart
-		// (#238). Said out loud, like the rest.
+		// Older packs only have the merged grid, which cannot tell the roads of
+		// an overpass apart: see topology.h.
 		tlog("topology: %s is v%u, without section trees -- stacked roads can "
 		     "lift the car (re-run tools/topo_pack.py)", TOPO_FILE, (unsigned)version);
 	}
@@ -674,7 +695,8 @@ void topo_close(Topology* t)
 
 // ------------------------------------------------------------------ groups
 
-// bStringHash (Speed.elf 0x8005dbe0), the hash the table is keyed by.
+// Retail's string hash, which the group table is keyed by (bStringHash,
+// Speed.elf 0x8005dbe0).
 static u32 bStringHash(const char* s)
 {
 	u32 h = 0xFFFFFFFFu;
@@ -683,14 +705,12 @@ static u32 bStringHash(const char* s)
 	return h;
 }
 
-// The global EnableGroup(name) (0x80196bd8), the part of it that touches
-// topology. It goes through VisibleSectionManager::GetGroupInfo (0x8020bec4)
-// first, which matches the name's start against VisibleGroupInfoTable
-// (0x8036fd84) without regard to case; only a group whose entry's second word
-// is non-zero reaches the topology table. That table is three entries:
-// "BARRIERS_" 1, "PLAYER_BARRIERS_" 1, "FREE_ROAM" 0 -- so the FREE_ROAM
-// groups are scenery only. Then TopologyManager::GetGroupInfo (0x801f39e8)
-// looks the hash up from record 1, never 0. True when a group was switched on.
+// Makes the named barrier group solid; true when there was one to switch on (the
+// topology half of EnableGroup, 0x80196bd8). As in retail, only names starting
+// "BARRIERS_" or "PLAYER_BARRIERS_" (any case) reach the topology table;
+// FREE_ROAM groups are scenery only, see scenery.c. The prefixes come from
+// VisibleGroupInfoTable (0x8036fd84), the hash lookup from
+// TopologyManager::GetGroupInfo (0x801f39e8), which starts at record 1.
 static bool enableGroup(Topology* t, const char* name)
 {
 	if (strncasecmp(name, "BARRIERS_", 9) != 0 &&
@@ -765,18 +785,18 @@ size_t topo_bytes(const Topology* t) { return t ? t->bytes : 0; }
 
 // --------------------------------------------------------- section outlines
 //
-// Which section's tree a query reads (TASKS.md #238). Every query goes
-// through a TopologyCoordinate, and the coordinate is connected to one tree
-// at a time: the one belonging to the drivable section it is in.
+// Which section's tree a query reads. Every query goes through a
+// TopologyCoordinate, and the coordinate is connected to one tree at a time: the
+// one belonging to the drivable section it is in.
 
 static inline const float* olPts(const Topology* t, const TopoOutline* o)
 {
 	return t->outlinePts + (size_t)o->firstPoint * 2;
 }
 
-// VisibleSectionBoundary::IsPointInside (0x8020a6cc): the bbox, with no
-// margin (0x80338914 is 0), then MyIsPointInPoly (0x8020a610), an even-odd
-// crossing count with the edge's lower end in and its upper end out.
+// Whether a point is inside an outline (VisibleSectionBoundary::IsPointInside,
+// 0x8020a6cc): its bbox, with no margin, then an even-odd crossing count with
+// each edge's lower end in and its upper end out (MyIsPointInPoly, 0x8020a610).
 static bool olInside(const Topology* t, const TopoOutline* o, float x, float y)
 {
 	if (x < o->bbmin[0] || x > o->bbmax[0] || y < o->bbmin[1] || y > o->bbmax[1])
@@ -818,8 +838,8 @@ static float olEdgeDist(const float* a, const float* b, float px, float py)
 	return fabsf(across);
 }
 
-// GetDistanceInside (0x8020a9d0): 0 outside, otherwise the nearest edge,
-// starting from the distance to the first point.
+// How far inside an outline a point is: 0 outside, otherwise the distance to the
+// nearest edge (GetDistanceInside, 0x8020a9d0).
 static float olDistanceInside(const Topology* t, const TopoOutline* o, float x, float y)
 {
 	if (!olInside(t, o, x, y))
@@ -837,9 +857,10 @@ static float olDistanceInside(const Topology* t, const TopoOutline* o, float x, 
 	return d;
 }
 
-// GetDistanceOutside (0x8020a730). `maxDist` is the best distance found so
-// far, and an outline whose bbox, widened by it, does not hold the point
-// answers exactly that -- the tie FindClosestBoundary then breaks by number.
+// How far outside an outline a point is, 0 inside (GetDistanceOutside,
+// 0x8020a730). `maxDist` is the best distance found so far, and an outline whose
+// bbox, widened by it, does not hold the point answers exactly that: the tie
+// findClosestOutline then breaks by number.
 static float olDistanceOutside(const Topology* t, const TopoOutline* o,
 	float x, float y, float maxDist)
 {
@@ -860,6 +881,7 @@ static float olDistanceOutside(const Topology* t, const TopoOutline* o,
 	return d;
 }
 
+// Moves the i-th entry of the outline search order to the front.
 static void mruToFront(Topology* t, u32 i)
 {
 	const u16 o = t->mru[i];
@@ -867,11 +889,10 @@ static void mruToFront(Topology* t, u32 i)
 	t->mru[0] = o;
 }
 
-// VisibleSectionManager::FindClosestBoundary (0x8020bc2c). An outline that
-// holds the point is the answer at distance 0. Otherwise the nearest one --
-// and on equal distance the lower section number, which with the widened
-// bbox above can hand back an outline farther away than the one it replaces.
-// That is retail's, and kept.
+// The nearest outline to a point and its distance, 0 for one that holds it
+// (VisibleSectionManager::FindClosestBoundary, 0x8020bc2c). On equal distance the
+// lower section number wins, which with the widened bbox above can pick an
+// outline farther away than the one it replaces. That is retail's, and kept.
 static int findClosestOutline(Topology* t, float x, float y, float* outDist)
 {
 	float best = FAR_OUTLINE;
@@ -895,8 +916,8 @@ static int findClosestOutline(Topology* t, float x, float y, float* outDist)
 	return bi;
 }
 
-// VisibleSectionManager::FindBoundary (0x8020bd1c): the outline holding the
-// point, or the closest one if it is within 0.1 m, or none.
+// The outline holding the point, or the closest one if it is within 0.1 m, or -1
+// (VisibleSectionManager::FindBoundary, 0x8020bd1c).
 static int findOutline(Topology* t, float x, float y)
 {
 	for (u32 i = 0; i < t->outlineCount; i++) {
@@ -911,9 +932,9 @@ static int findOutline(Topology* t, float x, float y)
 	return (d < NEAR_OUTLINE) ? o : -1;
 }
 
-// VisibleSectionCoordinate::FullUpdate (0x8020acc0). Moves the coordinate
-// once it has gone farther than its distance inside the outline plus
-// `radius`; true when that changed the outline.
+// Moves the coordinate once it has gone farther than its distance inside the
+// outline plus `radius`; true when it looked its outline up again
+// (VisibleSectionCoordinate::FullUpdate, 0x8020acc0).
 static bool fullUpdate(Topology* t, TopoCoord* c, float x, float y, float radius)
 {
 	const float dx = x - c->at[0], dy = y - c->at[1];
@@ -935,9 +956,9 @@ static bool fullUpdate(Topology* t, TopoCoord* c, float x, float y, float radius
 	return true;
 }
 
-// The tree for drivable section `section`, the one TopologyManager::GetIndex
-// (0x801f3870) files it under: its own number less the LOD offset. -1 for
-// section 0, whose slot is empty, and for a section with no tree.
+// The tree for drivable section `section`, whose own number is the section's plus
+// the LOD offset (TopologyManager::GetIndex, 0x801f3870). -1 for section 0 and
+// for a section with no tree.
 static int treeFor(const Topology* t, int section)
 {
 	if (section <= 0)
@@ -948,8 +969,8 @@ static int treeFor(const Topology* t, int section)
 	return -1;
 }
 
-// ConnectToTree (0x801f0e6c), which disconnects first: the recent-polygon
-// list belongs to the old tree and goes with it.
+// Points the coordinate at another tree, or none (ConnectToTree, 0x801f0e6c). The
+// recent-polygon list belongs to the old tree and goes with it.
 static void connectTree(Topology* t, TopoCoord* c, int tree)
 {
 	c->tree = tree;
@@ -975,8 +996,9 @@ static void connectTree(Topology* t, TopoCoord* c, int tree)
 	}
 }
 
-// TopologyCoordinate::SetSectionPosition (0x801f1bb0). A cheap Manhattan
-// test first, then FullUpdate, then a new tree if the section changed.
+// Moves a coordinate to (x, y) and on to another tree if the section changed
+// (TopologyCoordinate::SetSectionPosition, 0x801f1bb0). A cheap Manhattan test
+// skips most calls.
 static void setSectionPosition(Topology* t, TopoCoord* c, float x, float y, float radius)
 {
 	if (!(c->dist + radius < fabsf(x - c->at[0]) + fabsf(y - c->at[1])))
@@ -1023,6 +1045,7 @@ int topo_coord_tree_section(const Topology* t, int coord)
 
 // ------------------------------------------------------------------ the grid
 
+// The merged grid's cell holding (x, y), or -1 off the grid.
 static inline int cellOf(const Topology* t, float x, float y)
 {
 	const int cx = (int)floorf((x - t->ox) * t->invCell);
@@ -1034,10 +1057,9 @@ static inline int cellOf(const Topology* t, float x, float y)
 
 // --------------------------------------------------------------- ground probe
 
-// One point, one pass, on the merged grid: an older file, or a coordinate
-// outside every drivable section. `ceiling` is the highest surface that may
-// be taken; the caller runs this twice, the second time with no ceiling at
-// all, exactly as NewGetElevation does.
+// The ground under one point from the merged grid, for an older file or a
+// coordinate outside every drivable section. `ceiling` is the highest surface
+// that may be taken; the caller tries again without one if this finds nothing.
 static const TopoPoly* groundAt(const Topology* t, float px, float py,
 	float ceiling, float* outZ)
 {
@@ -1102,8 +1124,9 @@ static const TopoPoly* groundAt(const Topology* t, float px, float py,
 	return best;
 }
 
-// The rest of NewGetElevation (0x801f1484), on the coordinate's own tree:
-// its recent polygons, then the tree's cell, both passes.
+// The ground under one point from the coordinate's own tree: its recent polygons,
+// then the tree's cell, with the ceiling and then without (NewGetElevation,
+// 0x801f1484).
 static const TopoPoly* treeGroundAt(Topology* t, TopoCoord* c, float px,
 	float py, float ceiling, float* outZ)
 {
@@ -1233,11 +1256,8 @@ int topo_ground_probe(Topology* t, int coord, const float* xy, int n, float zMax
 		} else {
 			p = groundAt(t, px, py, zMax, &z);
 			if (!p) {
-				// Nothing at or below the car. Retail runs the whole search
-				// again with the ceiling removed rather than reporting no
-				// ground, so a car that has got underneath the road still
-				// has something to stand on and climbs back out instead of
-				// falling forever.
+				// Nothing at or below the car: again with no ceiling, so one
+				// that has got underneath the road climbs back out.
 				p = groundAt(t, px, py, 3.4028235e38f, &z);
 			}
 		}
@@ -1278,10 +1298,9 @@ int topo_ground_probe(Topology* t, int coord, const float* xy, int n, float zMax
 
 // ----------------------------------------------------------------- the walls
 
-// The widest XY separation between any two of the polygon's vertices. A wall
-// is near-vertical by construction -- all 39,487 of L4RA's are within 5.7
-// degrees of it -- so its vertices project onto a line, and that line between
-// its two extremes is the segment the car has to be stopped by.
+// The XY segment that stands for a wall: between its two vertices farthest apart.
+// Walls are near-vertical in the data (within 5.7 degrees across L4RA), so their
+// vertices all but project onto that line.
 static void wallSegment(const TopoPoly* p, float* x0, float* y0,
 	float* x1, float* y1)
 {
@@ -1306,6 +1325,7 @@ static void wallSegment(const TopoPoly* p, float* x0, float* y0,
 	*y1 = pyOf(p, bj);
 }
 
+// The heights a wall spans, lowest to highest vertex.
 static void wallBand(const TopoPoly* p, float* lo, float* hi)
 {
 	if (p->kind & TK_UNBOUNDED) {
@@ -1323,6 +1343,7 @@ static void wallBand(const TopoPoly* p, float* lo, float* hi)
 	*hi = (float)p->zbase + (float)mx * Q_Z;
 }
 
+// Squared distance from (px, py) to a segment.
 static float segDist2(float x0, float y0, float x1, float y1, float px, float py)
 {
 	const float ex = x1 - x0, ey = y1 - y0;
@@ -1337,10 +1358,10 @@ static float segDist2(float x0, float y0, float x1, float y1, float px, float py
 	return dx * dx + dy * dy;
 }
 
-// The polygon's outline across fraction u of its wall segment (s0, along e,
-// e2 = |e|^2): the lowest and highest z it reaches there. False when the
-// outline does not reach u.
 #define FACE_EDGE_M  0.05f   // an outline edge this short along the segment stands upright
+
+// The lowest and highest z the polygon's outline reaches at fraction u along its
+// wall segment (s0, along e, e2 = |e|^2). False when it does not reach u.
 
 static bool faceBandAt(const TopoPoly* p, float s0x, float s0y, float ex, float ey,
 	float e2, float u, float* lo, float* hi)
@@ -1381,13 +1402,11 @@ static bool faceBandAt(const TopoPoly* p, float s0x, float s0y, float ex, float 
 	return any;
 }
 
-// PORT (TASKS.md #280): the stretch of a wall within the query's reach, and
-// the face's own band at each end of it. The whole quad's band stood a sloped
-// face up to its highest corner from end to end -- 4042B's ledge at
-// (-1140,-1397) runs 15.20 m to 15.61 m along its top, and a car running off
-// it level with the road (15.3 m) met a 0.3 m lip its whole width and stopped
-// dead, five cars in a row. An outline corner between the ends bends the
-// band, and then both ends take all of it.
+// PORT: cuts a wall down to the stretch within the query's reach, with the face's
+// own height band at each end of it. Using the whole quad's band would stand a
+// sloped ledge up to its highest corner from end to end, and cars running off it
+// level with the road would hit a lip that is not there. An outline corner
+// between the ends bends the band, and then both ends take all of it.
 static void wallReach(const TopoPoly* p, float gx, float gy, float r2, float* x0,
 	float* y0, float* x1, float* y1, float* lo0, float* hi0, float* lo1, float* hi1)
 {
@@ -1435,9 +1454,9 @@ static void wallReach(const TopoPoly* p, float gx, float gy, float r2, float* x0
 // covers the box (bx0,by0)-(bx1,by1) and hands each entry to `offer`.
 typedef struct WallGather WallGather;
 struct WallGather {
-	float x, y, radius, r2, zLo, zHi;
+	float x, y, radius, r2, zLo, zHi;   // the wall query's circle and height band
 	float bx0, by0, bx1, by1;
-	void (*offer)(Topology* t, WallGather* g, u32 idx);
+	void (*offer)(Topology* t, WallGather* g, u32 idx);   // tests and keeps one polygon
 	Model3DWall* out;
 	u32* ids;            // topo_track_polys' list, in place of `out`
 	int count, max;
@@ -1445,6 +1464,7 @@ struct WallGather {
 	float worstD;
 };
 
+// Finds the farthest wall held, the next one to be replaced.
 static void findWorst(WallGather* g)
 {
 	g->worst = -1;
@@ -1456,13 +1476,15 @@ static void findWorst(WallGather* g)
 		}
 }
 
+// WallGather.offer for topo_walls_near(): keeps a solid wall that is in reach,
+// replacing the farthest one once the buffer is full.
 static void wallOffer(Topology* t, WallGather* g, u32 idx)
 {
 	const TopoPoly* p = &t->polys[idx];
 	if (!(p->kind & TK_WALL))
 		return;
-	// BuildTrackPolygons (0x801f2d40) drops a polygon whose group is off, so
-	// only the barriers of the race being run stop the car (TASKS.md #232).
+	// Only the barriers of the race being run stop the car, as in
+	// BuildTrackPolygons (0x801f2d40).
 	if (!t->groupOn[p->group])
 		return;
 	if (t->stamp[idx] == t->gen)
@@ -1515,10 +1537,9 @@ static void wallOffer(Topology* t, WallGather* g, u32 idx)
 		findWorst(g);
 }
 
-// TrackPolygon gathering (TASKS.md #223): BuildTrackPolygons (0x801f2d40)
-// takes every polygon whose box meets the query's, edges included, and whose
-// group is on, and stops taking at 160. The visited flag it sets (0x20) is
-// the stamp here.
+// WallGather.offer for topo_track_polys(): keeps any polygon whose box meets the
+// query's, edges included, and whose group is on, until the list is full
+// (BuildTrackPolygons, 0x801f2d40).
 static void polyOffer(Topology* t, WallGather* g, u32 idx)
 {
 	if (t->stamp[idx] == t->gen)
@@ -1534,6 +1555,7 @@ static void polyOffer(Topology* t, WallGather* g, u32 idx)
 	g->ids[g->count++] = idx;
 }
 
+// Offers every polygon of the merged grid's cells under the query's box.
 static void mergedWalls(Topology* t, WallGather* g)
 {
 	int cx0 = (int)floorf((g->bx0 - t->ox) * t->invCell);
@@ -1555,10 +1577,10 @@ static void mergedWalls(Topology* t, WallGather* g)
 	}
 }
 
-// BuildTrackPolygons (0x801f2d40)'s walk of one tree over the query's box:
-// every cell the box touches, truncated as retail truncates and clamped to
-// the grid, and in each only the entries whose sub-cell mask meets the box's.
-// The mask is per cell, worked out from the cell's own unclamped origin.
+// Offers the polygons of one tree under the query's box, as BuildTrackPolygons
+// (0x801f2d40) walks it: every cell the box touches, truncated and clamped to the
+// grid as in retail, and in each only the entries whose sub-cell mask meets the
+// box's. The mask is worked out from the cell's own unclamped origin.
 static void treeWalls(Topology* t, const TopoTree* tr, WallGather* g)
 {
 	const float x0 = g->bx0, y0 = g->by0;
@@ -1600,9 +1622,8 @@ static void treeWalls(Topology* t, const TopoTree* tr, WallGather* g)
 	}
 }
 
-// A fresh generation per query. Wrapping means every stamp could be stale,
-// so the table is cleared then -- once every 255 queries, which at a few
-// queries a frame is a few times a second and costs 150 KB of memset.
+// Starts a query with a fresh stamp generation. When the counter wraps, old
+// stamps could pass for new ones, so the table is cleared.
 static void newGeneration(Topology* t)
 {
 	if (++t->gen == 0) {

@@ -23,10 +23,8 @@ import argparse
 import os
 import struct
 
-# Chunk-type -> short label, built empirically by walking real PC .BIN files
-# across CARS/, TRACKS/, FRONTEND/, LANGUAGES/ (see scratchpad pc_bin_types.txt
-# from the session that derived this). Not exhaustive -- extend as more types
-# are identified.
+# Chunk type -> short label, found by walking the PC .BIN files under CARS/, TRACKS/,
+# FRONTEND/ and LANGUAGES/. Not exhaustive: add types as they are identified.
 KNOWN_TYPES = {
     0x00000000: "NULL/terminator",
     0x80134000: "GEOMETRY: top container",
@@ -70,22 +68,23 @@ KNOWN_TYPES = {
 
 
 def label(t):
+    """The type's known label, or just container / leaf from its top bit."""
     if t in KNOWN_TYPES:
         return KNOWN_TYPES[t]
     return "container (unknown)" if (t & 0x80000000) else "leaf (unknown)"
 
 
 def walk(data, base, end, depth, out, extract_dir):
+    """Prints the chunks in data[base:end], indented by depth, going into containers.
+    With extract_dir, also writes each leaf's payload there."""
     off = base
     while off + 8 <= end:
         ttype, tsize = struct.unpack_from("<II", data, off)
         payload = off + 8
         if tsize == 0 and ttype == 0:
-            # An all-zero {type,size} word is not itself a real chunk -- some
-            # container types (e.g. GEOMETRY's 0x80134000) have an 8-byte
-            # reserved/unused field immediately after their header, before
-            # the real child stream starts. Skip it and keep scanning rather
-            # than treating it as end-of-stream.
+            # An all-zero header is not a chunk: some containers (GEOMETRY's
+            # 0x80134000) have 8 unused bytes before their first child. Skip it
+            # rather than take it for the end of the stream.
             off += 8
             continue
         if payload + tsize > end:

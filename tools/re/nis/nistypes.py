@@ -1,12 +1,18 @@
+"""Count the animation types used by the NIS bundles in a folder, and list the
+scenes each type turns up in.
+
+    python nistypes.py <folder of .bun files>
+"""
 import struct, sys, os, glob, collections
 sys.path.insert(0, os.path.dirname(__file__))
 from niself import chunks
 from nisbank import load, u32, cstr
 
-tally = collections.Counter()
-where = collections.defaultdict(set)
+tally = collections.Counter()               # type -> how many
+where = collections.defaultdict(set)        # type -> scene names
 
 def walk(d, m, path, depth, fname):
+    """Count the animation at m and, for a type 0xF one, its children."""
     ty = struct.unpack_from("<H", d, m)[0]
     tally[ty] += 1
     where[ty].add(os.path.basename(fname).replace('_BundleB.bun', ''))

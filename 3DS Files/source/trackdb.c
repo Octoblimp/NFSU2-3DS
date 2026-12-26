@@ -4,7 +4,10 @@
 #include <stdlib.h>
 #include <string.h>
 
-// See trackdb.h for where the table lives and how the engine indexes it.
+// Reads the track table out of GLOBALB.BUN and builds the Quick Race
+// track-select rows from it: which tracks a race type lists, in what order,
+// locked or not, with which icon and name. See trackdb.h for where the table
+// lives and how the engine indexes it.
 #define TRACKDB_CHUNK_TYPE 0x00034201u
 #define TRACKDB_RECORD_SIZE 296 // 0x128, the stride SPEED2.EXE:0x5D3E80 uses
 
@@ -48,9 +51,9 @@ static float rdf32le(const u8* p) {
 	return f;
 }
 
-// The last table read, for the next caller: opening the race dialog while
-// driving went back to the card for the same records (#565). Filled once, and
-// s_keptReady last, so a reader on another thread sees all of it or nothing.
+// The last table read, so that later callers (on any thread) do not go back to
+// the SD card for the same records. Filled once, with s_keptReady published
+// last, so a reader sees all of it or nothing.
 static TrackDb s_kept;
 static char s_keptPath[600];
 static volatile bool s_keptReady;
@@ -90,9 +93,7 @@ static bool trackdb_read(const char* bunPath, TrackDb* out) {
 		return false;
 	}
 
-	// bChunk containers are a flat {u32 type, u32 size} list at the top level,
-	// and 0x34201 is a top-level chunk in GLOBALB.BUN (verified: entry 293 of
-	// 298, at file offset 0x735F00). The shared index (bunidx.h) has walked
+	// 0x34201 is a top-level chunk, and the shared index (bunidx.h) has walked
 	// those headers once already, so this is a lookup and one seek.
 	long found = -1;
 	u32 foundSize = 0;
@@ -113,10 +114,8 @@ static bool trackdb_read(const char* bunPath, TrackDb* out) {
 	if (count > TRACKDB_MAX_RECORDS)
 		count = TRACKDB_MAX_RECORDS;
 
-	// Only the fields the frontend and the minimap read are kept, so the
-	// resident cost is count * 44 bytes rather than count * 296.
-	// The records come in one read (57 KB for the shipped 192) rather than a
-	// seek and a read each; it is read again at every race start (#270).
+	// Only the fields something reads are kept, not the whole 296 bytes. The
+	// records come in with one read rather than a seek and a read each.
 	u8* all = (u8*)malloc((size_t)count * TRACKDB_RECORD_SIZE);
 	if (!all) {
 		fclose(f);
@@ -178,15 +177,13 @@ const TrackRec* trackdb_find(const TrackDb* db, u16 trackId) {
 	return NULL;
 }
 
-// SPEED2.EXE:0x4987C0, Quick Race path. The engine reads the race type from
-// global 0x83AAB4 (0x850088 for LAN/Online) and dispatches through the jump
-// table at 0x498880; that table is transcribed literally below, including the
-// three race types that can never match and the two that share Free Run's bit.
+// Whether a race type lists this track [SPEED2.EXE 0x4987C0, Quick Race path,
+// race type from global 0x83AAB4]. The switch is the jump table at 0x498880 as
+// it stands, including the three types that never match and the two that share
+// Free Run's bit.
 //
-// The LAN/Online-only rejects (track ids 0xFA0 and 0x12C1) are deliberately
-// absent: they are gated on frontend context 8/0x200, and this port only ever
-// reaches context 2 (Quick Race). They are noted in trackdb.h so the omission
-// reads as a scope statement rather than a lost detail.
+// Retail also rejects track ids 0xFA0 and 0x12C1 for LAN and Online (frontend
+// contexts 8 and 0x200). That is left out: this is the Quick Race path only.
 bool trackdb_race_type_allows(const TrackRec* r, int raceType, int secondary) {
 	if (!r)
 		return false;
@@ -214,32 +211,18 @@ bool trackdb_race_type_allows(const TrackRec* r, int raceType, int secondary) {
 	}
 }
 
-// SPEED2.EXE:0x4984B0. A locked row always shows the padlock; otherwise the
-// icon comes from the record's region index (+0x7C), and region 5 -- the
-// records with no city region, i.e. the closed-course and drag/drift venues --
-// defers to a per-race-type table (0x498574, indexed by raceType - 2).
+// The icon a track's row shows [SPEED2.EXE 0x4984B0]. A locked row shows the
+// padlock; otherwise the record's region index picks it, and region 5 (tracks
+// with no city region) goes by race type instead [table 0x498574].
 //
-// Every hash here is read straight out of the exe's own `mov eax, imm32` or
-// bStringHash("...") site, not derived from a guessed name. Presence in the
-// shipped data was checked by scanning the retail PC files for each hash: the
-// five LOCATION_ICON_* and UI_ICON_DEBUG are in GLOBALB.BUN, the padlock and
-// Track_Icon_Drag/Drift are in FrontB.lzc, and Track_Icon_Short_Track and
-// Track_Icon_U_Racing_League are in no shipped file at all.
+// The hashes are the exe's own. Track_Icon_Short_Track and
+// Track_Icon_U_Racing_League are in no shipped file, but nothing asks for them:
+// the only region-5 record is a dev one (4901) with no name string, which the
+// frontend drops.
 //
-// Those last two are unreachable in practice, which is presumably why they were
-// never packed: the region-5 arm they sit under has exactly one occupant in the
-// shipped 131 records -- track 4901, a dev record -- and 4901 is also one of the
-// 20 records with no TRACK_NAME_ string, so the frontend drops it before it can
-// ask for an icon. Every row the player can actually be shown carries region
-// 0..4 and therefore a LOCATION_ICON_* that does exist. The arm is transcribed
-// anyway because it is what the exe does, not because it fires.
-//
-// Documented oddity, reproduced verbatim: region 0 selects UPPER_CLASS while
-// the records that carry region 0 are the Suburban Hills tracks, and region 2
-// selects SUBURBAN_HILLS while region 2 holds the Upper Class tracks. The two
-// are crossed relative to the dev names in those same records (regions 1 =
-// City Core and 4 = Airport line up). That is what the exe does; it is not a
-// transcription slip here.
+// Regions 0 and 2 look crossed and are meant to: the Suburban Hills tracks
+// carry region 0, which picks UPPER_CLASS, and the Upper Class ones region 2,
+// which picks SUBURBAN_HILLS. That is what the exe does.
 #define ICON_TRACK_LOCKED 0xF05704ACu
 #define ICON_LOC_UPPER_CLASS 0xB5A633A0u    // "LOCATION_ICON_UPPER_CLASS"
 #define ICON_LOC_CITY_CORE 0x79CEAD40u      // "LOCATION_ICON_CITY_CORE"
@@ -280,9 +263,8 @@ u32 trackdb_row_icon_hash(const TrackRec* r, int raceType, bool locked) {
 	}
 }
 
-// SPEED2.EXE:0x4988C0 with its jump table at 0x498970 -- the English.bin key
-// the RACE_TYPE info field is filled from. Race types 5..8 all map back to
-// "Circuit", which is the table's own default arm, not a fallback added here.
+// English.bin key for the RACE_TYPE info field [SPEED2.EXE 0x4988C0, jump table
+// 0x498970]. Types 5..8 read "Circuit" in retail too: it is the table's default.
 u32 trackdb_race_type_label_hash(int raceType) {
 	switch (raceType) {
 	case 0x1: return 0xDCB9F861u; // "Sprint"
@@ -295,16 +277,10 @@ u32 trackdb_race_type_label_hash(int raceType) {
 	}
 }
 
-// SPEED2.EXE:0x516280 -- the row-name lookup the populate pass runs per row.
-// It sprintf's "TRACK_NAME_%d" (or "REVERSE_TRACK_NAME_%d" when the node's
-// reverse flag is set, which the Quick Race populate pass never sets) and hands
-// the result to the language table's hashing lookup.
-//
-// The hash is bStringHash, the same djb2 variant fng.c already ports for
-// texture-pack names (SPEED2.EXE:0x50B9C0): seed 0xFFFFFFFF, h = c + h * 0x21.
-// The engine's uppercase fold is a no-op on these keys -- they are built from a
-// literal that is already uppercase and a decimal id -- so it is not repeated
-// here, and this stays a hash of exactly the bytes the engine hashes.
+// English.bin key of a track's name [SPEED2.EXE 0x516280]: the bStringHash
+// (seed 0xFFFFFFFF, h = c + h * 0x21) of "TRACK_NAME_<id>". The key is already
+// upper case, so the engine's case fold is not repeated here. Retail uses
+// "REVERSE_TRACK_NAME_<id>" for a reversed node, which Quick Race never sets.
 u32 trackdb_track_name_hash(u16 trackId) {
 	char key[32];
 	snprintf(key, sizeof(key), "TRACK_NAME_%d", (int)trackId);
@@ -314,26 +290,14 @@ u32 trackdb_track_name_hash(u16 trackId) {
 	return h;
 }
 
-// Records this port keeps out of the ring by choice, not because the engine
-// does. This is the record-level companion to MenuItem::excluded in main.c and
-// it is deliberately separate from trackdb_race_type_allows(), which stays a
-// literal transcription of 0x4987C0 -- the engine's own "never list this"
-// switch is the +0x88 exclude byte that function already honours (set on four
-// records: the three SW tune loops and the dyno pad).
+// Tracks the port leaves out of the list by choice, where the engine would
+// allow them. Kept apart from trackdb_race_type_allows(), which stays the
+// engine's own rule.
 //
-// Ids 4090..4099 are the ten "XBL Outrun #1..#10" records: Xbox Live outrun
-// spawn points, not track choices. All ten resolve through TRACK_NAME_40xx to
-// the same string, "Outrun", so they could only ever be shown as ten
-// identically labelled rows -- and they are the excluded Outrun mode's own
-// content, so they go out with it.
-//
-// Their mask is 0x0070, of which only bit 4 is a bit any Quick Race race type
-// tests: Outrun's and Free Run's shared bit. With Outrun excluded and Free
-// Run's flow edge going straight to car select, nothing reaches them today, so
-// this is a guard rather than a live filter -- it is here so they cannot
-// reappear when a later layer gives bit 4 a track screen again. Nothing about
-// the records is discarded either: they are still loaded, still counted, and
-// still carry their real mask, region and id.
+// Ids 4090..4099 are the "XBL Outrun #1..#10" records: Xbox Live spawn points,
+// not track choices, which would all show as "Outrun". Outrun is not offered
+// (MenuItem::excluded in main.c) and Free Run has no track screen, so today
+// this is only a guard.
 static bool trackdb_port_excludes(const TrackRec* r) {
 	return r->trackId >= 4090 && r->trackId <= 4099;
 }
@@ -343,37 +307,14 @@ int trackdb_build_rows(const TrackDb* db, int raceType, const EventDb* unlocks,
 	if (!db || !rows || maxRows <= 0)
 		return 0;
 
-	// SPEED2.EXE:0x4CDED0 walks the record array in file order, keeps every
-	// record 0x4987C0 accepts, and wraps each in a 0x30-byte node whose +8 is
-	// the locked flag from 0x5156F0(ctx = 1, trackId) (SPEED2.EXE:0x4B4C10).
-	// It then sorts the list with comparator 0x4987A0, which orders unlocked
-	// rows ahead of locked ones. Emitting in two stable passes over the records
-	// -- unlocked first, then locked -- is that same ordering, and keeps the
-	// record-file order the engine's list build gives each half, with no temp
-	// buffer and no unstable swap.
+	// Retail [SPEED2.EXE 0x4CDED0] walks the records in file order, keeps those
+	// 0x4987C0 accepts and sorts unlocked rows ahead of locked ones [0x4987A0].
+	// Two passes over the records, unlocked first, give the same order.
 	//
-	// Where the locked flag comes from. 0x4B4C10 picks an unlock context from
-	// the frontend global 0x850078 -- 0x1F8 for LAN and Online, 1 for everything
-	// else, so 1 here -- and calls 0x5156F0(context, trackId). That opens with a
-	// short-circuit on the global byte 0x838464, then routes both the context-1
-	// and context-0x1F8 arms to 0x5143C0(trackId), the real query: walk every
-	// event whose track list mentions the track and accept the track as soon as
-	// one of them passes 0x514340. eventdb.c is that query.
-	//
-	// 0x838464 is not "the loaded state" an earlier revision of this comment
-	// assumed. It is BSS -- .data's raw size is 0x35000 and the address is
-	// 0x7A464 into the section -- and it has twelve read sites in .text and no
-	// write site at all, in any direct store form, so it is zero for the whole
-	// life of the process and 0x5156F0 never short-circuits. The progress table
-	// 0x514340 falls back on is NOT dead, whatever an earlier revision said
-	// (#419, a tester: career wins never unlocked Quick Race tracks): no direct
-	// store names it because it is filled through a pointer -- it is the
-	// career's state-record table, the save's 8-byte {id, type, state} rows, so
-	// the caller hands the loaded profile's.
-	//
-	// So a retail profile that has finished no events has exactly the tracks the
-	// event table marks with flag bit 0x2, and that is what `unlocks` yields.
-	// Passing NULL is still the 0x838464 path, for a caller that wants it.
+	// The locked flag [0x4B4C10, 0x5156F0 -> 0x5143C0]: a track is unlocked as
+	// soon as one event that lists it passes, either from the event's own flag
+	// bit 0x2 or because the career's state records (`prog`) show it won.
+	// eventdb.c does that query. No `unlocks` table leaves every row unlocked.
 	int n = 0;
 	for (int pass = 0; pass < 2 && n < maxRows; pass++) {
 		bool wantLocked = (pass == 1);
@@ -402,13 +343,13 @@ int trackdb_build_rows(const TrackDb* db, int raceType, const EventDb* unlocks,
 	return n;
 }
 
-// SPEED2.EXE:0x502AA0 / 0x502C50, miss path only -- see trackdb.h for why the
-// profile table itself is never consulted here.
+// The best time and score shown for a track when the profile has none: the par
+// values in its record [the miss paths of SPEED2.EXE 0x502AA0 / 0x502C50]. See
+// trackdb.h.
 s32 trackdb_best_time_ticks(const TrackRec* r, int kind) {
 	float ms = r->parTimeMs[kind ? 1 : 0];
-	// 0x502C22: FMUL 0.001 / FMUL 4000.0 / FADD 0.5, then the ftol at
-	// 0x75BED4. The two multiplies are the engine's own, kept apart rather
-	// than folded to x4 so the constants stay recognisable.
+	// Milliseconds to 1/4000 s ticks. The two multiplies are the engine's own
+	// (0x502C22), kept apart so its constants stay recognisable.
 	return (s32)(ms * 0.001f * 4000.0f + 0.5f);
 }
 

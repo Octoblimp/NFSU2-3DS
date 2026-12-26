@@ -1,7 +1,7 @@
-# Races the AI field offline over the real collision (TASKS.md #280) and
-# reports what a tester would see go wrong: walls, cars off their line, stalls,
-# wrong-way spells, resets, GetUnstuck, unfinished races. Needs a host gcc --
-# devkitPro's MSYS2 one is used if gcc is not on PATH.
+# Races the AI field offline over the real collision and reports what a tester
+# would see go wrong: walls, cars off their line, stalls, wrong-way spells,
+# resets, GetUnstuck, unfinished races. Needs a host gcc; devkitPro's MSYS2 one
+# is used if gcc is not on PATH.
 #
 # Usage:
 #   python tools/airace_sim.py 4001 [--reverse] [-v]          one race, verbose
@@ -36,6 +36,7 @@ PC = os.path.join(ROOT, "PC Files")
 WORLD = os.path.join(os.environ.get("APPDATA", ""), "Azahar", "sdmc", "nfsu2data",
                      "TRACKS", "L4RA")
 
+# The game's own sources, compiled unchanged beside airace_sim.c.
 SOURCES = ["opponent.c", "aidriver.c", "carsim.c", "race.c", "trackroute.c",
            "trackpath.c", "topology.c", "difficulty.c", "cardb.c", "bunidx.c",
            "trackdb.c", "eventdb.c", "ridephys.c", "perfdb.c", "rideinfo.c",
@@ -107,6 +108,8 @@ def find_gcc():
 
 
 def build(out):
+    """Gather the sources, stubs and extracted pieces into `out` and compile
+    them. Returns (exe path, environment to run it with)."""
     src = os.path.join(out, "src")
     inc = os.path.join(out, "inc")
     os.makedirs(src, exist_ok=True)
@@ -122,6 +125,8 @@ def build(out):
     probes = re.search(r"#define MODEL3D_MAX_PROBES\s+(\d+)", m3d).group(1)
     with open(os.path.join(src, "model3d.h"), "w", encoding="utf-8") as f:
         f.write(STUB_MODEL3D_H % {"probes": probes, "wall": typedef_block(m3d, "Model3DWall")})
+    # world.c and main.c are too tied to the 3DS to compile here, so only the
+    # collision code and body dimensions are cut out of them, by marker lines.
     world_c = os.path.join(SRC, "world.c")
     with open(os.path.join(src, "world_collide_info.inc"), "w", encoding="utf-8") as f:
         f.write(typedef_block(read(os.path.join(SRC, "world.h")), "WorldCollideInfo"))
@@ -184,6 +189,7 @@ def tracks():
 
 
 def run_one(exe, env, track, reverse, args, verbose):
+    """Run one race; returns (exit code, output). 0 is a clean race."""
     cmd = [exe, PC, args.world, str(track), "1" if reverse else "0", str(args.opponents),
            str(args.seed), str(args.laps), str(args.fps), str(args.car), str(args.mode),
            "1" if verbose else "0"]

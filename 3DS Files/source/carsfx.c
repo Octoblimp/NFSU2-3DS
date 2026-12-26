@@ -1,4 +1,10 @@
-// The cars' CARSFX controllers over the AEMS runtime. See carsfx.h.
+// The cars' sound effects over the AEMS runtime. What is here, and which retail
+// class each part comes from, is listed in carsfx.h.
+//
+// Each effect has the same shape: a struct for its state, a Setup that loads its
+// bank, UpdateParams (decide what to start or stop, before the mix map or just
+// after it), ProcessUpdate (push volume, azimuth and pitch into the live
+// instances) and a Shutdown. "+0x.." notes are offsets in the retail object.
 #include "carsfx.h"
 #include "cardb.h"
 
@@ -22,6 +28,7 @@
 #include <stdio.h>
 #include <string.h>
 
+// printf to the debug log, tagged CARSFX.
 static void sfxLog(const char* fmt, ...)
 {
 	char b[256];
@@ -39,27 +46,23 @@ static int32_t clampi(int32_t v, int32_t lo, int32_t hi)
 
 // ---------------------------------------------------------------- mix map
 //
-// Retail's SFX objects read their volume and azimuth off the mix map's output
-// words (mixmap.h) through SFX_Base::GetQ15Output (0x800BE8B0) and
-// GetAzimOutput (0x800BE8D8), by output. Without the map loaded, these give
-// full volume, straight ahead.
+// Every effect reads its volume (Q15) and azimuth from its own object in the mix
+// map, by output number (SFX_Base::GetQ15Output 0x800BE8B0, GetAzimOutput
+// 0x800BE8D8). With no map loaded that gives full volume, straight ahead.
 //
-// The opponents' turbo, nitrous and skids are the PlayerCar state's own
-// classes (CSTATEMGR_Base::CreateSFX, 0x800A913C, falls back to them for the
-// AICar state), each instance reading its own copy's object in the map. They
-// play through the player's banks: every CARSFX's ctor (0x80097CE4) sets its
-// +0x54, so CSTATE_Base::LoadData (0x800ABF74) skips SetupLoadData for a
-// class SFX_Base::IsSFXBankLoaded already has from the PlayerCar state.
+// The opponents' turbo, nitrous and skids run the player's code, each instance
+// with its own copy's map object, and play from the player's banks: retail loads a
+// class's bank once, for whichever car asks first (SFX_Base::IsSFXBankLoaded).
 
 // ---------------------------------------------------------------- pitch
 
-// EAXSound's pause clock: +0x1C paused, +0x24 when it began, +0x28 now.
+// The pause menu is up, and for how long in seconds (EAXSound +0x1C .. +0x28).
 static bool  s_paused;
 static float s_pausedFor;
 
-// SFX_Base::AdjustPitch: a second into the pause menu every sound's pitch goes
-// to 0, which is how retail holds them. (Its other case, the window losing
-// focus, has no 3DS counterpart.)
+// Holds a sound under the pause menu: a second in, its pitch goes to 0
+// (SFX_Base::AdjustPitch). Retail also does this when the window loses focus, which
+// has no 3DS counterpart.
 static void adjustPitch(int32_t* pitch)
 {
 	if (s_paused && s_pausedFor > 1.0f)
@@ -68,6 +71,8 @@ static void adjustPitch(int32_t* pitch)
 
 // ---------------------------------------------------------------- nitrous
 
+// One car's nitrous: the burn, and the purge hiss of a bottle opened without
+// using it.
 typedef struct {
 	AemsBank* bank;          // +0xA0, the bank SetupLoadData picked (the player's)
 	int       upgrade;       // +0xAC, GetUpgradeLevel(NITROUS)
@@ -81,16 +86,17 @@ typedef struct {
 } Nitrous;
 
 static Nitrous s_nos;
+// The player's.
 
-// Debug: half a second after the player's nitrous changes, the log says what
-// is sounding.
+// Debug: seconds until the log says what is sounding, set when the player's
+// nitrous changes.
 static float s_reportIn;
 
 static int32_t nosQ15(const Nitrous* n, int output)  { return mixmapQ15(n->sfxId, output); }
 static int32_t nosAzim(const Nitrous* n, int output) { return mixmapAzim(n->sfxId, output); }
 
-// Car::IsBlowOff: the bottle is open but the car is not using it -- the
-// throttle shut (|throttle| <= 0.001) or the car under 5 mph (|v| * 2.237).
+// True when the bottle is open but the car is not using it: throttle shut, or
+// under 5 mph (Car::IsBlowOff 0x802242A4; 2.237 is m/s to mph).
 static bool isBlowOff(const CarSfxIn* in)
 {
 	if (fabsf(in->throttle - 0.0f) <= 0.001f || in->speed * 2.237f < 5.0f)
@@ -98,15 +104,15 @@ static bool isBlowOff(const CarSfxIn* in)
 	return false;
 }
 
-// Release, as Play / PlayPurge / ProcessUpdate do it: the game's hold goes,
-// and any graph still running winds down on its own.
+// Drops our hold on an instance. Any graph still running winds down on its own.
 static void letGo(AemsInst* inst)
 {
 	if (*inst) aemsRelease(*inst);
 	*inst = NULL;
 }
 
-// CARSFX_Nitrous::Play(level, -, -). UpdateParams passes level 0.
+// Starts the burn sound (CARSFX_Nitrous::Play). The caller always passes level 0,
+// as retail does.
 static void nosPlay(Nitrous* n, int level)
 {
 	const int32_t vol = nosQ15(n, 0);
@@ -119,8 +125,8 @@ static void nosPlay(Nitrous* n, int level)
 	n->nos = aemsCreate(aemsClass("FX_NITROUS"), n->nosData);
 }
 
-// CARSFX_Nitrous::Stop: the stop flag, which the graph answers with the
-// blow-off and a fade.
+// Sets the stop flag, which the graph answers with the blow-off and a fade
+// (CARSFX_Nitrous::Stop).
 static void nosStop(Nitrous* n)
 {
 	if (!n->nos) return;
@@ -128,8 +134,8 @@ static void nosStop(Nitrous* n)
 	aemsSetMemberData(n->nos, n->nosData);
 }
 
-// CARSFX_Nitrous::PlayPurge: a new FX_PURGE, every field 0 until
-// ProcessUpdate fills them in.
+// Starts a purge, every field 0 until nosProcessUpdate fills them in
+// (CARSFX_Nitrous::PlayPurge).
 static void nosPlayPurge(Nitrous* n)
 {
 	letGo(&n->purge);
@@ -137,6 +143,7 @@ static void nosPlayPurge(Nitrous* n)
 	n->purge = aemsCreate(aemsClass("FX_PURGE"), n->purgeData);
 }
 
+// Asks the purge to fade out.
 static void nosStopPurge(Nitrous* n)
 {
 	if (!n->purge) return;
@@ -144,11 +151,11 @@ static void nosStopPurge(Nitrous* n)
 	aemsSetMemberData(n->purge, n->purgeData);
 }
 
-// CARSFX_Nitrous::UpdateParams. Not ported from it: the GB_NOS stream a human
-// driver's overfilled bottle (GetNosPercentageLeft > 1.5) queues in a race
-// through NIS_AudioParser, and the +0xCC fade line (0 -> 1 over 400 ms on,
-// back to 0 over 1 s off), which nothing ported reads. An opponent's plays
-// through the player's bank, so without that it is silent too.
+// Starts and stops the burn and the purge as the bottle opens and shuts
+// (CARSFX_Nitrous::UpdateParams). An opponent needs the player's bank too, so
+// without that it is silent.
+// Not ported: the GB_NOS stream for an overfilled bottle (GetNosPercentageLeft
+// > 1.5), and the +0xCC fade line, which nothing ported reads.
 static void nosUpdateParams(Nitrous* n, const CarSfxIn* in)
 {
 	if (!s_nos.bank) return;
@@ -180,9 +187,9 @@ static void nosUpdateParams(Nitrous* n, const CarSfxIn* in)
 	}
 }
 
-// CARSFX_Nitrous::ProcessUpdate: an instance whose graphs have all finished
-// (refcount down to the game's own 1) is let go; a live one gets this frame's
-// volume and azimuth, and the purge its pitch.
+// Gives the live sounds this frame's volume and azimuth (the purge its pitch too)
+// and lets go of those whose graphs have finished: a refcount of 1 means only our
+// own hold is left (CARSFX_Nitrous::ProcessUpdate).
 static void nosProcessUpdate(Nitrous* n)
 {
 	if (n->nos) {
@@ -217,35 +224,35 @@ static void nosProcessUpdate(Nitrous* n)
 
 // ---------------------------------------------------------------- hydraulics
 
-// CARSFX_Hydraulics (#313), SFX 8 of the PlayerCar state: Hydraulics_00_MB
-// (SetupLoadData's pszSndPaths[6], the NOS folder), an FX_Hydraulic per corner
-// while it rises (type 1) or lowers (type 2) and one FX_Hydr_Bounce while a
-// bounce kicks. Member names other than the type and the volume are not
-// decoded; retail fills them with 0 (Play's p2 / p4 / p5), as here. PORT: the
-// bank is loaded for every car, where retail's gate on it is not traced.
+// Hydraulics: an FX_Hydraulic for each corner while it rises (type 1) or lowers
+// (type 2), and one FX_Hydr_Bounce while a bounce kicks (CARSFX_Hydraulics, SFX 8
+// of the PlayerCar state; bank Hydraulics_00_MB). Only the type and volume fields
+// are decoded; retail fills the others with 0, as here.
+// PORT: the bank is loaded for every car; retail's gate on it is not traced.
 typedef struct {
 	AemsBank* bank;          // +0xA0
 	AemsInst  inst[4];       // +0xB8, FX_Hydraulic
 	AemsInst  bounce;        // +0xC8, FX_Hydr_Bounce
-	int32_t   data[4][6];
-	int32_t   bounceData[4];
-	int       cur[4];        // +0xCC
-	int       last[4];       // +0xDC
-	bool      bflag[4];      // +0xF8
+	int32_t   data[4][6];    // [3] type, [4] volume
+	int32_t   bounceData[4]; // [2] volume
+	int       cur[4];        // +0xCC, each corner's state now (CarSfxIn.hydState)
+	int       last[4];       // +0xDC, the state its sound was last changed for
+	bool      bflag[4];      // +0xF8, a bounce kicked it this frame
 } Hydraulics;
 
 static Hydraulics s_hy;
 
+// The hydraulics' volume from the mix map.
 static int32_t hyQ15(void) { return clampi(mixmapQ15(MIXMAP_SFX_HYDRAULICS, 0), 0, 0x7fff); }
 
-// Destroy (0x800A10A0): corner i's sound stopped and let go.
+// Lets go of corner i's sound (Destroy 0x800A10A0).
 static void hyDestroy(int i)
 {
 	letGo(&s_hy.inst[i]);
 }
 
-// Play (0x800A0EA4): a new FX_Hydraulic of `type` for corner i, which covers
-// every corner of the group moving with it.
+// Starts corner i's sound. The other corners moving now are marked as handled, so
+// one sound covers the whole group (Play 0x800A0EA4).
 static void hyPlay(int type, int i)
 {
 	if (!s_hy.bank) return;
@@ -266,9 +273,8 @@ static void hyPlay(int type, int i)
 	       type == 1 ? "rising" : "lowering");
 }
 
-// UpdateParams (0x800A1134): a finished corner's sound let go, the states read,
-// the bounce's sound made while a corner kicks, then one change of state per
-// update played or stopped.
+// Reads the corners' states, starts a bounce sound when one kicks, then acts on at
+// most one corner's change per update (UpdateParams 0x800A1134).
 static void hyUpdateParams(const CarSfxIn* in)
 {
 	if (!s_hy.bank) return;
@@ -305,7 +311,7 @@ static void hyUpdateParams(const CarSfxIn* in)
 	}
 }
 
-// ProcessUpdate (0x800A1408): the mix map's volume on every live instance.
+// Puts the mix map's volume on every live instance (ProcessUpdate 0x800A1408).
 static void hyProcessUpdate(void)
 {
 	const int32_t vol = hyQ15();
@@ -331,9 +337,9 @@ static void hyShutdown(void)
 
 // ---------------------------------------------------------------- engine
 
-// CARSFX_PlayerEngine: the AEMS CAR graph (the bank's own engine layers, the
-// redline, the induction) and one Ginsu synth -- two for a car with a decel
-// recording -- driven by the controllers' revs and levels.
+// The player's engine (CARSFX_PlayerEngine). Two layers follow the controllers'
+// revs and levels: the AEMS CAR graph (engine layers, redline, induction) and a
+// Ginsu synth, or two for a car with a separate deceleration recording.
 typedef struct {
 	const EngineData* eng;   // CSTATE +0x7C
 	AemsBank*  bank;         // the CAR_xx_ENG_MB_SPU bank
@@ -351,11 +357,12 @@ typedef struct {
 
 static PlayerEngine s_eng;
 
-// The mix map's output for the engine (GetQ15Output / GetAzimOutput 0).
+// The engine's volume and azimuth from the mix map.
 static int32_t engQ15(void)  { return mixmapQ15(MIXMAP_SFX_PLAYERENGINE, 0); }
 static int32_t engAzim(void) { return mixmapAzim(MIXMAP_SFX_PLAYERENGINE, 0); }
 
-// The bank's .abk name with the port's .aem in its place.
+// Path of an ENGINE bank, with the .abk name the tables give turned into the
+// port's converted .aem.
 static void bankPath(char* out, size_t n, const char* audioDir, const char* abk)
 {
 	char name[64];
@@ -365,9 +372,9 @@ static void bankPath(char* out, size_t n, const char* audioDir, const char* abk)
 	snprintf(out, n, "%sENGINE/%s.aem", audioDir, name);
 }
 
-// SetupLoadData, RegisterData and InitializeEngine: load the CAR bank and the
-// Ginsu recordings, start the synths at their lowest RPM, and create the CAR
-// instance with every field 0 but the engine ID.
+// Loads the CAR bank and the Ginsu recordings, starts the synths at their lowest
+// RPM, and creates the CAR instance with only the engine ID set (SetupLoadData,
+// RegisterData, InitializeEngine).
 static void engSetup(const char* audioDir, const EngineData* e, const DualGinsuData* d, AudioBus bus)
 {
 	char path[512];
@@ -401,9 +408,9 @@ static void engSetup(const char* audioDir, const EngineData* e, const DualGinsuD
 	       s_eng.started ? "" : " (not started)", s_eng.car ? "up" : "none");
 }
 
-// One synth's SND parameters, as SetGinsuParams*Mix sets them. Not ported:
-// SNDCTRL_drylevel and SNDfxlevel, the reverb sends (r13 - 0x45F8, - 0x45D0),
-// which the port's mixer has no reverb for.
+// Sets one synth's volume, pan, rate and lowpass on its packet voice. level is
+// scaled by the map's q15. Not ported: the reverb sends (SNDCTRL_drylevel,
+// SNDfxlevel), as the port's mixer has no reverb.
 static void ginsuMix(int i, int32_t level, int32_t q15, float ratio, float lowpass)
 {
 	s_eng.vol[i] = clampi(level * q15 >> 23, 0, 0x7f);
@@ -414,9 +421,10 @@ static void ginsuMix(int i, int32_t level, int32_t q15, float ratio, float lowpa
 	audioPacketSetLowpass(i, (float)(int32_t)lowpass);
 }
 
-// SetGinsuParamsSingleMix / DualMix: below the recording's lowest RPM the
-// synth holds it and the voice's pitch comes down instead; the RPM the CAR
-// graph hears is the one the accel synth is playing.
+// Drives the synths at s_eng.rpm. Below the recording's lowest RPM the synth stays
+// there and the voice's rate comes down instead. s_eng.rpm is then set to what the
+// accel synth really plays, which the CAR graph follows
+// (SetGinsuParamsSingleMix / DualMix).
 static void engGinsuParams(const EngineCtlMix* m)
 {
 	if (!s_eng.started) return;
@@ -437,7 +445,8 @@ static void engGinsuParams(const EngineCtlMix* m)
 	}
 }
 
-// SetEngineParams (0x800A0950).
+// Updates the whole engine sound: the Ginsu first, then the CAR graph's fields
+// (SetEngineParams 0x800A0950).
 static void engSetEngineParams(void)
 {
 	const EngineCtlMix* m = enginectlMix();
@@ -446,9 +455,8 @@ static void engSetEngineParams(void)
 	engGinsuParams(m);
 	if (!s_eng.car) return;
 	const int32_t q15 = engQ15();
-	// Port stand-in: two sound-environment globals (r13 - 0x45C8, - 0x45CC)
-	// the port has not identified, taken at rest (0x7FFF and 0): fields 13
-	// and 14 read 0.
+	// PORT: two sound-environment globals not yet identified (r13 - 0x45C8,
+	// - 0x45CC), taken at rest, so fields 13 and 14 come out 0.
 	const int32_t env0 = 0x7fff, env1 = 0;
 	const int32_t aems = m->aemsVol * q15 >> 15;
 	int32_t* c = s_eng.carData;
@@ -479,13 +487,13 @@ static void engShutdown(void)
 
 // ---------------------------------------------------------------- shift
 
-// CARSFX_Shift (ctor 0x80098344, SetupSFX 0x80098428, UpdateParams
-// 0x800987A4, PlayShiftSnd 0x80098E78, PlayDisengageSnd 0x80098A48,
-// PlayEngageSnd 0x80098C6C, ProcessUpdate 0x80099194, UpdateMixerOutputs
-// 0x80098404, SetupLoadData 0x800AEC40): the gearbox's clunk on every shift
-// (FX_SHIFTING_01, the shift pattern's GEAR bank) and, over 7000 revs, the
-// engine's own rasp as an up-shift lets the clutch go and takes it up again
-// (CAR_SWTN, the engine's SWTN_CAR sweetener bank).
+// Gear changes: the gearbox's clunk on every shift (FX_SHIFTING_01, from the shift
+// pattern's GEAR bank) and, over 7000 revs, the engine's rasp as an up-shift lets
+// the clutch go and takes it up again (CAR_SWTN, the engine's SWTN_CAR bank).
+//
+// CARSFX_Shift: ctor 0x80098344, SetupSFX 0x80098428, UpdateParams 0x800987A4,
+// PlayShiftSnd 0x80098E78, PlayDisengageSnd 0x80098A48, PlayEngageSnd 0x80098C6C,
+// ProcessUpdate 0x80099194, UpdateMixerOutputs 0x80098404, SetupLoadData 0x800AEC40.
 typedef struct {
 	const ShiftPattern*  pat;      // +0xD0: the gearbox level's pattern, Shifting's own
 	const SweetenerData* swtn;     // +0xD4: kSweetener[CSTATE +0x78]
@@ -497,11 +505,9 @@ typedef struct {
 	int32_t   shiftData[6];        // up, volume, pitch, azimuth, 0, in-car view
 	int32_t   disData[7];          // engage, engine, revs, volume, azimuth, 0, 0
 	int32_t   engData[7];
-	// Port guard: PlayDisengageSnd / PlayEngageSnd store the new instance over
-	// one still sounding without letting go of it, so retail keeps that one's
-	// hold for good. Here it waits in this list, and is let go once its graphs
-	// are done (refcount < 2), as UpdateParams would have: it sounds out the
-	// same, without the leak.
+	// PORT: retail overwrites a rasp still sounding with the new one and leaks its
+	// hold. Here the old one waits in this list until its graphs are done, which
+	// sounds the same without the leak.
 	AemsInst  orphan[4];
 } Shift;
 
@@ -510,7 +516,7 @@ static Shift s_sh;
 static int32_t shQ15(int output)  { return mixmapQ15(MIXMAP_SFX_SHIFT, output); }
 static int32_t shAzim(int output) { return mixmapAzim(MIXMAP_SFX_SHIFT, output); }
 
-// The instance still held is set aside, not dropped (see Shift.orphan).
+// Moves a held instance to the orphan list (see Shift.orphan).
 static void shiftOrphan(AemsInst* inst)
 {
 	if (!*inst) return;
@@ -524,8 +530,9 @@ static void shiftOrphan(AemsInst* inst)
 	letGo(inst);   // four already waiting: let this one wind down
 }
 
-// ShiftingAttackVolSlope (PC 0x7F095C, Slope::GetValue 0x4599E0): 26000 at
-// 4000 revs up to 32767 at 7000. Both callers ask only over 7000.
+// The rasp's volume for the revs: 26000 at 4000 up to 32767 at 7000
+// (ShiftingAttackVolSlope, PC 0x7F095C). Both callers only ask over 7000, so it is
+// always the maximum.
 static float shiftAttackVol(float x)
 {
 	const float out0 = 26000.0f, out1 = 32767.0f, in0 = 4000.0f, in1 = 7000.0f;
@@ -534,8 +541,9 @@ static float shiftAttackVol(float x)
 	return out0 + (out1 - out0) * f;
 }
 
-// PlayShiftSnd: the clunk, quieter the higher the revs (a quarter cosine from
-// 1500 to 8000), from the pattern's up or down level.
+// Plays the gearbox's clunk, from the pattern's up or down level. The higher the
+// revs the quieter: a quarter cosine from 1500 to 8000 (PlayShiftSnd). pov 2 is
+// the in-car view.
 static void shiftPlayShift(const EngineCtlMix* m, int pov)
 {
 	const bool up = (uint32_t)(m->shiftState - 1) < 3;
@@ -557,7 +565,8 @@ static void shiftPlayShift(const EngineCtlMix* m, int pov)
 	       (int)s_sh.shiftData[1], (int)m->sndRpm, (int)shQ15(up ? 0 : 1));
 }
 
-// PlayDisengageSnd / PlayEngageSnd: CAR_SWTN field 0 says which.
+// Plays the clutch rasp, taking up (engage) or letting go; silent under 7000 revs
+// (PlayEngageSnd / PlayDisengageSnd).
 static void shiftPlaySwtn(const EngineCtlMix* m, bool engage)
 {
 	const float x = engage ? m->rpmFrom : m->sndRpm;
@@ -579,8 +588,8 @@ static void shiftPlaySwtn(const EngineCtlMix* m, bool engage)
 	       (int)d[3], (int)x);
 }
 
-// UpdateParams: a rasp whose graphs are done is let go, then whatever
-// Shifting flagged this frame plays.
+// Lets go of finished rasps, then plays whatever the gearbox controller flagged
+// this frame.
 static void shiftUpdateParams(const EngineCtlMix* m, int pov)
 {
 	if (!s_sh.pat) return;
@@ -594,7 +603,7 @@ static void shiftUpdateParams(const EngineCtlMix* m, int pov)
 	if (m->upCaught) shiftPlaySwtn(m, true);
 }
 
-// ProcessUpdate: only the pause does anything -- each instance's volume to 0.
+// Mutes the shift sounds under the pause menu; otherwise nothing to do.
 static void shiftProcessUpdate(bool paused)
 {
 	if (!paused) return;
@@ -612,8 +621,8 @@ static void shiftProcessUpdate(bool paused)
 	}
 }
 
-// SetupSFX + SetupLoadData: the pattern's GEAR bank (SHIFTING) and, when the
-// entry names one, the sweetener's (ENGINE).
+// Loads the pattern's GEAR bank (SHIFTING/) and, when the engine's table entry
+// names one, its sweetener bank (ENGINE/).
 static void shiftSetup(const char* audioDir, const ShiftPattern* pat, int engIdx, AudioBus bus)
 {
 	char path[512], name[64];
@@ -648,17 +657,16 @@ static void shiftShutdown(void)
 
 // ---------------------------------------------------------------- spark chatter
 
-// CARSFX_SparkChatter (ctor 0x8009B2AC, SetupSFX 0x8009B424, InitSFX
-// 0x8009B4A4, SubScribeToCallback 0x8009B5EC, SparkChatCreateCallBack
-// 0x8009B634, UpdateMixerOutputs 0x8009B6A0, Destroy 0x8009B70C, UpdateParams
-// 0x8009B7A0, ProcessUpdate 0x8009B870; SPEED2.EXE's ProcessUpdate 0x45F800):
-// the exhaust's backfire pops. One CAR_Sputter instance, from the engine's
-// SWTN_CAR bank (Shift's -- its own SetupLoadData 0x800AF068 loads nothing),
-// lives as long as the car; each SFXMessage 9 (carsim_backfire) flips its
-// trigger field, and its graph plays the sputter. The graph reports back
-// through a CAR_SputOutput instance it makes, tagged with ours, whose first
-// field goes to the mix map (output +8 on, +0xC the value), where an
-// envelope reads it.
+// The exhaust's backfire pops. One CAR_Sputter instance, from the SWTN_CAR bank
+// Shift loaded, lives as long as the car; each backfire flips its trigger field and
+// the graph plays the sputter. The graph reports back through a CAR_SputOutput
+// instance it makes itself, tagged with ours, whose first field goes to the mix map
+// (output +8 on, +0xC the value), where an envelope reads it.
+//
+// CARSFX_SparkChatter: ctor 0x8009B2AC, SetupSFX 0x8009B424, InitSFX 0x8009B4A4,
+// SubScribeToCallback 0x8009B5EC, SparkChatCreateCallBack 0x8009B634,
+// UpdateMixerOutputs 0x8009B6A0, Destroy 0x8009B70C, UpdateParams 0x8009B7A0,
+// ProcessUpdate 0x8009B870 (SPEED2.EXE 0x45F800).
 #define SC_TAG 0x5350   // retail's tag is the CARSFX's own address
 
 typedef struct {
@@ -668,7 +676,7 @@ typedef struct {
 	// +0xB4 + 4: engine, tag, revs, volume, azimuth, 0, 0, torque, trigger,
 	// 0, shifting
 	int32_t   data[11];
-	bool      pending;     // CSTATE +0xE8 (PC +0xF0): EAXTunerCar::SFXMessage 9
+	bool      pending;     // CSTATE +0xE8 (PC +0xF0): a backfire not played yet (SFXMessage 9)
 	int32_t   output;      // +0xF8: CAR_SputOutput's field 0
 	AemsInst  out[4];      // the CAR_SputOutput instances carrying our tag
 	int       logs;        // debug
@@ -676,9 +684,9 @@ typedef struct {
 
 static SparkChatter s_sc;
 
-// SparkChatCreateCallBack, then the member-data client it subscribes
-// (SparkChatUpdateCallBack -> ReceiveSparkChatterInputs): an instance whose
-// field 2 is our tag is ours, and its field 0 is kept.
+// AEMS watch callback: keeps field 0 of the CAR_SputOutput instances whose field 2
+// is our tag. `made` is true when the instance is created, false on an update
+// (SparkChatCreateCallBack, SparkChatUpdateCallBack).
 static void scOutput(AemsInst inst, const int32_t* p, bool made, void* user)
 {
 	(void)user;
@@ -706,7 +714,7 @@ static void scOutput(AemsInst inst, const int32_t* p, bool made, void* user)
 	s_sc.output = p[0];
 }
 
-// SetupSFX + InitSFX.
+// Starts watching for the graph's output and creates the car's one CAR_Sputter.
 static void scSetup(int engIdx)
 {
 	s_sc.swtn = &kSweetener[engIdx < 0x2c && engIdx >= 0 ? engIdx : 0];
@@ -720,9 +728,9 @@ static void scSetup(int engIdx)
 	       (int)s_sc.swtn->vol2);
 }
 
-// UpdateParams: with a backfire pending and the car in neutral or first
-// (CSTATE +0x50), the trigger field goes 0 -> 1 -- from 1, one frame at 0
-// first, the flag kept till then. In any other gear it waits.
+// Fires a pending backfire, but only in neutral or first; in any other gear it
+// waits. The graph triggers on the field going 0 -> 1, so if it is still 1 it is
+// dropped for a frame first.
 static void scUpdateParams(void)
 {
 	if (!s_sc.enabled || !s_sc.pending || !s_sc.inst) return;
@@ -739,8 +747,8 @@ static void scUpdateParams(void)
 	aemsSetMemberData(s_sc.inst, s_sc.data);
 }
 
-// ProcessUpdate: the member data every frame, the volume the map's output 0
-// over the sweetener's own (+8).
+// Refreshes the member data. The volume is the map's output 0 scaled by the
+// sweetener's own.
 static void scProcessUpdate(const EngineCtlMix* m)
 {
 	if (!s_sc.inst) return;
@@ -755,7 +763,7 @@ static void scProcessUpdate(const EngineCtlMix* m)
 	aemsSetMemberData(s_sc.inst, s_sc.data);
 }
 
-// UpdateMixerOutputs.
+// Passes the graph's reported output on to the mix map.
 static void scUpdateMixerOutputs(void)
 {
 	int32_t* o = mixmapObjOut(MIXMAP_SFX_SPARKCHATTER);
@@ -768,7 +776,7 @@ static void scUpdateMixerOutputs(void)
 	}
 }
 
-// Destroy.
+// Lets go of the instance and stops watching.
 static void scShutdown(void)
 {
 	letGo(&s_sc.inst);
@@ -778,17 +786,16 @@ static void scShutdown(void)
 
 // ---------------------------------------------------------------- turbo
 
-// CARSFX_Turbo (ctor 0x800992F4, SetupSFX 0x800995C8, InitSFX 0x8009966C,
+// The turbo: the spool's whine, which climbs while the engine makes torque, and the
+// blow-off valve's chatter when the throttle lets go (FX_TURBO_01, from the turbo
+// level's TURBO bank). A car with no boost curve has no turbo sound.
+// Not ported: AdjustVolume, which silences it in the race coordinator's state 7.
+//
+// CARSFX_Turbo: ctor 0x800992F4, SetupSFX 0x800995C8, InitSFX 0x8009966C,
 // UpdateParams 0x80099834, ProcessUpdate 0x800999C8, PlayBlowoff 0x80099C6C,
 // IsBlowOffDone 0x80099F00, UpdateBlowOff 0x80099F80, StopBlowOff 0x8009A038,
 // PlaySpl 0x8009A0B8, ResetSpool 0x8009A318, UpdateSpool 0x8009A328,
-// SetupLoadData 0x800AEE08): the spool's whine, which climbs while the engine
-// makes torque, and the blow-off valve's chatter when the throttle lets go
-// (FX_TURBO_01, the turbo level's TURBO bank). A car whose physics has no
-// boost curve has no turbo sound.
-//
-// Not ported: AdjustVolume, which silences it while the race coordinator is
-// in its state 7 -- the port's races do not run the coordinator's states yet.
+// SetupLoadData 0x800AEE08.
 typedef struct {
 	const TurboData* ds;   // +0xE0: kTurboData[CARDATAMAPPING[row][level][2]]
 	AemsBank*  bank;       // the player's only
@@ -815,19 +822,20 @@ typedef struct {
 
 static Turbo     s_tb;
 static float     s_tbReportIn;   // debug: every 5 s, where the spool stands
-static uint32_t* s_rng;      // bRandom's state (main.c g_bRandom)
-static uint32_t  s_rngOwn;   // ... or, without one, a private one (port guard)
+static uint32_t* s_rng;      // the game's random state (main.c g_bRandom)
+static uint32_t  s_rngOwn;   // PORT: a private one, used if the caller gives none
 
-// MIN_TORQUE_FOR_BLOWOFF (r13 - 0x77B8).
+// Torque (0..100) under which the engine counts as off boost (r13 - 0x77B8).
 #define MIN_TORQUE_FOR_BLOWOFF 20.0f
-// CSTATE +0xAC, which EAXCar::UpdateRotation (0x8007FE58) sets to 0x200.
+// The graphs' rotation field, a constant in retail too: EAXCar::UpdateRotation
+// (0x8007FE58) sets CSTATE +0xAC to it.
 #define CSTATE_ROTATION 0x200
 
 static int32_t tbQ15(const Turbo* t, int output)  { return mixmapQ15(t->sfxId, output); }
 static int32_t tbAzim(const Turbo* t, int output) { return mixmapAzim(t->sfxId, output); }
 
-// PlaySpl(type, volume, boost, -, rotation): a new spool instance. Only
-// UpdateSpool calls it, with every argument 0, when it has none.
+// Creates the spool's instance. Only turboUpdateSpool calls it, with every argument
+// 0, when there is none (PlaySpl).
 static void turboPlaySpl(Turbo* t, const EngineCtlMix* m, int type, int32_t vol, int32_t boost,
 	int32_t rot)
 {
@@ -842,8 +850,8 @@ static void turboPlaySpl(Turbo* t, const EngineCtlMix* m, int type, int32_t vol,
 	t->spool = aemsCreate(aemsClass("FX_TURBO_01"), t->spoolData);
 }
 
-// PlayBlowoff: type 1, or past three quarters of the spool type 2 or 3 at
-// random, at its level scaled by the spool. The fade line starts at 1.
+// Starts the blow-off: type 1, or type 2 or 3 at random when the spool is over three
+// quarters full, as loud as the spool was full (PlayBlowoff).
 static void turboPlayBlowoff(Turbo* t, const EngineCtlMix* m, int32_t rot)
 {
 	if (!t->enabled || t->blow) return;
@@ -864,14 +872,15 @@ static void turboPlayBlowoff(Turbo* t, const EngineCtlMix* m, int32_t rot)
 	       (int)t->blowVol, t->boost);
 }
 
+// True when the blow-off's graphs have finished or its fade has reached 0.
 static bool turboBlowOffDone(const Turbo* t)
 {
 	if (!t->blow) return true;
 	return aemsRefCount(t->blow) == 1 || t->blowLine.cur == 0.0f;
 }
 
-// UpdateBlowOff: back on the throttle, out of any shift, the blow-off fades
-// out over 150 ms; done, it is let go (StopBlowOff).
+// Fades the blow-off out over 150 ms once the driver is back on the throttle and out
+// of any shift, and lets it go when done (UpdateBlowOff, StopBlowOff).
 static void turboUpdateBlowOff(Turbo* t, const EngineCtlMix* m, float dt)
 {
 	if (!t->blow) return;
@@ -881,9 +890,10 @@ static void turboUpdateBlowOff(Turbo* t, const EngineCtlMix* m, float dt)
 	if (turboBlowOffDone(t)) letGo(&t->blow);
 }
 
-// UpdateSpool: the spool fills by the boost and drains by the bank's decay,
-// capped by the revs (40 % of full at idle, all of it from 1100); pinned at
-// full it fades along a quarter cosine.
+// Fills the spool by this frame's boost, or drains it by the bank's decay when there
+// is none, and works out its volume. The revs cap it: 40 % of full up to 1000 rpm,
+// all of it from 1100. While it sits at the cap, its volume slowly fades along a
+// quarter cosine (UpdateSpool).
 static void turboUpdateSpool(Turbo* t, const EngineCtlMix* m, float dt, bool paused)
 {
 	if (!t->spool) {
@@ -919,8 +929,8 @@ static void turboUpdateSpool(Turbo* t, const EngineCtlMix* m, float dt, bool pau
 	}
 }
 
-// UpdateParams: the boost is the engine's torque over 20 (of 100); falling
-// back under 20 blows off and empties the spool.
+// Runs the turbo: torque over 20 (of 100) builds boost, and falling back under it
+// sets off the blow-off and empties the spool (UpdateParams).
 static void turboUpdateParams(Turbo* t, const EngineCtlMix* m, float dt, bool paused)
 {
 	if (!t->enabled) return;
@@ -945,8 +955,8 @@ static void turboUpdateParams(Turbo* t, const EngineCtlMix* m, float dt, bool pa
 	}
 }
 
-// ProcessUpdate: this frame's volumes off the mix map (the blow-off's type 1
-// on output 1, types 2 and 3 on 2; the spool on 0), the boost and the revs.
+// Sends this frame's volumes, boost and revs to the live instances. Mix map outputs:
+// 0 the spool, 1 blow-off type 1, 2 blow-off types 2 and 3.
 static void turboProcessUpdate(Turbo* t, const EngineCtlMix* m)
 {
 	if (t->blow) {
@@ -965,9 +975,8 @@ static void turboProcessUpdate(Turbo* t, const EngineCtlMix* m)
 	}
 }
 
-// SetupSFX and InitSFX: the turbo level's dataset (GetUpgradeLevel(TURBO) of
-// the car's own DriverInfo), and the turbo on only when the car's boost curve
-// (CarPhysicsInfo +0x224, nine points) rises above 0.
+// Picks the dataset for the car's turbo level and resets the state. The turbo is
+// only enabled if the car's nine-point boost curve rises above 0 (SetupSFX, InitSFX).
 static void turboInit(Turbo* t, int row, int level, const float* curve)
 {
 	t->level = level;
@@ -980,7 +989,7 @@ static void turboInit(Turbo* t, int row, int level, const float* curve)
 	t->delta = 0.0f;
 	t->enabled = t->boostMax != 0.0f;
 	if (t->enabled) {
-		// The Average(3) at +0x198 InitSFX flushes nothing reads.
+		// Retail also flushes an Average(3) at +0x198 here, which nothing reads.
 		t->capped = 0;
 		t->state = 0;
 		t->blow = t->spool = NULL;
@@ -989,7 +998,7 @@ static void turboInit(Turbo* t, int row, int level, const float* curve)
 	       t->enabled ? "on" : "no boost curve, off");
 }
 
-// The player's: SetupSFX, SetupLoadData (TURBO) and InitSFX.
+// Sets up the player's turbo and loads its TURBO bank.
 static void turboSetup(const char* audioDir, int row, int level, const float* curve, AudioBus bus)
 {
 	char path[512], name[64];
@@ -1040,8 +1049,7 @@ static void turboShutdown(Turbo* t)
 // the remote player's one voice (DriverInfo +0x8E0), which a single-player
 // game never has.
 
-// smooth<int> (0x80302E50): toward `target`, at most `up` higher or `down`
-// lower than `prev`.
+// Moves prev toward target by at most `up` or `down` a call (smooth<int> 0x80302E50).
 static int32_t smoothi(int32_t prev, int32_t target, int32_t up, int32_t down)
 {
 	if (prev + up < target) return prev + up;
@@ -1049,8 +1057,8 @@ static int32_t smoothi(int32_t prev, int32_t target, int32_t up, int32_t down)
 	return target;
 }
 
-// Slope (Initialize 0x80085404, Regenerate 0x800854E0) from 0 at x0 to 1 at
-// x1, flat either side.
+// Where x sits between x0 and x1, as 0..1 clamped (Slope: Initialize 0x80085404,
+// Regenerate 0x800854E0).
 static float slopeValue(float x0, float x1, float x)
 {
 	if (fabsf(x1 - x0) < 1e-6f) x1 += 1e-6f;
@@ -1060,6 +1068,9 @@ static float slopeValue(float x0, float x1, float x)
 	return t;
 }
 
+// One car's skids: the wheel and skid controllers' state, and the SFX itself. In the
+// controllers' arrays side 0 is the right and 1 the left, except terrain; the SFX's
+// arrays go by voice.
 typedef struct {
 	// SFXCTL_Wheel
 	float   rSlip[2];     // +0x90 / +0x94: wheels 1 and 2's slip pairs, summed, those down
@@ -1076,14 +1087,14 @@ typedef struct {
 	int32_t mag[2][3];    // +0x194: [0] the right side's spin, slide, lock; [1] the left's
 	float   timer[2];     // +0x1AC / +0x1B0: how long the side's grip has been past the limit
 	int32_t over[2];      // +0x1B4 / +0x1B8: how far past, 0..1024
-	int32_t slide[2];     // +0x1BC / +0x1C0
-	int32_t back[2];      // +0x1C4 / +0x1C8
+	int32_t slide[2];     // +0x1BC / +0x1C0: the smoothed sideways part of `over`, right, left
+	int32_t back[2];      // +0x1C4 / +0x1C8: the smoothed backwards part, right, left
 	// CARSFX_Skids
 	AemsBank* bank;       // the player's only
 	bool      enabled;    // +0xA0: InitSFX ran
 	int       voices;     // +0xC4: 2 the player's, 1 an opponent's
 	int       drift;      // r13 - 0x7798: SetupLoadData's drift flag
-	AemsInst  voice[2];   // +0xB0
+	AemsInst  voice[2];   // +0xB0, FX_SKID
 	int32_t   scale[2][3];    // +0xC8: each layer's level for the side's terrain
 	int32_t   mags[2][3];     // +0xF8: GetSkidMag(voice, layer, voices)
 	int32_t   data[2][17];    // FX_SKID's member data
@@ -1100,16 +1111,17 @@ static float s_skEventIn;    // debug: at most once a second, a skid starting or
 static int32_t skQ15(const Skids* sk, int output)  { return mixmapQ15(sk->sfxId, output); }
 static int32_t skAzim(const Skids* sk, int output) { return mixmapAzim(sk->sfxId, output); }
 
-// g_IsTruck (eSND_CAR_TYPES 9, 0xD, 0xE, 0x14, 0x15, the SUVs), the same rows
-// as GetCartypeEngGroup's (0x8007EC2C) group 2, which picks the bank.
+// True for the SUVs (g_IsTruck: eSND_CAR_TYPES rows 9, 0xD, 0xE, 0x14, 0x15), which
+// have their own skid bank and tuning.
 static bool isTruck(int row)
 {
 	return row == 0x9 || row == 0xd || row == 0xe || row == 0x14 || row == 0x15;
 }
 
-// SFXCTL_Wheel::UpdateTireParams: GenerateWheelPosition (the player's only:
-// the AICar state's map has no wheel positions), GenerateTerrainTypes, then
-// each side's slip summed over its wheels on the ground.
+// Reads the wheels: each side's terrain, grip use and slip, summed over its wheels
+// on the ground. For the player it also places the map's two 3D wheel points, 1.5 m
+// ahead and 0.8 m to each side; an opponent's map has none
+// (SFXCTL_Wheel::UpdateTireParams).
 static void wheelUpdate(Skids* sk, const CarSfxIn* in)
 {
 	if (sk == &s_sk) {
@@ -1136,14 +1148,14 @@ static void wheelUpdate(Skids* sk, const CarSfxIn* in)
 	}
 }
 
-// GetTerrainType(voice, 2): the voice's side.
+// The terrain under a voice's side (GetTerrainType).
 static int skidTerrain(const Skids* sk, int voice)
 {
 	return (voice & 1) ? sk->terrain[1] : sk->terrain[0];
 }
 
-// GetSkidMag(voice, layer, voices): two voices, voice 0 the left side and 1
-// the right; one, the mean of the two.
+// A layer's level (0 spin, 1 slide, 2 lock) for a voice. With two voices, voice 0 is
+// the left side and 1 the right; with one, it is the mean of both (GetSkidMag).
 static int32_t skidMag(const Skids* sk, int voice, int layer, int voices)
 {
 	if (layer < 0 || layer > 2) return 0;
@@ -1152,8 +1164,8 @@ static int32_t skidMag(const Skids* sk, int voice, int layer, int voices)
 	return sk->mag[voice == 0 ? 1 : 0][layer];
 }
 
-// SFXCTL_Skid::GenerateSkidNoise for one side's grip: past the limit on
-// either wheel for longer than gripTime, how far past it, 0..1024.
+// How far past the grip limit a side's worse wheel is, 0..1024, once it has been
+// there for longer than gripTime. gA and gB are the side's two wheels.
 static int32_t skidOver(Skids* sk, int side, float gA, float gB, float speed, float dt)
 {
 	const SkidParams* p = sk->p;
@@ -1178,7 +1190,8 @@ static float clampf(float v, float lo, float hi)
 	return v;
 }
 
-// SFXCTL_Skid::GenerateSkidNoise: the six levels.
+// Works out the six levels, spin / slide / lock for each side, into sk->mag
+// (SFXCTL_Skid::GenerateSkidNoise 0x8008E9F4).
 static void skidGenerate(Skids* sk, const CarSfxIn* in, float dt)
 {
 	const SkidParams* p = sk->p;
@@ -1248,8 +1261,8 @@ static void skidGenerate(Skids* sk, const CarSfxIn* in, float dt)
 			sk->mag[s][l] = clampi(sk->mag[s][l], 0, 0x400);
 }
 
-// SFXCTL_Skid::UpdateParams: the levels, and the outputs the map reads -- the
-// sides' mean of each layer, and the loudest of those x 32.
+// Updates the levels and writes the outputs the mix map reads: 0..2 each layer's mean
+// over both sides, 3 the loudest of those x 32 (SFXCTL_Skid::UpdateParams).
 static void skidCtlUpdate(Skids* sk, const CarSfxIn* in, float dt)
 {
 	skidGenerate(sk, in, dt);
@@ -1263,9 +1276,8 @@ static void skidCtlUpdate(Skids* sk, const CarSfxIn* in, float dt)
 	o[3] = clampi(peak << 5, 0, 0x7fff);
 }
 
-// CalculateUndersteerFactor (0x80224F00): the front tyres' sideways slip
-// against the steering, over the speed. CalculateOversteerFactor
-// (0x80224FB4): the rear's. CARSFX_Skids takes both as ints.
+// How much the front tyres slip sideways against the steering, relative to the speed
+// (CalculateUndersteerFactor 0x80224F00). The skid graph takes it as an int.
 static float understeer(const CarSfxIn* in)
 {
 	const float front = (in->wheel[0].slip[1] + in->wheel[1].slip[1]) * 0.5f;
@@ -1274,15 +1286,17 @@ static float understeer(const CarSfxIn* in)
 	return 0.0f;
 }
 
+// The same for the rear tyres, whatever the steering (CalculateOversteerFactor
+// 0x80224FB4).
 static float oversteer(const CarSfxIn* in)
 {
 	if (in->vfwd <= 0.0f || in->speed <= 1.0f) return 0.0f;
 	return fabsf((in->wheel[3].slip[1] + in->wheel[2].slip[1]) * 0.5f) / in->speed;
 }
 
-// CARSFX_Skids::UpdateParams: each voice's level for its side's terrain --
-// grass, deep water and plants quieter -- nothing for a side with no wheel
-// down, and its three layers.
+// Sets each voice's scale for the terrain under its side (grass, deep water and
+// plants are quieter, no wheel down is silent) and picks up its three layers
+// (CARSFX_Skids::UpdateParams).
 static void skidsUpdateParams(Skids* sk)
 {
 	if (!sk->enabled) return;
@@ -1290,9 +1304,8 @@ static void skidsUpdateParams(Skids* sk)
 		const int t = skidTerrain(sk, i);
 		const int32_t sc = (t < 0xe || (0xf < t && t != 0x16)) ? 0x7fff : SKID_QUIET_TERRAIN_TYPE_SCALE;
 		for (int l = 0; l < 3; l++) sk->scale[i][l] = sc;
-		// CSTATE +0x14: the PlayerCar state (1) silences either side with no
-		// wheel down, the AICar state (2) its one voice while the left side
-		// has none.
+		// The player's voices each follow their own side. An opponent's one voice
+		// follows the left side only, a retail quirk (CSTATE +0x14 picks which).
 		const bool down = sk == &s_sk ? (i == 0 ? sk->lDown : sk->rDown) : sk->lDown;
 		if (!down)
 			for (int l = 0; l < 3; l++) sk->scale[i][l] = 0;
@@ -1300,13 +1313,13 @@ static void skidsUpdateParams(Skids* sk)
 	}
 }
 
-// CARSFX_Skids::ProcessUpdate: each voice's three volumes off its side of the
-// mix map's six outputs (the left on 3 / 5 / 4, the right on 0 / 2 / 1), its
-// azimuth, the levels, the yaw in degrees, the speed in mph, the under- and
-// oversteer, and whether the side is on dirt or gravel.
+// Fills in each voice's member data: the three volumes from its side's mix map
+// outputs, azimuth, levels, yaw in degrees, speed in mph, under- and oversteer, and
+// whether the side is on dirt or gravel (CARSFX_Skids::ProcessUpdate).
 static void skidsProcessUpdate(Skids* sk, const CarSfxIn* in)
 {
 	if (!sk->enabled) return;
+	// Map outputs per voice, for the spin, slide and lock volumes, then the azimuth.
 	static const int8_t kOut[2][3] = { { 3, 5, 4 }, { 0, 2, 1 } };
 	static const int8_t kAzim[2] = { 3, 1 };
 	for (int i = 0; i < sk->voices && i < 2; i++) {
@@ -1327,12 +1340,10 @@ static void skidsProcessUpdate(Skids* sk, const CarSfxIn* in)
 	}
 }
 
-// SFXCTL_Skid::SetupCTL / InitCTL, and CARSFX_Skids' SetupSFX, InitSFX and
-// InitSkids: the car's own skid tuning (a car's or a truck's, the drift one
-// in a drift race), `voices` FX_SKID instances (2 for the player, 1 for an
-// opponent), every level 0, the layers' pitches at 0x1000. InitCTL flushes
-// the right side's spin average twice and the left's never, so the left one
-// starts empty. Without the player's bank there are no voices.
+// Resets a car's skids and creates its FX_SKID instances: `voices` is 2 for the
+// player, 1 for an opponent. The tuning is a car's or a truck's, the drift one in a
+// drift race. Without the player's bank there are no voices. (SFXCTL_Skid SetupCTL /
+// InitCTL, CARSFX_Skids SetupSFX / InitSFX / InitSkids.)
 static void skidsInit(Skids* sk, int row, bool drift, int voices, uint32_t sfxId, uint32_t ctlId,
 	const char* who)
 {
@@ -1351,6 +1362,8 @@ static void skidsInit(Skids* sk, int row, bool drift, int voices, uint32_t sfxId
 		avgInit(&sk->lockAvg[s], 5);
 		avgFlush(&sk->lockAvg[s], 0.0f);
 	}
+	// Only the right side's spin average is flushed: retail's InitCTL flushes that
+	// one twice and never the left's.
 	avgFlush(&sk->spinAvg[0], 0.0f);
 	if (!s_sk.bank) return;
 	const AemsClass cls = aemsClass("FX_SKID");
@@ -1358,7 +1371,7 @@ static void skidsInit(Skids* sk, int row, bool drift, int voices, uint32_t sfxId
 		int32_t* d = sk->data[i];
 		memset(d, 0, sizeof(sk->data[i]));
 		d[7] = clampi(sk->drift, 0, 3);
-		d[8] = d[9] = d[10] = 0x1000;
+		d[8] = d[9] = d[10] = 0x1000;   // the three layers' pitches
 		sk->voice[i] = aemsCreate(cls, d);
 	}
 	sk->enabled = true;
@@ -1366,8 +1379,8 @@ static void skidsInit(Skids* sk, int row, bool drift, int voices, uint32_t sfxId
 	       voices, sk->voice[0] ? "ok" : "none", voices > 1 ? (sk->voice[1] ? "ok" : "none") : "-");
 }
 
-// The player's, with SetupLoadData (SKIDS): a car's or a truck's bank, the
-// drift ones only in a drift race, which the opponents' play through too.
+// Loads the skid bank, a car's or a truck's, for a drift race or not, and sets up
+// the player's skids. The opponents play through the same bank.
 static void skidsSetup(const char* audioDir, int row, bool drift, AudioBus bus)
 {
 	static const char* const kSkidBank[4] = {
@@ -1419,9 +1432,9 @@ static void skidsReport(const CarSfxIn* in, float dt)
 }
 
 // ---------------------------------------------------------------- road / wind
-//
-// The tyres rolling on the road and the air past the car, the PlayerCar
-// state's SFX 6 and 7, out of the two IG_GLOBAL banks:
+// Two loops that rise with the speed, the tyres on the road and the air past the car,
+// plus the wind of the weather. All three are the PlayerCar state's own SFX, out of
+// two IG_GLOBAL banks:
 //
 //   CARSFX_RoadNoise (6)  a side's loop for the terrain under it
 //                         (FX_ROADNOISE, sample LoopID(terrain)), its rumble
@@ -1446,9 +1459,10 @@ static void skidsReport(const CarSfxIn* in, float dt)
 // Not ported: the wind's two 3D points (SFXCTL_3DLeft/RightWindPos), which
 // MAPOUTPUT never reads.
 
-// RoadNoiseVolumes (0x80355E1C): each loop's level.
+// Volume of each road noise loop, by loop id (RoadNoiseVolumes 0x80355E1C).
 static const int32_t kRoadNoiseVolumes[8] = { 15000, 24000, 32000, 24000, 24000, 5000, 19000, 32500 };
 
+// The arrays are [right, left].
 typedef struct {
 	AemsBank* bank;          // IG_GLOBAL/ROADNOISE_00_MB
 	bool      enabled;       // +0xA0: InitSFX ran
@@ -1459,11 +1473,11 @@ typedef struct {
 	int32_t   rumbleData[2][7];
 	int32_t   loopData[2][7];
 	int32_t   transData[2][7];
-	int       terrain[2];    // +0xDC / +0xD8
-	int       oldTerrain[2]; // +0xE4 / +0xE0
+	int       terrain[2];    // +0xDC / +0xD8, eTerrainType under the side
+	int       oldTerrain[2]; // +0xE4 / +0xE0, last frame's
 	bool      changed[2];    // +0xEC / +0xE8
-	int       loopId[2];     // +0xF8 / +0xFC
-	int32_t   vol[2];       // +0x100 / +0x104
+	int       loopId[2];     // +0xF8 / +0xFC, rnLoopId(terrain), -1 none
+	int32_t   vol[2];       // +0x100 / +0x104, 0..32000
 	int32_t   pitch[2];      // +0x108 / +0x10C
 	float     mph;           // Car +0x440 x 2.237, as GenerateRoadNoise read it
 } RoadNoise;
@@ -1488,8 +1502,9 @@ static WindNoise   s_wn;
 static WindWeather s_ww;
 static float     s_rwReportIn;   // debug: every 5 s, the levels
 static int       s_rnTransLogs;  // debug: the first 40 transitions are logged
-// PlayTransition's stitch counts, r13 - 0x77AC (right) and - 0x77B0 (left):
-// globals, so they carry on from one world to the next.
+// Stitches started so far, right and left; they pick the next stitch's id. Retail
+// keeps them in globals (r13 - 0x77AC, - 0x77B0), so they carry on from one world to
+// the next.
 static int       s_rnStitchCount[2];
 
 static int32_t rnQ15(int output)  { return mixmapQ15(MIXMAP_SFX_ROADNOISE, output); }
@@ -1498,14 +1513,14 @@ static int32_t wnQ15(int output)  { return mixmapQ15(MIXMAP_SFX_WINDNOISE, outpu
 static int32_t wnAzim(int output) { return mixmapAzim(MIXMAP_SFX_WINDNOISE, output); }
 static int32_t wwQ15(int output)  { return mixmapQ15(MIXMAP_SFX_WINDWEATHER, output); }
 
-// Slope::GetValue (0x80085488): y0 at x0 to y1 at x1, flat either side.
+// Straight line from y0 at x0 to y1 at x1, flat either side (Slope::GetValue 0x80085488).
 static float slopeY(float y0, float y1, float x0, float x1, float x)
 {
 	return y0 + slopeValue(x0, x1, x) * (y1 - y0);
 }
 
-// Graph::GetValue (0x801A5214) over road noise's speed-to-level graph
-// (r13 - 0x5220): straight between its points, flat past either end.
+// Road noise level for the speed: straight between the table's points, flat past
+// either end (Graph::GetValue 0x801A5214 on the graph at r13 - 0x5220).
 static float rnSpeedToVol(float mph)
 {
 	static const float k[5][2] = {
@@ -1518,7 +1533,7 @@ static float rnSpeedToVol(float mph)
 	return k[4][1];
 }
 
-// GetSndLoopIDForTerrainType (0x8009BA28).
+// The loop to play for an eTerrainType, -1 none (GetSndLoopIDForTerrainType 0x8009BA28).
 static int rnLoopId(int t)
 {
 	switch (t) {
@@ -1534,19 +1549,19 @@ static int rnLoopId(int t)
 	}
 }
 
-// GetSndOnToTransitionIDForTerrainType (0x8009BB04) and
-// GetSndOffOfTransitionIDForTerrainType (0x8009BB50).
+// The one-shot for driving on to, or off, an eTerrainType, -1 none
+// (GetSndOnToTransitionIDForTerrainType 0x8009BB04, GetSndOffOf... 0x8009BB50).
 static int rnOnTo(int t)  { return t == 11 ? 0 : t == 14 ? 2 : t == 16 ? 0 : -1; }
 static int rnOffOf(int t) { return (t == 11 || t == 16) ? 1 : -1; }
 
-// GetRoadNoiseTransitionVol (0x800880A8).
+// The volume of a transition one-shot, by its id (GetRoadNoiseTransitionVol 0x800880A8).
 static int32_t rnTransitionVol(int id)
 {
 	return (id == 0 || id == 1) ? 0x3c8c : id == 2 ? 26000 : 0x7fff;
 }
 
-// The length of a side's slip pair: frsqrte and two Newton steps over a sum
-// of squares past 5e-11, else 0.
+// The length of a side's slip pair, 0 when it is tiny (retail's square root needs that
+// guard).
 static float rnSlipLen(const float* s)
 {
 	const float q = s[0] * s[0] + s[1] * s[1];
@@ -1555,10 +1570,9 @@ static float rnSlipLen(const float* s)
 
 static float rnMin(float v, float hi) { return v > hi ? hi : v; }
 
-// CARSFX_RoadNoise::GenerateRoadNoise (0x8009D0F0). The graph's level goes
-// through a unity master (x 0x7fff >> 15); the right side's level has an
-// x1.1 where the left's has its grip, and both sides' pitches have their own
-// grip.
+// Sets each side's volume and pitch from the speed, raised a little by its slip and
+// grip use (GenerateRoadNoise 0x8009D0F0). Retail quirk: the right side's volume gets
+// a flat x1.1 where the left's follows its grip.
 static void rnGenerate(const CarSfxIn* in)
 {
 	s_rn.mph = in->speed * 2.237f;
@@ -1582,9 +1596,8 @@ static void rnGenerate(const CarSfxIn* in)
 	s_rn.pitch[1] = (int32_t)rnMin(pL, 6000.0f);
 }
 
-// CARSFX_RoadNoise::GenTerrainType (0x8009D548): each side's terrain off
-// SFXCTL_Wheel, and whether it changed. Both start at 0, so the first frame
-// is a change.
+// Reads the terrain under each side and notes whether it changed. Both start at 0,
+// so the first frame counts as a change (GenTerrainType 0x8009D548).
 static void rnGenTerrain(void)
 {
 	const int t[2] = { s_sk.terrain[1], s_sk.terrain[0] };
@@ -1595,7 +1608,7 @@ static void rnGenTerrain(void)
 	}
 }
 
-// CARSFX_RoadNoise::Play (0x8009D5D4): the side's loop, anew.
+// Starts a side's road loop, replacing the one it had (Play 0x8009D5D4).
 static void rnPlay(int loop, int left)
 {
 	if (!s_rn.enabled) return;
@@ -1607,14 +1620,11 @@ static void rnPlay(int loop, int left)
 	s_rn.loop[left] = aemsCreate(aemsClass("FX_ROADNOISE"), d);
 }
 
-// CARSFX_RoadNoise::PlayTransition (0x8009CB30): the side's one-shot, at
-// RoadNoiseTransitionVolSlope's level (0x803A524C) and
-// RoadNoiseTransitionPitchSlope's pitch (0x803A5268). Then, if the side has
-// no stitch playing, the next of 0x4E..0x51 by its count. Its SND_Params are
-// all zero: Play's 0x7FFF and 0x1000 stores land on the same words as the
-// zeros after them, so it starts silent and takes its level from
-// ProcessUpdate's first Update. A stitch that is not there (port-only guard;
-// retail news it regardless) leaves the side free for the next.
+// Plays the one-shot for a side driving on to or off a terrain, its volume and pitch
+// rising from 12 to 60 mph. If the side has no stitch playing it also starts the next
+// of 0x4E..0x51, silent until rnStitchUpdate gives it its level
+// (PlayTransition 0x8009CB30).
+// PORT: a stitch that can't be made leaves the side free for the next one.
 static void rnPlayTransition(int id, int left)
 {
 	if (!s_rn.enabled) return;
@@ -1649,10 +1659,8 @@ static void rnPlayTransition(int id, int left)
 	}
 }
 
-// ProcessUpdate's stitch half for one side (+0xD4 left, +0xD0 right): gone
-// once it has stopped playing, else updated at its mix map output's level
-// and azimuth (7 left, 6 right) and pitch 0, which the samples ignore: they
-// keep the pitch they started with.
+// Updates one side's stitch, or frees it once it has stopped. The pitch passed is 0
+// because the samples ignore it: they keep the one they started with.
 static void rnStitchUpdate(int left)
 {
 	ColsfxStitch** w = &s_rn.stitch[left];
@@ -1667,9 +1675,8 @@ static void rnStitchUpdate(int left)
 	colsfxStitchUpdate(*w, p);
 }
 
-// The terrain-change half of ProcessUpdate for one side: its new loop (or
-// none), then, with a wheel down, the transition off the old terrain or else
-// on to the new one.
+// When a side's terrain changed: starts its new loop (or none) and, with a wheel
+// down, the one-shot for leaving the old terrain, or else for reaching the new one.
 static void rnTerrainChange(int left)
 {
 	if (!s_rn.changed[left]) return;
@@ -1687,6 +1694,7 @@ static void rnTerrainChange(int left)
 		rnPlayTransition(onTo, left);
 }
 
+// Writes volume, pitch and azimuth into a road noise instance.
 static void rnSet(AemsInst inst, int32_t* d, int32_t vol, int32_t pitch, int32_t azim)
 {
 	if (!inst) return;
@@ -1696,8 +1704,7 @@ static void rnSet(AemsInst inst, int32_t* d, int32_t vol, int32_t pitch, int32_t
 	aemsSetMemberData(inst, d);
 }
 
-// While paused, a transition still sounding (refcount > 1) goes silent at
-// the pause's pitch.
+// Silences a transition still sounding while the game is paused.
 static void rnTransPause(int left)
 {
 	AemsInst t = s_rn.trans[left];
@@ -1710,9 +1717,9 @@ static void rnTransPause(int left)
 	aemsSetMemberData(t, d);
 }
 
-// CARSFX_RoadNoise::ProcessUpdate (0x8009C224). Retail's quirks, kept: the
-// right loop's pitch is not pause-adjusted, the right rumble takes the left
-// side's level, and the dirt flag ([5]) is only ever set.
+// Plays both sides' loops, rumbles and stitches (ProcessUpdate 0x8009C224). Retail
+// quirks kept: the right loop's pitch ignores the pause, the right rumble takes the
+// left side's level, and the dirt flag ([5]) is set but never cleared.
 static void rnProcessUpdate(void)
 {
 	if (!s_rn.enabled) return;
@@ -1743,8 +1750,8 @@ static void rnProcessUpdate(void)
 			s_rn.loopData[s][5] = 1;
 }
 
-// CARSFX_WindNoise::UpdateParams (0x8009DD10): the speed, 2..40 m/s (past 40
-// it reads 39.95), as a fraction of 40.
+// Wind level as a fraction of 40 m/s, from 2 m/s up (UpdateParams 0x8009DD10). Over
+// 40 it uses 39.95, as retail does.
 static void wnUpdateParams(const CarSfxIn* in)
 {
 	if (!s_wn.enabled) return;
@@ -1756,8 +1763,8 @@ static void wnUpdateParams(const CarSfxIn* in)
 	s_wn.vol = (int32_t)(f * 32767.0f);
 }
 
-// CARSFX_WindNoise::UpdateCSISParams (0x8009E2A4), under gfWindMasterVolume
-// (0x7fff).
+// Sends the wind's volumes, pitch and azimuths to its instance (UpdateCSISParams
+// 0x8009E2A4). The x 0x7fff is retail's master wind volume, gfWindMasterVolume.
 static void wnUpdateCsis(void)
 {
 	if (!s_wn.enabled || !s_wn.wind) return;
@@ -1773,19 +1780,16 @@ static void wnUpdateCsis(void)
 	aemsSetMemberData(s_wn.wind, d);
 }
 
-// CARSFX_WindWeather::UpdateParams (0x8009E664), outside the race
-// coordinator's Loading state (RCState 1; the port runs no SFX then):
-// WeatherWindVolSlope (0x803A52C8), Slope(1, 0.25, 0, 70) built at
-// 0x800B91F0, of the speed in mph (Car +0x440 x 2.237) -- the whole wind at a
-// standstill, a quarter of it from 70 mph.
+// Weather wind level for the speed: full at a standstill, a quarter from 70 mph, where
+// the car's own wind drowns it (CARSFX_WindWeather::UpdateParams 0x8009E664, slope
+// WeatherWindVolSlope 0x803A52C8).
 static void wwUpdateParams(const CarSfxIn* in)
 {
 	if (!s_ww.inst) return;
 	s_ww.vol = slopeY(1.0f, 0.25f, 0.0f, 70.0f, in->speed * 2.237f);
 }
 
-// CARSFX_WindWeather::ProcessUpdate (0x8009E7DC): [0] the level, [2] 4000;
-// [1] stays at Play's 0.
+// Sends the weather wind's level (ProcessUpdate 0x8009E7DC). [1] stays 0.
 static void wwProcessUpdate(void)
 {
 	if (!s_ww.inst) return;
@@ -1795,9 +1799,10 @@ static void wwProcessUpdate(void)
 	aemsSetMemberData(s_ww.inst, s_ww.data);
 }
 
-// CARSFX_RoadNoise's InitSFX (0x8009BD8C) and SetupLoadData (0x800AEB50): a
-// rumble a side, sample 4, its loops waiting on the first terrain; and
-// CARSFX_WindNoise's InitSFX (0x8009DBAC), its one FX_WIND.
+// Loads the road noise and wind banks and starts what plays all the time: a rumble a
+// side (sample 4), the car's wind and the weather's. The road loops wait for the first
+// terrain. (CARSFX_RoadNoise InitSFX 0x8009BD8C and SetupLoadData 0x800AEB50,
+// CARSFX_WindNoise InitSFX 0x8009DBAC.)
 static void roadWindSetup(const char* audioDir, AudioBus roadBus, AudioBus windBus)
 {
 	char path[512];
@@ -1823,8 +1828,7 @@ static void roadWindSetup(const char* audioDir, AudioBus roadBus, AudioBus windB
 		s_wn.enabled = true;
 		s_wn.data[2] = 0x1000;
 		s_wn.wind = aemsCreate(aemsClass("FX_WIND"), s_wn.data);
-		// CARSFX_WindWeather::Play (0x8009E6EC), which retail calls from its
-		// first UpdateParams; the port's SFX first run in the world, so here.
+		// Retail starts it on its first UpdateParams (Play 0x8009E6EC).
 		s_ww.inst = aemsCreate(aemsClass("FX_WIND_Weather"), s_ww.data);
 	} else {
 		sfxLog("wind: no %s -- the wind silent (tools/abk3ds.py)", path);
@@ -1872,32 +1876,22 @@ static void roadWindReport(float dt)
 
 // ---------------------------------------------------------------- rain
 
-// CARSFX_Rain (Speed.elf 0x800A1668..0x800A1CF0, SetupLoadData 0x800AF98C;
-// tools/re/wip315/carsfx_rain_ps.c), the PlayerCar state's SFX 9 (TASKS.md
-// #315): the rain on the car, one Csis FX_Weather out of IG_GLOBAL/FX_Rain_MB
-// (data group 11), and the thunder, a NIS stream (speech.h).
+// The rain drumming on the car, one FX_Weather from IG_GLOBAL/FX_Rain_MB, and the
+// thunder, which is a NIS stream (speech.h). Retail's CARSFX_Rain, SFX 9 of the
+// PlayerCar state (0x800A1668..0x800A1CF0, SetupLoadData 0x800AF98C).
 //
-//   UpdateParams  the view's Rain intensity (+0x1F0) over 0.001 plays it, at
-//                 or under it stops it: member [5] set, a 10 s fade, then the
-//                 instance goes. Over 0.25, with no world data streaming, a
-//                 timer asks for thunder: at once the first time, then
-//                 bRandom(20) + 25 s on -- and after each wait a counter
-//                 runs 32 frames past it before the next ask.
-//   QueueWeatherStream  QueStream(4, "THUNDERSTRM", intensity < 0.5 ? 1 : 2)
-//                 while the NIS module is done playing, the race coordinator
-//                 is not in states 2, 3 or 7 and the game mode is not 8.
-//   ProcessUpdate members {inside the car (hood or bumper camera), 0, its
-//                 Q15 out of the map's output 1 inside or 0 outside, 7000,
-//                 0}; [5] is Stop's.
-//   UpdateMixerOutputs  output +0xC is 1 while it plays and is not stopping.
+// The rain plays while the intensity is over 0.001 and fades out over 10 s when it
+// drops. Over 0.25, with nothing streaming in, thunder is asked for: at once the first
+// time, then every 25 to 45 s, plus a 32-frame counter after each wait. Intensity 0.5
+// and up picks the heavier thunder.
 //
-// PORT: QueStream's own gate (r13 - 0x78EC, set by the NIS player) is not
-// ported, and IsStrmQueued is always false (the port's NIS stream plays at
-// once). Game mode 8 has no counterpart in the port.
+// PORT: retail's QueStream has a gate of its own (r13 - 0x78EC, set by the NIS player)
+// that is not ported, and its IsStrmQueued is always false here because the port's
+// stream plays at once.
 typedef struct {
 	AemsBank* bank;          // IG_GLOBAL/FX_Rain_MB
 	AemsInst  inst;          // +0xD0: its Csis instance
-	int32_t   data[6];       // +0xD0 + 4: the member data
+	int32_t   data[6];       // +0xD0 + 4: inside the car, 0, volume, 7000, 0, stop
 	float     rain, oldRain; // +0xB0 / +0xB4: the view's intensity, now and last frame
 	float     t, next;       // +0xB8 / +0xBC: the thunder timer and its wait
 	int       queued;        // +0xC0: a thunder stream asked for
@@ -1909,6 +1903,7 @@ typedef struct {
 
 static RainSfx s_rs;
 
+// Loads the rain bank. The sound itself starts with the rain.
 static void rsSetup(const char* audioDir, AudioBus bus)
 {
 	char path[512];
@@ -1918,7 +1913,7 @@ static void rsSetup(const char* audioDir, AudioBus bus)
 	sfxLog("rain sound: %s", s_rs.bank ? "FX_Rain_MB loaded" : "no FX_Rain_MB -- the rain silent (tools/abk3ds.py)");
 }
 
-// Play (0x800A1764): a new FX_Weather, its members zeroed.
+// Starts the rain sound (Play 0x800A1764).
 static void rsPlay(void)
 {
 	if (s_rs.inst) {
@@ -1933,7 +1928,7 @@ static void rsPlay(void)
 	sfxLog("rain sound: play at intensity %.2f%s", s_rs.rain, s_rs.inst ? "" : " -- FX_Weather not created");
 }
 
-// Stop (0x800A186C).
+// Asks the rain sound to fade out over 10 s (Stop 0x800A186C).
 static void rsStop(void)
 {
 	if (!s_rs.inst) return;
@@ -1944,7 +1939,8 @@ static void rsStop(void)
 	sfxLog("rain sound: stop, a 10 s fade");
 }
 
-// QueueWeatherStream (0x800A1948).
+// Plays a thunder clip, unless the race state forbids it or a NIS stream is already
+// playing (QueueWeatherStream 0x800A1948).
 static void rsQueueWeatherStream(const CarSfxIn* in)
 {
 	if (s_rs.queued == 1 || !in->weatherStreamOk) return;
@@ -1960,7 +1956,8 @@ static void rsQueueWeatherStream(const CarSfxIn* in)
 	s_rs.queued = 1;
 }
 
-// UpdateParams (0x800A1A48).
+// Starts and stops the rain with the intensity and times the thunder
+// (UpdateParams 0x800A1A48).
 static void rsUpdateParams(const CarSfxIn* in, float dt)
 {
 	s_rs.oldRain = s_rs.rain;
@@ -1974,12 +1971,11 @@ static void rsUpdateParams(const CarSfxIn* in, float dt)
 	if (s_rs.rain > 0.25f && !in->worldStreaming && s_rs.next < s_rs.t) {
 		if (s_rs.count == 0) {
 			s_rs.t = 0.0f;
-			// !IsStrmQueued
+			// The stream asked for last time has started by now (retail tests !IsStrmQueued).
 			if (s_rs.queued == 1) s_rs.queued = 0;
-			// Retail asks, then draws the wait. The port draws first: its
-			// alternate's pick also comes out of bRandom (SPCH has its own
-			// random), so this keeps retail's draw ahead of the port's
-			// extra one, and the log reads the new wait.
+			// Retail queues the stream, then draws the wait. The port draws first,
+			// because picking a clip also uses this random state and would shift
+			// retail's sequence.
 			const float wait = (float)rideinfo_random(s_rng, 20) + 25.0f;
 			s_rs.next = wait;
 			rsQueueWeatherStream(in);
@@ -1997,14 +1993,16 @@ static void rsUpdateParams(const CarSfxIn* in, float dt)
 	}
 }
 
-// UpdateMixerOutputs (0x800A1C58).
+// Tells the mix map the rain is playing, and not fading out (UpdateMixerOutputs
+// 0x800A1C58).
 static void rsUpdateMixerOutputs(void)
 {
 	int32_t* o = mixmapObjOut(MIXMAP_SFX_RAIN);
 	if (o) o[2] = s_rs.inst && !s_rs.stopping;
 }
 
-// ProcessUpdate (0x800A1C88).
+// Sends the rain's level: map output 1 in the hood and bumper views, 0 outside
+// (ProcessUpdate 0x800A1C88).
 static void rsProcessUpdate(const CarSfxIn* in)
 {
 	if (!s_rs.inst) return;
@@ -2026,61 +2024,58 @@ static void rsShutdown(void)
 
 // ---------------------------------------------------------------- landings
 
-// CARSFX_BottomOut (Speed.elf 0x800A5998..0x800A6530), the PlayerCar state's
-// SFX 11: the thump of a jump's landing and of the floor striking the road,
-// both stitches out of MB_Stich_Collision (colsfx.c). Its outputs +4 and +8
-// (a landing, a bottom-out this frame) start the map's envelopes 1 and 2.
+// The thump of a jump's landing and of the floor hitting the road, both stitches out of
+// MB_Stich_Collision (colsfx.c). Two map outputs, raised for one frame, tell it about a
+// landing (+4) and a bottom-out (+8) and start its envelopes 1 and 2. Retail's
+// CARSFX_BottomOut, SFX 11 of the PlayerCar state (0x800A5998..0x800A6530).
 //
-// The landings watch the wheels in pairs (Car +0x388 [i]): the front
-// (0, 1), the rear (2, 3) and the two sides (1, 2) and (3, 0).
-// Retail's air timer is set to the state's clock (CSTATE +0x34) when the pair
-// lifts and then counts on from there, so its "in the air over 0.05 s" test
-// holds for nearly any lift; ported as it is.
+// Landings watch the wheels in pairs: front (0, 1), rear (2, 3) and the two sides
+// (1, 2) and (3, 0). Retail quirk kept: a pair's air timer starts from the state's
+// clock rather than 0, so the "in the air over 0.05 s" test passes for nearly any lift.
 static const int kBoPair[4][2] = { { 0, 1 }, { 2, 3 }, { 1, 2 }, { 3, 0 } };
 
 typedef struct {
 	ColsfxStitch* bottom;   // +0xB0, the bottom-out
 	ColsfxStitch* land;     // +0xB4, the landing
 	ColsfxStitch* jumpCrash; // +0xB8, m_pJumpCamCrash: a landing under zone 6's camera
-	bool  wasDown[4];       // +0xBC / +0xC4 / +0xCC / +0xD4, by kBoPair
-	float air[4];           // +0xC0 / +0xC8 / +0xD0 / +0xD8
+	bool  wasDown[4];       // +0xBC / +0xC4 / +0xCC / +0xD4, by kBoPair: both wheels down
+	float air[4];           // +0xC0 / +0xC8 / +0xD0 / +0xD8, the pair's air timer (see above)
 	bool  heavy;            // +0xDC: leaning hard with a wheel up
 	float clock;            // CSTATE +0x34: the state's unpaused time
 } BottomOut;
 
 static BottomOut s_bo;
-// The LastRandom statics: each stitch row's next of its four takes.
+// Which of its four takes each kind of stitch plays next (retail's LastRandom statics).
 static int s_boLandN, s_boHeavyN, s_boBottomN, s_boCrashN;   // r13 - 0x7738 / 0x773C / 0x7730 / 0x7734
 static int s_boLogs;   // debug: the first few plays
 
 static int32_t boQ15(int output)  { return mixmapQ15(MIXMAP_SFX_BOTTOMOUT, output); }
 static int32_t boAzim(int output) { return mixmapAzim(MIXMAP_SFX_BOTTOMOUT, output); }
 
+// Stops every stitch and starts over.
 static void boReset(void)
 {
 	colsfxStitchFree(s_bo.bottom);
 	colsfxStitchFree(s_bo.land);
 	colsfxStitchFree(s_bo.jumpCrash);
 	memset(&s_bo, 0, sizeof(s_bo));
-	// The constructor: the front and rear pairs start down.
+	// As retail's constructor: the front and rear pairs start down.
 	s_bo.wasDown[0] = s_bo.wasDown[1] = true;
 	int32_t* o = mixmapObjOut(MIXMAP_SFX_BOTTOMOUT);
 	if (o) o[0] = o[1] = 0;
 }
 
-// The next stitch of a row of four: 0x4E.. or 0x56.. plus 4 a step up.
+// The next stitch in a group of four takes. `step` picks the group, louder going up.
 static int boNext(int* n, int base, int step)
 {
 	*n %= 4;
 	return base + (*n)++ + 4 * step;
 }
 
-// LandJumpPlay (0x800A5B84): the landing, `p` 0..127. Light, stitch 0x4E..0x55
-// by 2p / 128; heavy, 0x56..0x59. Played at Play(0, 0, 0), silent until
-// ProcessUpdate's first Update gives it its level. With the car's nearest
-// player (GetClosestPlayer, the port's one) in zone 6 -- the crash camera
-// (main.c, TASKS.md #335) -- a crash stitch too, in place of the last one:
-// 0x2E..0x31 or 0x32..0x35 by bRandom(127) x 2 / 128.
+// Plays a landing of intensity `p`, 0..127: light ones from 0x4E..0x55, heavy ones
+// from 0x56..0x59. It starts silent; boProcessUpdate gives it its level. In zone 6,
+// where the jump camera cuts in, a random crash stitch (0x2E..0x35) plays on top
+// (LandJumpPlay 0x800A5B84).
 static void boLandPlay(float p, bool heavy, int zone)
 {
 	static const int32_t kZero[5] = { 0 };
@@ -2109,8 +2104,8 @@ static void boLandPlay(float p, bool heavy, int zone)
 	}
 }
 
-// BottomOutPlay (0x800A5E10): the floor struck at `i` 0..127, stitch 0x4E +
-// 4 * (i / 32) on, unless the last one is still playing.
+// Plays the floor hitting the road at intensity `i`, 0..127, unless the last one is
+// still playing (BottomOutPlay 0x800A5E10).
 static void boBottomPlay(int i)
 {
 	static const int32_t kZero[5] = { 0 };
@@ -2126,10 +2121,10 @@ static void boBottomPlay(int i)
 	}
 }
 
-// UpdateParams (0x800A5FE8), before the map reads +4 / +8.
+// Spots bottom-outs and landings and starts their stitches. Must run before the mix
+// map, which reads the outputs set here (UpdateParams 0x800A5FE8).
 static void boUpdateParams(const CarSfxIn* in, float dt)
 {
-	// CSTATE_Base::UpdateParams (0x800AC158) runs the state's clock first.
 	if (!in->paused) s_bo.clock += dt;
 	bool pair[4];
 	int down = 0;
@@ -2137,11 +2132,10 @@ static void boUpdateParams(const CarSfxIn* in, float dt)
 		pair[k] = in->wheel[kBoPair[k][0]].onGround && in->wheel[kBoPair[k][1]].onGround;
 		down += in->wheel[k].onGround;
 	}
-	// The bottom-out, from Car::TriggerCarTerrainEffects through
-	// EAXTunerCar::SFXMessage 5, for the human driver only.
+	// Bottom-outs only sound for the human driver.
 	if (in->eng.human && in->bottomOut >= 0) boBottomPlay(in->bottomOut);
-	// DOT_PROD_FOR_HEAVY_LEAN (0.9, r13 - 0x7740) against the car's up axis,
-	// with a wheel off (GetWheelsOnGround < 1).
+	// Leaning hard: the car's up axis under 0.9 with a wheel off the ground
+	// (DOT_PROD_FOR_HEAVY_LEAN).
 	if (!s_bo.heavy && in->upZ < 0.9f && down < 4) s_bo.heavy = true;
 	bool play = false, heavy = false;
 	if (s_bo.heavy) {
@@ -2154,9 +2148,9 @@ static void boUpdateParams(const CarSfxIn* in, float dt)
 			if (pair[k] && s_bo.air[k] > 0.05f && !s_bo.wasDown[k]) play = true;
 	}
 	if (play) {
-		// On the PhysicsMover (Car +0x28 == 1), how far each spring is into
-		// its bump stop, through JumpLandingIntensity (Slope 0.4..1 over
-		// 0.4..1, built at 0x800B9318); on any other mover, the loudest.
+		// How far each spring is into its bump stop, averaged with 0.4 as the least
+		// (JumpLandingIntensity). Off the PhysicsMover there are no springs to read, so
+		// it is always the loudest.
 		float p = 127.0f;
 		if (in->physicsMover) {
 			float sum = 0.0f;
@@ -2182,9 +2176,8 @@ static void boUpdateParams(const CarSfxIn* in, float dt)
 	}
 }
 
-// One stitch's ProcessUpdate: its level and azimuth off the map's `output`
-// (0, the zone 6 crash 2), pitch 0x1000 through AdjustPitch; gone once it has
-// stopped (and the landing under the pause too).
+// Gives a stitch its level and azimuth from the map's `output`, and frees it once it
+// has stopped (or, with freeIfPaused, when the game pauses).
 static void boStitchUpdate(ColsfxStitch** w, int output, bool freeIfPaused)
 {
 	if (!*w) return;
@@ -2198,8 +2191,8 @@ static void boStitchUpdate(ColsfxStitch** w, int output, bool freeIfPaused)
 	}
 }
 
-// ProcessUpdate (0x800A6530), after the map: +4 and +8 back to 0, then the
-// stitches.
+// Updates the live stitches after the mix map, and clears the two outputs so they last
+// one frame (ProcessUpdate 0x800A6530).
 static void boProcessUpdate(void)
 {
 	int32_t* o = mixmapObjOut(MIXMAP_SFX_BOTTOMOUT);
@@ -2216,24 +2209,21 @@ static void boProcessUpdate(void)
 
 // ---------------------------------------------------------------- tunnels
 
-// SFXCTL_Tunnel (Speed.elf 0x80095A58..0x80096744), the PlayerCar state's
-// SFXCTL 7: whether the car is under a roof, by the TrackPathZones it is in
-// (TPZ_TUNNEL, TPZ_OVERPASS, TPZ_OVERPASS_SMALL, TPZ_GARAGE), and, 0.3 s down
-// its heading, whether it is about to go in or come out. Its outputs move
-// the map's road noise up in a tunnel and duck the music in a garage; its
-// enter and exit flags start CARSFX_DriveBy's wooshes, placed where the
-// zone was found (SFXCTL_3DTunnelPos, SFXCTL 10).
+// Whether the car is under a roof, from the TrackPathZones it is in (tunnel, overpass,
+// small overpass, garage), and whether 0.3 s ahead it is about to go in or come out.
+// The outputs raise the map's road noise in a tunnel and duck the music in a garage;
+// the enter and exit flags start the wooshes below, placed at `point`. Retail's
+// SFXCTL_Tunnel, SFXCTL 7 of the PlayerCar state (0x80095A58..0x80096744).
 //
-// Not ported: the reverb half -- SetCurrentReverbType, EndTunnelVerb,
-// UpdateCityVerb (the ReverbAccessor's zones) and UpdateReflectionParams --
-// which sets the EAX / DSP reverb's levels. NDSP has no reverb unit to set.
+// Not ported: the reverb half (SetCurrentReverbType, EndTunnelVerb, UpdateCityVerb,
+// UpdateReflectionParams), as NDSP has no reverb unit.
 typedef struct {
-	bool  in;           // +0x70: in a zone (the reverb's switch)
+	bool  in;           // +0x70: in a zone
 	int   type;         // +0x7C: which, 5 tunnel, 6 / 7 overpass, 20 garage
 	int   aheadType;    // +0x78: the zone 0.3 s ahead, 5 / 6 / 7, or 2 none
 	bool  enter, exit;  // +0x80 / +0xA0: a woosh to start this frame
 	float point[3];     // +0x84: where (3DTunnelPos's object)
-	float enterVol;     // +0x94: WooshVol_vs_Vel then
+	float enterVol;     // +0x94: tnWooshVol when it was raised, 0..1
 	float enterWait;    // +0x98: no second woosh at the same zone for 3 s
 	const TrackPathZone* enterZone;   // +0x9C
 	float exitVol;      // +0xA4
@@ -2244,9 +2234,8 @@ typedef struct {
 static Tunnel s_tn;
 static int s_tnLogs;   // debug: the first few zones and wooshes
 
-// The first zone of `type` at `xy` whose roof (TrackPathZone +0x14) is unset
-// or not under `z`: FindZone's loop as UpdateDriveBySnds and UpdateParams
-// run it.
+// The first zone of `type` at `xy` that covers height z: its roof (entryZ) is either
+// unset or not below z. NULL if there is none.
 static const TrackPathZone* tnFind(const TrackPaths* tp, const float xy[2], float z, u32 type)
 {
 	if (!tp) return NULL;
@@ -2256,22 +2245,20 @@ static const TrackPathZone* tnFind(const TrackPaths* tp, const float xy[2], floa
 	return NULL;
 }
 
-// g_WooshVol_vs_Vel (0x803A5414), Slope(0, 1, 18, 45) built at 0x800B92E4:
-// 0 at 18 m/s to 1 at 45.
+// Woosh volume for the speed: 0 at 18 m/s up to 1 at 45 (g_WooshVol_vs_Vel 0x803A5414).
 static float tnWooshVol(float speed) { return slopeY(0.0f, 1.0f, 18.0f, 45.0f, speed); }
 
-// UpdateDriveBySnds (0x80095D3C), on last frame's zone: outside one, a zone
-// ahead raises the enter woosh; in a tunnel (not under an overpass), open
-// road ahead raises the exit woosh. Each waits 3 s before it will sound
-// again for the same zone, and neither sounds under 18 m/s.
+// Raises the enter woosh when a zone is coming up and the car is in none, and the exit
+// woosh when a tunnel (not an overpass) is about to end. Each waits 3 s before it
+// sounds again for the same zone, and neither sounds under 18 m/s. s_tn.in is still
+// last frame's here (UpdateDriveBySnds 0x80095D3C).
 static void tnDriveBy(const CarSfxIn* in, float dt)
 {
 	s_tn.exit = s_tn.enter = false;
 	s_tn.enterWait = fmaxf(s_tn.enterWait - dt, 0.0f);
 	s_tn.exitWait = fmaxf(s_tn.exitWait - dt, 0.0f);
 	s_tn.aheadType = 2;
-	// bNormalize of the heading's XY (Car +0x88), times the forward speed
-	// (CarState +0x3FC) and 0.3 s.
+	// The point 0.3 s ahead, along the heading's XY.
 	float d[2] = { in->fwd[0], in->fwd[1] };
 	const float len = sqrtf(d[0] * d[0] + d[1] * d[1]);
 	if (len > 0.0f) { d[0] /= len; d[1] /= len; } else { d[0] = 1.0f; d[1] = 0.0f; }
@@ -2308,9 +2295,9 @@ static void tnDriveBy(const CarSfxIn* in, float dt)
 	}
 }
 
-// UpdateParams (0x80096114) and UpdateMixerOutputs (0x800963D0): the
-// drive-bys, then which zone the car itself is in. Outputs +4 a tunnel, +8
-// an overpass, +0xC a garage, +0x10 any.
+// Runs the drive-bys, then finds the zone the car itself is in. Outputs: +4 a tunnel,
+// +8 an overpass, +0xC a garage, +0x10 any of them (UpdateParams 0x80096114,
+// UpdateMixerOutputs 0x800963D0).
 static void tnUpdate(const CarSfxIn* in, float dt)
 {
 	tnDriveBy(in, dt);
@@ -2342,10 +2329,10 @@ static void tnUpdate(const CarSfxIn* in, float dt)
 	mixmapSetObjPos(MIXMAP_CTL_3DTUNNELPOS, s_tn.point);
 }
 
-// CARSFX_DriveBy (0x800A1DD0..0x800A23B0), the PlayerCar state's SFX 12: the
-// woosh of a tunnel or overpass going past, MB_Stitch_Whoosh's stitches
-// (colsfx.c type 1), two at a time each way. Each one's SND_Params [0] is
-// the map output it reads: 0 going in, 4 coming out. Its output +0x18 is 1
+// The wooshes of driving into or out of a tunnel or overpass: MB_Stitch_Whoosh
+// stitches (colsfx.c type 1), up to two at a time each way. Retail's CARSFX_DriveBy,
+// SFX 12 of the PlayerCar state (0x800A1DD0..0x800A23B0). In each one's params, [0] is
+// the map output it reads: 0 going in, 4 coming out. The object's output +0x18 is 1
 // the frame one starts.
 typedef struct {
 	ColsfxStitch* enter[2];   // +0xB4
@@ -2356,13 +2343,14 @@ typedef struct {
 } DriveBy;
 
 static DriveBy s_db;
-// The LastRandom statics: the going-in stitch's next of three, into a
-// tunnel or under an overpass, and the coming-out one's.
+// Which of its three takes each kind of woosh plays next: into a tunnel, under an
+// overpass, coming out (retail's LastRandom statics).
 static int s_dbTunnelN, s_dbOverN, s_dbExitN;   // r13 - 0x7774 / 0x7770 / 0x776C
 
 static int32_t dbQ15(int output)  { return mixmapQ15(MIXMAP_SFX_DRIVEBY, output); }
 static int32_t dbAzim(int output) { return mixmapAzim(MIXMAP_SFX_DRIVEBY, output); }
 
+// Resets the tunnel controller and its wooshes.
 static void tnReset(void)
 {
 	for (int i = 0; i < 2; i++) {
@@ -2382,11 +2370,12 @@ static void tnReset(void)
 	if (o) o[5] = 0;
 }
 
+// A free one of the two slots, or -1.
 static int dbSlot(ColsfxStitch* const w[2]) { return !w[0] ? 0 : !w[1] ? 1 : -1; }
 
-// UpdateParams (0x800A20B0), before the map reads +0x18. The stitch row is
-// picked by WooshVol_vs_Vel / 128, which, the slope being 0..1, is always
-// row 0 (as retail plays it).
+// Starts the wooshes the tunnel controller asked for, before the map reads the output
+// (UpdateParams 0x800A20B0). Retail quirk: the volume that picks the row of stitches is
+// divided by 128 though it is only 0..1, so row 0 always plays.
 static void dbUpdateParams(const CarSfxIn* in)
 {
 	int32_t* o = mixmapObjOut(MIXMAP_SFX_DRIVEBY);
@@ -2429,9 +2418,8 @@ static void dbUpdateParams(const CarSfxIn* in)
 	}
 }
 
-// One woosh's ProcessUpdate: its level (and its azimuth, while it is the last
-// one started, or always for one coming out) off its map output, pitch 0x1000
-// through AdjustPitch; gone once it has stopped.
+// Gives a woosh its level from its map output, and its azimuth when followAzim is set;
+// frees it once it has stopped.
 static void dbStitchUpdate(ColsfxStitch** w, int32_t* p, bool followAzim)
 {
 	if (!*w) return;
@@ -2447,7 +2435,8 @@ static void dbStitchUpdate(ColsfxStitch** w, int32_t* p, bool followAzim)
 	colsfxStitchUpdate(*w, p);
 }
 
-// ProcessUpdate (0x800A23B0), after the map.
+// Updates the live wooshes after the map. One going in keeps its azimuth once a newer
+// woosh has started; one coming out always follows (ProcessUpdate 0x800A23B0).
 static void dbProcessUpdate(void)
 {
 	int32_t* o = mixmapObjOut(MIXMAP_SFX_DRIVEBY);
@@ -2466,64 +2455,64 @@ static void dbProcessUpdate(void)
 
 // ---------------------------------------------------------------- roadside wooshes
 
-// CSTATEMGR_DriveBy, the DriveBy state (6): four CSTATE_DriveBy one-shots
-// (EnterWorld 0x800AAAB8; ctor 0x800ACA9C, AttachOneShot 0x800ACB6C,
-// DetachOneShot 0x800ACBD0), each with an SFXObj_Woosh (SFX 0, 0x800A2C70 on)
-// and an SFXCTL_3DWooshPos (SFXCTL 0) on the state's +0x50. A state is
-// attached by a lamp post's or a tree's sound sphere the player drives
-// through (ProcessSoundSphere) or an opponent passing close
-// (UpdatAIDriveBy); its woosh is one MB_Stitch_Whoosh stitch (colsfx.c type
-// 1), and the state lets go once the stitch is done.
+// The woosh of something passing close: a lamp post or tree whose sound sphere the
+// player drives through, or an opponent. Four slots, each with its own 3D position and
+// one MB_Stitch_Whoosh stitch (colsfx.c type 1); a slot is free again once its stitch
+// is done. Retail's CSTATEMGR_DriveBy, the DriveBy state 6 (EnterWorld 0x800AAAB8,
+// AttachOneShot 0x800ACB6C, DetachOneShot 0x800ACBD0), and SFXObj_Woosh (0x800A2C70 on).
+//
+// What makes the sound (the slot's `type`):
 #define WOOSH_PILLAR 5   // LAMPPOST, PILLAR, TRAFFIC_LIGHT, FREEWAY_SIGN
 #define WOOSH_TREE   1
 #define WOOSH_AICAR  9   // an opponent going by
 
-// ProcessSoundSphere's names, bStringHash'd.
+// Hashed names of the sound spheres that make a woosh (bStringHash).
 #define SPHERE_LAMPPOST      0xF40A48EFu
 #define SPHERE_PILLAR        0x72F66B23u
 #define SPHERE_TRAFFIC_LIGHT 0xB6BD9C95u
 #define SPHERE_FREEWAY_SIGN  0xF3ABE1C2u
 #define SPHERE_TREE          0x001D5D4Fu
 
-// What a state is attached with (the AttachOneShot data, 0x18 bytes).
+// A request for a woosh.
 typedef struct {
-	int   type;     // +0x00
-	int   ai;       // +0x04, the EAXCar: -1 the player's, else the opponent's copy
-	float speed;    // +0x08
-	float pos[3];   // +0x0C
+	int   type;     // +0x00, WOOSH_*
+	int   ai;       // +0x04, the opponent that made it, -1 for the player's
+	float speed;    // +0x08, m/s; sets the volume and the row of stitches
+	float pos[3];   // +0x0C, world position
 } WooshData;
 
+// One slot; the fields are WooshData's, plus its stitch.
 typedef struct {
 	bool    active;     // OneShotBase +0x3C
 	int     type;       // +0x44
 	int     ai;         // +0x48
 	float   speed;      // +0x4C
 	float   pos[3];     // +0x50, what 3DWooshPos follows
-	ColsfxStitch* w;    // SFXObj_Woosh +0xC8, the "AUD:PillerStich_Wrap"
-	int32_t p[5];       // +0xB4, its SND_Params
+	ColsfxStitch* w;    // SFXObj_Woosh +0xC8
+	int32_t p[5];       // +0xB4, its params: [1] volume, [2] pitch, [3] azimuth
 } Woosh;
 
 static Woosh s_wo[MIXMAP_DRIVEBY_COPIES];
-// The LastRandom statics: a pillar's (or a passing car's) next of six, and
-// a tree's.
+// Which of its six takes a pillar's (or passing car's) and a tree's woosh plays next.
 static int s_woPillarN, s_woTreeN;   // r13 - 0x7768 / 0x7764
-// Where the player is (the closest player car, Car +0x58 / +0x68) and how
-// fast (GetVelocityMagnitudeMPH: Car +0x440 * 2.237), and each opponent
-// (the type 9 state's car), as carsfxPreMix and carsfxAiPreMix last saw them.
+// Where the player and the opponents are, as carsfxPreMix and carsfxAiPreMix last saw
+// them.
 static struct {
 	float pos[3], vel[3], mph;
 } s_woPlayer;
 static float s_woAiPos[ENGINECTL_AI_MAX][3];
 static int s_woLogs;   // debug: the first few wooshes
 
+// The mix map object id of slot `copy`.
 static uint32_t woId(uint32_t id, int copy) { return MIXMAP_COPY_ID(id, copy); }
 
+// Stops every woosh and frees the slots.
 static void woReset(void)
 {
 	for (int i = 0; i < MIXMAP_DRIVEBY_COPIES; i++) colsfxStitchFree(s_wo[i].w);
 	memset(s_wo, 0, sizeof(s_wo));
 	for (int i = 0; i < MIXMAP_DRIVEBY_COPIES; i++) {
-		// SFXObj_Woosh's constructor: full volume, unit pitch.
+		// As retail's constructor: full volume, unit pitch.
 		s_wo[i].p[1] = 0x7fff;
 		s_wo[i].p[2] = 0x1000;
 		int32_t* o = mixmapObjOut(woId(MIXMAP_SFX_WOOSH, i));
@@ -2533,9 +2522,9 @@ static void woReset(void)
 	memset(s_woAiPos, 0, sizeof(s_woAiPos));
 }
 
-// CSTATEMGR_DriveBy::GetFreeState (0x800AAB18): nothing while a woosh is
-// already sounding within half a metre of this one, nor, but for a passing
-// car, under 30 mph; else the first state at rest.
+// Picks a free slot for a woosh. NULL if they are all busy, if one is already sounding
+// within half a metre, or if the player is under 30 mph (a passing car sounds at any
+// speed) (GetFreeState 0x800AAB18).
 static Woosh* woFreeState(const WooshData* d)
 {
 	for (int i = 0; i < MIXMAP_DRIVEBY_COPIES; i++) {
@@ -2550,11 +2539,10 @@ static Woosh* woFreeState(const WooshData* d)
 	return NULL;
 }
 
-// CSTATE_DriveBy::AttachOneShot, then SFXObj_Woosh::NewAttachment
-// (0x800A302C): the stitch by WooshVol_vs_Vel of the speed -- a pillar's
-// from 9 on, a tree's from 0x1B, a row of six for each third of the level,
-// the next of the row in turn -- and its level, out +0x20, which the map's
-// envelope (evt 0) takes when out +0x1C starts it.
+// Starts a woosh in a slot. The speed sets the level, and each third of the level has
+// its own row of six stitches, played in turn: from 9 for a pillar or car, from 0x1B
+// for a tree. Output +0x1C starts the map's envelope, +0x20 is the level it takes
+// (AttachOneShot, NewAttachment 0x800A302C).
 static void woAttach(Woosh* s, const WooshData* d)
 {
 	const int copy = (int)(s - s_wo);
@@ -2590,19 +2578,17 @@ static void woAttach(Woosh* s, const WooshData* d)
 	}
 }
 
+// Starts a woosh if there is a slot for it.
 static void woMessage(const WooshData* d)
 {
 	Woosh* s = woFreeState(d);
 	if (s) woAttach(s, d);
 }
 
-// EAXTunerCar::ProcessSoundSphere (0x8007F404), for each sound sphere
-// Car::TriggerEvents set off: a lamp post, a pillar, a traffic light or a
-// freeway sign is a pillar's woosh, a tree a tree's, at the sphere's centre,
-// as fast as the car goes. An INTERSECTION's sphere looks up the car's route
-// point and does nothing with it; TUNNEL_ENTRY and anything else do nothing.
-// (It also leaves the centre and 14.01 on the EAXTunerCar, +0x5C and +0x6C,
-// which nothing ported reads.) Only in game state 4: not under the pause.
+// Turns the sound spheres the player drove through this step into wooshes: lamp posts,
+// pillars, traffic lights and freeway signs make a pillar's, trees a tree's. Retail does
+// nothing with the others either, and nothing while paused
+// (EAXTunerCar::ProcessSoundSphere 0x8007F404).
 static void woSoundSpheres(const CarSfxIn* in)
 {
 	if (in->paused) return;
@@ -2627,9 +2613,9 @@ static void woSoundSpheres(const CarSfxIn* in)
 	}
 }
 
-// EAXAITunerCar::UpdatAIDriveBy (0x8007EF6C), from its UpdateParams: an
-// opponent within 8 m of the player, closing at 15 m/s or more, is a passing
-// car's woosh, as loud as it closes, following the opponent.
+// Makes a passing-car woosh when an opponent is within 8 m of the player and their
+// relative speed is at least 15 m/s, which also sets its volume. It then follows the
+// opponent (EAXAITunerCar::UpdatAIDriveBy 0x8007EF6C).
 static void woAiDriveBy(int copy, const CarSfxAiIn* ai)
 {
 	const CarSfxIn* a = &ai->car;
@@ -2647,10 +2633,9 @@ static void woAiDriveBy(int copy, const CarSfxAiIn* ai)
 
 void carsfxWooshPreMix(void)
 {
-	// Each state's SFXObj_Woosh::UpdateParams (0x800A2DEC): a passing car's
-	// woosh moves with the car; a woosh whose stitch is done is let go, and
-	// its state with it (DetachOneShot). PORT: a stitch the pool or the bank
-	// could not give is done at once -- retail's wrapper always plays.
+	// Moves passing-car wooshes along with their car and frees the slots whose stitch
+	// is done (SFXObj_Woosh::UpdateParams 0x800A2DEC). PORT: a stitch that could not be
+	// made counts as done at once.
 	for (int i = 0; i < MIXMAP_DRIVEBY_COPIES; i++) {
 		Woosh* s = &s_wo[i];
 		if (s->active) {
@@ -2668,10 +2653,9 @@ void carsfxWooshPreMix(void)
 
 void carsfxWooshUpdate(void)
 {
-	// SFXObj_Woosh::ProcessUpdate (0x800A2EB4). Its switch on the type means
-	// a pillar's woosh to read output 0 and a passing car's output 5, but no
-	// case breaks: every woosh ends up on output 3 (-7.75 dB), as retail
-	// plays it.
+	// Every woosh reads map output 3. Retail's switch means to give pillars output 0
+	// and passing cars output 5, but none of its cases breaks, so they all end up on 3;
+	// kept (SFXObj_Woosh::ProcessUpdate 0x800A2EB4).
 	for (int i = 0; i < MIXMAP_DRIVEBY_COPIES; i++) {
 		Woosh* s = &s_wo[i];
 		const uint32_t id = woId(MIXMAP_SFX_WOOSH, i);
@@ -2695,15 +2679,16 @@ void carsfxWooshUpdate(void)
 
 // ---------------------------------------------------------------- the car
 
-// GetCarTypeMapping: the car type's CARDATAMAPPING row (CSTATE +0x88).
+// The car type's row in kCarDataMapping (GetCarTypeMapping).
 static int carTypeRow(int carType)
 {
 	return carType >= 0 && carType < (int)(sizeof(kCarTypeMapping) / sizeof(kCarTypeMapping[0]))
 		? kCarTypeMapping[carType] : CAR_TYPE_MAPPING_DEFAULT;
 }
 
-// EAXCar::CarPreSetup's tables, SPEED2.EXE's: the car type's row picks the
-// engine by the engine level and the shift pattern by the gearbox level.
+// Looks up the car's engine, Ginsu, gearbox and acceleration tables from its type and
+// upgrade levels, for enginectlSetup (EAXCar::CarPreSetup 0x8007FBB8, with the tables of
+// SPEED2.EXE).
 static void carPreSetup(const CarSfxSetup* s, EngineCtlSetup* o)
 {
 	const int map = carTypeRow(s->carType);
@@ -2736,12 +2721,10 @@ void carsfxSetup(const char* audioDir, const CarSfxSetup* s)
 	const int nosUpgrade = s->nosUpgrade;
 	carsfxShutdown();
 	char path[512];
-	// The mix map, which EAXSound::InitializeInGame loads with the world's
-	// sounds. Its outputs carry the volume sliders already (SFXCTL_MasterVol),
-	// so a bank it drives plays on its own bus; without it, on the effects
-	// slider. GetMixMap (0x8007AB18) picks MAPOUTPUT for free roam and the
-	// circuit and sprint races; a drift, drag or URL race has its own, by
-	// szMixMapFiles (0x80356C28).
+	// The mix map comes first. Free roam, circuit and sprint share one; drift, drag and
+	// URL races have their own (GetMixMap 0x8007AB18). Its outputs already carry the
+	// volume sliders, so banks it drives play on their own bus; without it they go on
+	// the bus of the matching slider.
 	static const char* const kMixMap[4] = {
 		"MAPOUTPUT", "MAPOUTPUTDFT", "MAPOUTPUTDRG", "MAPOUTPUTURL",
 	};
@@ -2750,13 +2733,12 @@ void carsfxSetup(const char* audioDir, const CarSfxSetup* s)
 	const bool map = mixmapInit(path);
 	sfxLog("mix map %s%s", mapName, map ? "" : " -- not loaded");
 	const AudioBus bus = map ? AUDIO_BUS_MIXMAP : AUDIO_BUS_SFX;
-	// The engine: CarPreSetup, the controllers' SetupCTL / InitCTL (after the
-	// map, whose load clears their outputs), then the SFX.
+	// The engine, after the map, whose load clears the controllers' outputs.
 	EngineCtlSetup ec;
 	carPreSetup(s, &ec);
 	enginectlSetup(&ec);
 	engSetup(audioDir, ec.eng, ec.dual, map ? AUDIO_BUS_MIXMAP : AUDIO_BUS_ENGINE);
-	// The shift and the turbo, the PlayerCar state's SFX 1 and 2.
+	// The shift and the turbo, SFX 1 and 2.
 	shiftSetup(audioDir, ec.shift, ec.engIdx, bus);
 	// The backfire pops, SFX 4, off the shift's sweetener bank.
 	scSetup(ec.engIdx);
@@ -2770,13 +2752,11 @@ void carsfxSetup(const char* audioDir, const CarSfxSetup* s)
 	roadWindSetup(audioDir, map ? AUDIO_BUS_MIXMAP : AUDIO_BUS_TIRE, bus);
 	// The rain, SFX 9 (its thunder is the NIS module's, speech.h).
 	rsSetup(audioDir, bus);
-	// SFX_Common::SetupLoadData (0x800AF480), the Main state's banks. The
-	// port loads ENV_COMMON_MB (ENV_STATIC: the opponents' and the traffic's
-	// stereos, the traffic's horns) and TRAFFIC_MB (FX_TRAFFIC, the traffic's
-	// engines) here; MB_Stich_Collision, MB_Stitch_Whoosh and FX_Misc_MB are
-	// colsfx.c's and FE_COMMON_MB is FESFX.BIN. ENV_STATIC also plays the
-	// world's planes, trains and fountains (envsfx.c, #509); FX_MAIN_MEM_MB,
-	// which a URL race loads for its planes, is envsfx.c's too.
+	// The banks shared by the opponents and the traffic, and by the world's planes,
+	// trains and fountains (envsfx.c): ENV_COMMON_MB has the stereos and horns,
+	// TRAFFIC_MB the traffic's engines. The rest of retail's common banks belong to
+	// colsfx.c, envsfx.c and the frontend's FESFX.BIN (SFX_Common::SetupLoadData
+	// 0x800AF480).
 	snprintf(path, sizeof(path), "%sIG_GLOBAL/ENV_COMMON_MB.aem", audioDir);
 	s_envBank = aemsLoad(path, bus);
 	if (!s_envBank)
@@ -2786,15 +2766,13 @@ void carsfxSetup(const char* audioDir, const CarSfxSetup* s)
 	if (!s_trafBank)
 		sfxLog("TRAFFIC_MB: no %s -- the traffic's engines silent (tools/abk3ds.py)", path);
 	envsfxSetup(audioDir, bus, s->mixMap == 3);
-	// The landings and bottom-outs, SFX 11, the tunnel controller with its
-	// drive-bys, SFX 12, and the DriveBy state's wooshes (stitches in
-	// colsfx's banks).
+	// The landings, tunnels, drive-bys and wooshes: their stitches are in colsfx's banks.
 	boReset();
 	tnReset();
 	woReset();
-	// The Traffic state's six (CSTATEMGR_TrafficCar::EnterWorld).
+	// The traffic's six slots.
 	trReset();
-	// SetupLoadData: g_NOS bank names, [1] for upgrade levels 2 and 3.
+	// The nitrous bank: [1] for upgrade levels 2 and 3.
 	static const char* const kNosBank[2] = { "Nitrous_00_MB", "Nitrous_01_MB" };
 	const int which = (nosUpgrade == 2 || nosUpgrade == 3) ? 1 : 0;
 	snprintf(path, sizeof(path), "%sNOS/%s.aem", audioDir, kNosBank[which]);
@@ -2806,7 +2784,7 @@ void carsfxSetup(const char* audioDir, const CarSfxSetup* s)
 	else
 		sfxLog("nitrous upgrade %d -> %s: no %s -- nitrous silent (tools/abk3ds.py)",
 		     nosUpgrade, kNosBank[which], path);
-	// CARSFX_Hydraulics' bank (#313).
+	// The hydraulics' bank.
 	hyShutdown();
 	snprintf(path, sizeof(path), "%sNOS/Hydraulics_00_MB.aem", audioDir);
 	s_hy.bank = aemsLoad(path, bus);
@@ -2819,30 +2797,26 @@ void carsfxSetup(const char* audioDir, const CarSfxSetup* s)
 
 void carsfxPreMix(const CarSfxIn* in, float dt)
 {
-	// The world's step comes before EAXSound::Update: the sound spheres
-	// Car::TriggerEvents set off attach their wooshes now.
+	// Sound spheres first: the world has already stepped this frame.
 	memcpy(s_woPlayer.pos, in->pos, sizeof(s_woPlayer.pos));
 	memcpy(s_woPlayer.vel, in->vel, sizeof(s_woPlayer.vel));
 	s_woPlayer.mph = in->speed * 2.237f;
 	woSoundSpheres(in);
 	enginectlUpdate(&in->eng, dt);
-	// SFXCTL_Wheel (1) and SFXCTL_Skid (2), which only each other read.
+	// The skids' two controllers.
 	if (s_sk.p) {
 		wheelUpdate(&s_sk, in);
 		skidCtlUpdate(&s_sk, in, dt);
 	}
-	// CARSFX_Shift::UpdateMixerOutputs: its output +0x1C is 1 while Shifting
-	// is in an up-shift's state 1. (Written with the controllers' outputs, so
-	// the map reads this frame's.)
+	// Tells the map when an up-shift has just begun. Set here rather than with the
+	// shift's own update, so the map reads this frame's value.
 	int32_t* o = mixmapObjOut(MIXMAP_SFX_SHIFT);
 	if (o) o[6] = enginectlMix()->shiftState == 1;
-	// Car::TriggerCarTerrainEffects / ChangeGear's SFXMessage 9 (EAXTunerCar
-	// 0x8007F68C sets CSTATE +0xE8), and CARSFX_SparkChatter's outputs.
+	// A backfire is kept until scUpdateParams can play it.
 	if (in->backfire) s_sc.pending = true;
 	scUpdateMixerOutputs();
 	rsUpdateMixerOutputs();
-	// SFXCTL_Tunnel (7), then CARSFX_BottomOut's and CARSFX_DriveBy's
-	// UpdateParams, whose outputs the map's envelopes read.
+	// These set outputs the map's envelopes read, so they run before it.
 	tnUpdate(in, dt);
 	boUpdateParams(in, dt);
 	dbUpdateParams(in);
@@ -2852,9 +2826,8 @@ void carsfxUpdate(const CarSfxIn* in, float dt)
 {
 	s_pausedFor = (in->paused && s_paused) ? s_pausedFor + dt : 0.0f;
 	s_paused = in->paused;
-	// The PlayerCar state's SFX in ID order: the engine (0), the shift (1),
-	// the turbo (2), nitrous (3), the backfire (4), the skids (5), road noise
-	// (6), wind (7), the landings (11), then the drive-bys (12).
+	// Roughly retail's order, by SFX id: engine (0), shift (1), turbo (2), nitrous (3),
+	// then the rest as numbered below.
 	const EngineCtlMix* m = enginectlMix();
 	engSetEngineParams();
 	shiftUpdateParams(m, in->eng.povType);
@@ -2956,13 +2929,13 @@ void carsfxShutdown(void)
 
 // ---------------------------------------------------------------- AI engines
 
-// EngGroup1, EngGroup2 and EngGroup3: the eSND_ENGINE_DATA entries (kEngineData
-// indices) of engine groups 0, 1 and 2, which GenRandomEngineFromGroup
-// (0x8007EAFC) draws from and IsEngBankInGroup (0x8007EBB8) searches.
+// The engines (kEngineData indices) an opponent may be given, by engine group: cars in
+// two groups, then the SUVs (retail EngGroup1..3).
 static const int8_t kEngGroup0[] = { 0, 1, 2, 3, 4, 5, 10, 11, 18, 20, 21, 23, 24, 34 };
 static const int8_t kEngGroup1[] = { 1, 2, 6, 15, 16, 18, 20, 21, 24, 25, 28 };
 static const int8_t kEngGroup2[] = { 12, 13, 9, 15 };
 
+// Points *t at group g's list and returns its length.
 static int engGroup(int g, const int8_t** t)
 {
 	switch (g) {
@@ -2973,48 +2946,45 @@ static int engGroup(int g, const int8_t** t)
 	}
 }
 
-// CARSFX_AIEngine: one opponent's CAR instance.
+// One opponent's engine, a CAR instance (CARSFX_AIEngine).
 typedef struct {
 	bool       on;
 	const EngineData* eng;   // CSTATE +0x7C, the engine ResolveEngineBankLoading gave it
 	AemsInst   car;          // +0xB0's instance
 	int32_t    carData[26];  // ... its member data
-	int32_t    pitchOffset;  // +0xC0: -300 .. 200, one step on per engine made
+	int32_t    pitchOffset;  // +0xC0: -300 .. 200, so that same engines don't sound alike
 } AiEngine;
 
 static AiEngine   s_ai[ENGINECTL_AI_MAX];
-// The AICar state's SFX 2, 3 and 5: CreateSFX (0x800A913C) falls back to the
-// PlayerCar state's classes, and they play through the player's banks.
+// The opponents' turbo, nitrous and skids: the player's own classes and banks.
 static Turbo      s_aiTb[ENGINECTL_AI_MAX];
 static Nitrous    s_aiNos[ENGINECTL_AI_MAX];
 static Skids      s_aiSk[ENGINECTL_AI_MAX];
 
-// CARSFX_Stereo (0x800A81CC..0x800A8740), the AICar state's SFX 15: the
-// opponent's car stereo, CSIS ENV_STATIC out of ENV_COMMON_MB (SFX_Common's
-// bank, carsfxSetup).
+// An opponent's car stereo, ENV_STATIC from ENV_COMMON_MB (CARSFX_Stereo, SFX 15 of the
+// AICar state, 0x800A81CC..0x800A8740).
 typedef struct {
 	bool      enabled;       // +0xA0
-	uint8_t   track;         // +0xB8: 8 + bRandom(2)
+	uint8_t   track;         // +0xB8: which music, 8 or 9 at random
 	AemsInst  inst;          // +0xB0's instance
 	int32_t   data[5];       // ... its member data
 } AiStereo;
 
 static AiStereo   s_aiSt[ENGINECTL_AI_MAX];
 static AemsClass  s_aiStereoCls;    // ENV_STATIC
-// r13 - 0x7724: InitSFX's count of the racers' stereos, for the session.
+// How many racers' stereos have been set up this session (r13 - 0x7724).
 static int        s_aiStereoCount;
-static int        s_aiCount;
+static int        s_aiCount;        // opponents set up
 static AemsBank*  s_aiBank[3];      // the banks the opponents loaded ...
 static const char* s_aiBankName[3]; // ... by their spuBank
-static uint32_t*  s_aiRng;
-static uint32_t   s_aiRngOwn;
-static float      s_aiReportIn;
-// r13 - 0x7784: the ctor's pitch step, which every CARSFX_AIEngine made moves
-// on by 100 (mod 600) for the whole session.
+static uint32_t*  s_aiRng;          // the game's random state ...
+static uint32_t   s_aiRngOwn;       // ... or a private one if the caller gives none
+static float      s_aiReportIn;     // debug: seconds to the next report
+// Steps the pitch offset by 100 (mod 600) for every opponent engine made, all session
+// long (r13 - 0x7784).
 static int32_t    s_aiPitchStep;
 
-// GetCartypeEngGroup (0x8007EC2C): a car type's CARDATAMAPPING row to its
-// engine group, 0 .. 2.
+// The engine group, 0..2, of a car's kCarDataMapping row (GetCartypeEngGroup 0x8007EC2C).
 static int cartypeEngGroup(int row)
 {
 	switch (row) {
@@ -3028,7 +2998,7 @@ static int cartypeEngGroup(int row)
 	}
 }
 
-// GenRandomEngineFromGroup (0x8007EAFC): bRandom over the group's list.
+// A random engine of a group (GenRandomEngineFromGroup 0x8007EAFC).
 static int randomEngineFromGroup(int g)
 {
 	const int8_t* t;
@@ -3036,7 +3006,7 @@ static int randomEngineFromGroup(int g)
 	return n ? t[rideinfo_random(s_aiRng, (uint32_t)n)] : 0;
 }
 
-// IsEngBankInGroup (0x8007EBB8).
+// Whether a group's list has an engine (IsEngBankInGroup 0x8007EBB8).
 static bool engInGroup(int g, int eng)
 {
 	const int8_t* t;
@@ -3046,7 +3016,7 @@ static bool engInGroup(int g, int eng)
 	return false;
 }
 
-// IsEngineInLoadedArray (0x800AA380): its slot of the three, or -1.
+// The engine's slot among the three loaded, or -1 (IsEngineInLoadedArray 0x800AA380).
 static int engLoadedAt(const int* loaded, int eng)
 {
 	for (int i = 0; i < 3; i++)
@@ -3065,22 +3035,22 @@ static int randomUnloadedEngine(int g, const int* loaded)
 	return e;
 }
 
-// CSTATEMGR_AICar::ResolveEngineBankLoading (0x800AA3B4): the race's
-// opponents share at most three engines. Each engine group present gets one
-// -- a car's own engine where it is of its group, else a random one of the
-// group -- then any slot left over goes to the groups in turn; a car without
-// one of its own then takes the loaded engines of its group in turn. `eng` in
-// is each car's own engine (CarPreSetup's), out the one it plays.
+// Shares at most three engines among the race's opponents, to keep to three banks. Each
+// group present gets one: a car's own engine if it belongs to the group, else a random
+// one from it. Slots left over go to the groups in turn, and cars still without an
+// engine take the loaded ones of their group in turn. `eng` holds each car's own engine
+// on entry and the one it will play on return (ResolveEngineBankLoading 0x800AA3B4).
 static void resolveEngineBankLoading(int n, const int* group, int* eng)
 {
 	int present[3] = { 0, 0, 0 };
-	int loaded[3] = { -1, -1, -1 };          // local_58[0..2]
-	int carEng[ENGINECTL_AI_MAX];            // local_58[4 + copy]
+	int loaded[3] = { -1, -1, -1 };          // the engines picked
+	int carEng[ENGINECTL_AI_MAX];            // the one each car got, -1 none yet
 	for (int i = 0; i < n; i++) {
 		carEng[i] = -1;
 		present[group[i]] = 1;
 	}
 	int got = 0;
+	// First pass: a car's own engine, where it is of the car's group.
 	for (int i = 0; i < n; i++) {
 		const int g = group[i];
 		if (present[g] && loaded[g] == -1 && engInGroup(g, eng[i]) &&
@@ -3089,6 +3059,7 @@ static void resolveEngineBankLoading(int n, const int* group, int* eng)
 			if (++got == 3 || got == n) goto done;
 		}
 	}
+	// Second pass: a random one for each group still without.
 	for (int i = 0; i < n; i++) {
 		if (loaded[group[i]] != -1) continue;
 		got++;
@@ -3096,11 +3067,12 @@ static void resolveEngineBankLoading(int n, const int* group, int* eng)
 		if (got == 3 || got == n) goto done;
 	}
 	{
+		// Then the slots left over, to the groups in turn.
 		int gi = 0;
 		for (int k = 0; k < 3; k++) {
 			if (loaded[k] != -1) continue;
 			bool placed = false;
-			// Port guard: retail cycles the groups until a car is found.
+			// PORT: at most three rounds; retail cycles the groups until it finds a car.
 			for (int round = 0; !placed && round < 3; round++) {
 				while (!present[gi]) gi = (gi + 1) % 3;
 				for (int i = 0; i < n; i++) {
@@ -3120,22 +3092,23 @@ static void resolveEngineBankLoading(int n, const int* group, int* eng)
 		}
 	}
 done:;
+	// Every car without an engine takes the next loaded one of its group.
 	int k = 0;
 	for (int i = 0; i < n; i++) {
 		if (carEng[i] != -1) {
 			eng[i] = carEng[i];
 			continue;
 		}
-		// Port guard: retail always finds one of the car's group.
+		// PORT: at most three tries; retail always finds one of the car's group.
 		for (int t = 0; t < 3 && !engInGroup(group[i], loaded[k]); t++) k = (k + 1) % 3;
 		if (loaded[k] != -1) eng[i] = loaded[k];
 		k = (k + 1) % 3;
 	}
 }
 
-// SetupLoadData (0x800AF27C), with TestForDuplicateAEMSBanks: the engine's
-// CAR bank, once however many cars play it -- and not at all when it is the
-// player's, which is loaded already.
+// Loads an opponent engine's CAR bank, once however many cars play it, and not at all
+// if it is the player's, which is loaded already. False if it is missing
+// (SetupLoadData 0x800AF27C, TestForDuplicateAEMSBanks).
 static bool aiLoadBank(const char* audioDir, const EngineData* e, AudioBus bus)
 {
 	if (s_eng.bank && s_eng.eng && strcmp(s_eng.eng->spuBank, e->spuBank) == 0) return true;
@@ -3144,7 +3117,7 @@ static bool aiLoadBank(const char* audioDir, const EngineData* e, AudioBus bus)
 		if (s_aiBankName[j] && strcmp(s_aiBankName[j], e->spuBank) == 0) return s_aiBank[j] != NULL;
 		if (!s_aiBankName[j] && slot < 0) slot = j;
 	}
-	if (slot < 0) return false;   // port guard: three engines, three banks at most
+	if (slot < 0) return false;   // PORT: guard; three engines, three banks at most
 	char path[512];
 	bankPath(path, sizeof(path), audioDir, e->spuBank);
 	s_aiBankName[slot] = e->spuBank;
@@ -3156,9 +3129,9 @@ static bool aiLoadBank(const char* audioDir, const EngineData* e, AudioBus bus)
 	return s_aiBank[slot] != NULL;
 }
 
-// CARSFX_AIEngine::SetEngineParams (0x8009F92C): the Engine controller's
-// revs on the engine's Ginsu RPM scale (the CAR graph's), its level by the
-// mix map's, its torque, and the car's pitch offset and azimuth.
+// Drives opponent c's CAR graph: the revs moved on to the engine recording's RPM range,
+// the level, the torque, and a pitch from the car's offset and the Doppler shift
+// (SetEngineParams 0x8009F92C).
 static void aiSetEngineParams(int c)
 {
 	AiEngine* a = &s_ai[c];
@@ -3172,7 +3145,7 @@ static void aiSetEngineParams(int c)
 	d[4] = clampi(lvl - 0x7fff, -0x7fff, 0);
 	d[5] = clampi(lvl - 0x7fff, -0x7fff, 0);
 	d[1] = clampi((int32_t)(f * (a->eng->ginMaxRpm - a->eng->ginMinRpm) + a->eng->ginMinRpm), 0, 10000);
-	// GenDopplerFactor(eDOPPLER_PARAMS 2) of the car's 3DCarPos (#503).
+	// The Doppler shift comes from the car's 3D position object in the map.
 	const float doppler = mixmapDoppler(MIXMAP_AICAR_ID(MIXMAP_CTL_3DCARPOS, c),
 		MIXMAP_DOPPLER_AIENGINE);
 	d[16] = clampi((int32_t)((float)(a->pitchOffset + 16000) * doppler - 16000.0f), -0x3fff, 0x3fff);
@@ -3182,12 +3155,10 @@ static void aiSetEngineParams(int c)
 	aemsSetMemberData(a->car, d);
 }
 
-// CARSFX_Stereo::UpdateParams (0x800A8514): with its Car, an ENV_STATIC
-// instance ("AUD: AI STEREO", member data {track, 0, 0, 0, 0}) once the map
-// gives the stereo a level, let go when the level is back to 0. Then
-// ProcessUpdate (0x800A86C8): [1] the level, [2] 0x1000, [3] the azimuth.
-// `id` is the stereo's SFX (an AICar or a Traffic copy's), `who` its name
-// in the log.
+// Runs a car stereo: it starts once the mix map gives it a level, i.e. the car is near
+// enough, and is let go when the level is back to 0. `id` is its mix map object, `who`
+// its name in the log. Shared by the opponents and the traffic
+// (CARSFX_Stereo::UpdateParams 0x800A8514, ProcessUpdate 0x800A86C8).
 static void stereoUpdate(AiStereo* st, uint32_t id, bool live, const char* who)
 {
 	if (st->enabled && live) {
@@ -3224,9 +3195,8 @@ void carsfxAiSetup(const char* audioDir, const CarSfxAiCar* cars, int n, bool dr
 	if (n > ENGINECTL_AI_MAX) n = ENGINECTL_AI_MAX;
 	s_aiRngOwn = 0x12345678u;
 	s_aiRng = rng ? rng : &s_aiRngOwn;
-	// EnterWorld (0x800AA0BC): each car's CarPreSetup (EAXCar's, then its
-	// engine group), the shared engines, then each car's controllers and SFX
-	// on the engine it was given.
+	// Work out every car's own engine first, then share the engines out, then set each
+	// car up on the one it was given (EnterWorld 0x800AA0BC).
 	EngineCtlSetup ec[ENGINECTL_AI_MAX];
 	int group[ENGINECTL_AI_MAX], eng[ENGINECTL_AI_MAX], own[ENGINECTL_AI_MAX];
 	for (int i = 0; i < n; i++) {
@@ -3254,8 +3224,8 @@ void carsfxAiSetup(const char* audioDir, const CarSfxAiCar* cars, int n, bool dr
 		ec[i].drift = drift;
 		ec[i].shortTrack = shortTrack;
 		enginectlAiSetup(i, &ec[i]);
-		// The ctor, then InitializeEngine (0x8009FBE0): a CAR instance with
-		// every field 0 but the engine ID.
+		// The engine: a CAR instance with only the engine ID set (InitializeEngine
+		// 0x8009FBE0).
 		s_aiPitchStep = (s_aiPitchStep + 100) % 600;
 		a->pitchOffset = s_aiPitchStep - 300;
 		a->eng = e;
@@ -3266,10 +3236,7 @@ void carsfxAiSetup(const char* audioDir, const CarSfxAiCar* cars, int n, bool dr
 		sfxLog("AI %d: group %d, engine %d -> %d (%s, id %d), pitch %+d, CAR instance %s", i,
 		       group[i], own[i], ei, e->spuBank, (int)e->id,
 		       (int)a->pitchOffset, a->car ? "up" : "none");
-		// The turbo (2) by the car's own turbo level and boost curve, nitrous
-		// (3), and the skids (5) with the one voice an AI driver gets. Every
-		// CARSFX ctor sets +0x54, so CSTATE_Base::LoadData (0x800ABF74) skips
-		// their SetupLoadData: the player's banks are loaded already.
+		// The turbo (2), nitrous (3) and skids (5), on the player's banks.
 		char who[8];
 		snprintf(who, sizeof(who), "AI %d ", i);
 		const int row = carTypeRow(cars[i].carType);
@@ -3278,23 +3245,23 @@ void carsfxAiSetup(const char* audioDir, const CarSfxAiCar* cars, int n, bool dr
 		t->sfxId = MIXMAP_AICAR_ID(MIXMAP_SFX_TURBO, i);
 		memcpy(t->who, who, sizeof(t->who));
 		turboInit(t, row, cars[i].turboLevel, cars[i].boost);
-		if (!s_tb.bank) t->enabled = false;   // port guard: no bank, nothing to play
+		if (!s_tb.bank) t->enabled = false;   // PORT: guard; no bank, nothing to play
 		Nitrous* nn = &s_aiNos[i];
 		memset(nn, 0, sizeof(*nn));
 		nn->sfxId = MIXMAP_AICAR_ID(MIXMAP_SFX_NITROUS, i);
 		memcpy(nn->who, who, sizeof(nn->who));
-		// ctlId 0: the AICar state has no SFXCTL_Skid for the map to read.
+		// ctlId 0: an opponent's skid controller is not in the map.
 		skidsInit(&s_aiSk[i], row, drift, 1, MIXMAP_AICAR_ID(MIXMAP_SFX_SKIDS, i), 0, who);
-		// The stereo (15). InitSFX (0x800A83F8), the car attached: a racer
-		// (DriverInfo type 2, every port opponent) gets one every sixth car.
-		// NewAttachment (0x800A82E4) then draws the track again.
+		// The stereo (15): every sixth racer has one. The track is drawn twice, as
+		// retail does (InitSFX 0x800A83F8, then NewAttachment 0x800A82E4), which keeps
+		// the random sequence the same.
 		AiStereo* st = &s_aiSt[i];
 		memset(st, 0, sizeof(*st));
 		st->track = (uint8_t)(8 + rideinfo_random(s_aiRng, 2));
 		s_aiStereoCount = (s_aiStereoCount + 1) % 6;
 		st->enabled = s_aiStereoCount == 0;
 		st->track = (uint8_t)(8 + rideinfo_random(s_aiRng, 2));
-		if (!s_aiStereoCls) st->enabled = false;   // port guard: no ENV_COMMON_MB
+		if (!s_aiStereoCls) st->enabled = false;   // PORT: guard; no ENV_COMMON_MB
 		if (st->enabled) sfxLog("AI %d stereo: track %d", i, (int)st->track);
 	}
 	s_aiCount = n;
@@ -3306,17 +3273,15 @@ void carsfxAiPreMix(const CarSfxAiIn* in, int n, float dt)
 	for (int c = 0; c < s_aiCount && c < n; c++) {
 		if (!s_ai[c].on) continue;
 		enginectlAiUpdate(c, &in[c].eng, dt);
-		// SFXCTL_Engine::UpdateParams' first part: where the car is, for its
-		// 3DCarPos.
+		// Where the car is, for its 3D position object.
 		mixmapSetObjPos(MIXMAP_AICAR_ID(MIXMAP_CTL_3DCARPOS, c), in[c].car.pos);
 		if (in[c].live) {
-			// The skids' levels (the AICar state's SFXCTL_Wheel and Skid work
-			// for its CARSFX_Skids, not the map).
+			// The skids' levels.
 			if (s_aiSk[c].p) {
 				wheelUpdate(&s_aiSk[c], &in[c].car);
 				skidCtlUpdate(&s_aiSk[c], &in[c].car, dt);
 			}
-			// EAXAITunerCar::UpdateParams: the car going by.
+			// The woosh of the car going by the player.
 			memcpy(s_woAiPos[c], in[c].car.pos, sizeof(s_woAiPos[c]));
 			woAiDriveBy(c, &in[c]);
 		}
@@ -3325,10 +3290,8 @@ void carsfxAiPreMix(const CarSfxAiIn* in, int n, float dt)
 
 void carsfxAiUpdate(const CarSfxAiIn* in, int n, float dt)
 {
-	// The AICar state's SFX in ID order, copy by copy: the engine (0), the
-	// turbo (2), nitrous (3), the skids (5) and the stereo (15). A copy
-	// without a Car only keeps its engine and turbo going, and a stereo
-	// already playing.
+	// In SFX id order, car by car. One without a live car only keeps its engine and
+	// turbo going, and lets sounds already playing run on.
 	for (int c = 0; c < s_aiCount; c++) {
 		aiSetEngineParams(c);
 		if (!s_ai[c].on) continue;
@@ -3392,48 +3355,43 @@ void carsfxAiShutdown(void)
 
 // ---------------------------------------------------------------- traffic
 
-// CSTATEMGR_TrafficCar (ctor 0x800A9C68, EnterWorld 0x800A9D20, UpdateParams
-// 0x800A9E48, ConnectCar 0x800A9FAC, DisconnectCar 0x800A9F80), the Traffic
-// state (3): six CSTATEs, each on a traffic car near the player. A state has
-// its car (+0x30), its clock (+0x34) and, by ID, SFXCTL_3DTrafficPos (SFXCTL
-// 0, an SFXCTL_3DCarPos on the car), CARSFX_TrafficEngine (SFX 0),
-// CARSFX_TrafficWoosh (1), CARSFX_TrafficHorn (2), CARSFX_Stereo (3) and
-// CARSFX_BottomOut (4; not ported -- nothing sends a traffic car's the
-// message).
-#define TR_SND_RADIUS   70.0f   // UpdateParams' IsCarInRadius radius (0x8031F4F8)
+// Six sound slots (retail's CSTATEs of the Traffic state, 3), each given to a traffic
+// car near the player. A slot has a 3D position and plays the car's engine (SFX 0),
+// woosh (1), horn (2) and stereo (3). Retail's fifth, CARSFX_BottomOut (4), is not
+// ported: nothing ever triggers it for a traffic car. Times are on s_trClock.
+#define TR_SND_RADIUS   70.0f   // m from the player within which a car gets a slot
 
 typedef struct {
-	int      car;           // +0x30: the traffic car's index, -1 none (+0x3C clear)
+	int      car;           // +0x30: the traffic car's index, -1 none
 	CarSfxTrafficCar in;    // what the car was this frame
-	// CARSFX_TrafficEngine (ctor 0x800A4130): FX_TRAFFIC, TRAFFIC_MB's.
+	// The engine (CARSFX_TrafficEngine): FX_TRAFFIC, from TRAFFIC_MB.
 	AemsInst eng;           // +0xB0's instance ...
 	int32_t  engData[5];    // ... its member data
-	uint8_t  variant;       // +0xBC
-	// CARSFX_TrafficWoosh (ctor 0x800A53A4): an MB_Stitch_Whoosh stitch.
-	ColsfxStitch* wsh;      // +0xB4, the "AUD:TrafficWsh_Stch"
+	uint8_t  variant;       // +0xBC: which of the two engine sounds, 0 or 1
+	// The woosh (CARSFX_TrafficWoosh): an MB_Stitch_Whoosh stitch.
+	ColsfxStitch* wsh;      // +0xB4
 	float    wshLast;       // +0xB8: when the last one started
 	int32_t  wshP[5];       // its SND_Params
-	// CARSFX_TrafficHorn (ctor 0x800A487C): ENV_STATIC, ENV_COMMON_MB's.
+	// The horn (CARSFX_TrafficHorn): ENV_STATIC, from ENV_COMMON_MB.
 	AemsInst horn;          // +0xB4's instance ...
 	int32_t  hornData[5];   // ... its member data
-	float    hornDur;       // +0xB8: how long this honk holds
+	float    hornDur;       // +0xB8: how long this honk holds, s
 	float    hornStart;     // +0xBC
 	float    hornEnd;       // +0xC0: when the last one ended
-	bool     hornHeld;      // +0xC4: StartHonkHorn's -- an empty stub, so never set
+	bool     hornHeld;      // +0xC4: never set; retail's setter StartHonkHorn is an empty stub
 	bool     honking;       // +0xC8
 	bool     canHonk;       // +0xCC
 	float    hornTry;       // +0xD0: when a honk last lost the draw
 	InterpLine hornFade;    // +0xD8: 1, then 1 -> 0 over 150 ms to end
 	bool     hornFading;    // +0xF4
-	// CARSFX_Stereo.
+	// The stereo.
 	AiStereo st;
 } TrafficSnd;
 
 static TrafficSnd s_tr[MIXMAP_TRAFFIC_COPIES];
 static bool       s_trOn;          // carsfxSetup has run
-// CSTATE +0x34: the states' clock, the unpaused time since they were made
-// (CSTATE_Base::UpdateParams 0x800AC158). Every copy's runs from EnterWorld,
-// so one stands for all six.
+// The slots' clock: unpaused seconds since carsfxSetup. Retail has one per state
+// (CSTATE +0x34), all started together, so one does for all six.
 static float      s_trClock;
 static float      s_trLastHonk;    // r13 - 0x7750: when any traffic car last began one
 static int        s_trVariant;     // r13 - 0x774C: NewAttachment's engine variant, 0 / 1 in turn
@@ -3442,14 +3400,15 @@ static CarSfxTrafficPlayer s_trPl; // the player, as carsfxTrafficPreMix last sa
 static float      s_trReportIn;
 static int        s_trLogs;        // debug: the first few honks and wooshes
 
+// Distance between two points.
 static float trDist(const float a[3], const float b[3])
 {
 	const float dx = a[0] - b[0], dy = a[1] - b[1], dz = a[2] - b[2];
 	return sqrtf(dx * dx + dy * dy + dz * dz);
 }
 
-// The ctors and InitSFX, at EnterWorld (carsfxSetup's): no car, the horn
-// free to honk, its fade at 1, the stereo's track drawn.
+// Frees all six slots and starts the clock over (retail's constructors and InitSFX at
+// EnterWorld).
 static void trReset(void)
 {
 	memset(s_tr, 0, sizeof(s_tr));
@@ -3458,8 +3417,7 @@ static void trReset(void)
 		s->car = -1;
 		s->canHonk = true;
 		lineInit(&s->hornFade, 1.0f, 1.0f, 1, 0);
-		// CARSFX_Stereo::InitSFX (0x800A83F8): the track; with no car yet,
-		// not the racer's every-sixth stereo.
+		// Retail draws the track here already, before there is a car.
 		s->st.track = (uint8_t)(8 + rideinfo_random(s_rng, 2));
 	}
 	s_trClock = 0.0f;
@@ -3472,8 +3430,8 @@ static void trReset(void)
 	s_trOn = true;
 }
 
-// GetPlayerSpeedRelativeToUs (0x800A5810): how fast the player goes by,
-// flat: |player's velocity - the car's| in x and y.
+// How fast the player goes by the car: their relative speed in x and y
+// (GetPlayerSpeedRelativeToUs 0x800A5810).
 static float trRelSpeed(const TrafficSnd* s)
 {
 	const float dx = s_trPl.vel[0] - s->in.vel[0], dy = s_trPl.vel[1] - s->in.vel[1];
@@ -3481,8 +3439,7 @@ static float trRelSpeed(const TrafficSnd* s)
 	return r2 > 5.0e-11f ? sqrtf(r2) : 0.0f;
 }
 
-// CARSFX_TrafficHorn::CSIS_EndHonk (0x800A4E44): let go, and the next honk
-// waits 3 s from now.
+// Ends a honk. The next one waits 3 s from now (CSIS_EndHonk 0x800A4E44).
 static void trEndHonk(TrafficSnd* s)
 {
 	letGo(&s->horn);
@@ -3492,8 +3449,8 @@ static void trEndHonk(TrafficSnd* s)
 	s->hornEnd = s_trClock;
 }
 
-// CSIS_BeginHonk (0x800A4CC4): "AUD: Traffic Horn", an ENV_STATIC instance
-// of `sample` (0..0x32) at no level yet, ProcessUpdate's to set.
+// Starts a honk with ENV_STATIC sample `sample`, silent until trHornProcessUpdate sets
+// its level (CSIS_BeginHonk 0x800A4CC4).
 static void trBeginHonk(TrafficSnd* s, int sample)
 {
 	letGo(&s->horn);
@@ -3504,18 +3461,16 @@ static void trBeginHonk(TrafficSnd* s, int sample)
 	s->hornStart = s_trClock;
 	lineInit(&s->hornFade, 1.0f, 1.0f, 1, 0);
 	s->hornFading = false;
-	// Port guard: no ENV_COMMON_MB, no horn -- the honk is over at once, so
-	// the next waits its 3 s as after a real one.
+	// PORT: without ENV_COMMON_MB the honk is over at once, so the next one still waits
+	// its 3 s.
 	if (!s->horn) trEndHonk(s);
 }
 
-// IsPlayerCarInRange (0x800A5058): the player within 20 m and ahead of the
-// car, in the 40-degree cone either side of the way it is moving (flat), and
-// not driving the same way it is, within 20 degrees. A car at rest has no
-// way it is moving, and never honks. PORT: retail widens the cone to 115
-// degrees and drops the second test while TheRaceParameters +0 or an r13
-// tweak flag is set (the race kinds EAXSound gives game mode 2); both are
-// clear in free roam, where the port's traffic drives.
+// Whether the player is in the car's way: within 20 m, inside a 40-degree cone either
+// side of the way the car is moving, and not driving the same way it is (within 20
+// degrees). A car at rest never honks (IsPlayerCarInRange 0x800A5058).
+// PORT: in some race kinds retail widens the cone to 115 degrees and drops the last
+// test. Not needed here, as the port's traffic only drives in free roam.
 static bool trPlayerInRange(const TrafficSnd* s)
 {
 	if (!(trDist(s_trPl.pos, s->in.pos) <= 20.0f)) return false;
@@ -3531,14 +3486,14 @@ static bool trPlayerInRange(const TrafficSnd* s)
 	return true;
 }
 
-// CARSFX_TrafficHorn::UpdateParams (0x800A49E0). A car on the road, 3 s
-// past its last honk and its last lost draw, with the player coming at it
-// over 15 m/s (IsPlayerGoingFastEnough 0x800A4014: Car +0x43C) and in range,
-// honks three times in ten -- or always, when no traffic car has for 5 s --
-// one of samples 5..7 for 1.2..4 s; then the honk fades out over 150 ms
-// (EndCarHonk 0x800A4C68). There is no other way in: the AI's request
-// (Car::HonkAndOrBlinkHeadlights, from UpdateHeadlightsAndHorn) is dormant
-// in retail, and StartHonkHorn, which sets +0xC4, is an empty stub on the
+// Decides when a car honks: the player is coming at it at over 15 m/s and in its way, at
+// least 3 s after its last honk and its last lost draw. Then three times in ten, or
+// always if no traffic car has honked for 5 s, it plays one of samples 5..7 for 1.2 to
+// 4 s and fades out over 150 ms (UpdateParams 0x800A49E0,
+// IsPlayerGoingFastEnough 0x800A4014, EndCarHonk 0x800A4C68).
+//
+// This is the only way a horn sounds in retail too: the AI's own request
+// (Car::HonkAndOrBlinkHeadlights) is dormant and StartHonkHorn is an empty stub, on the
 // GameCube (0x800A4C2C) and the PC (0x4022C0) alike.
 static void trHornUpdateParams(TrafficSnd* s, float dt)
 {
@@ -3570,9 +3525,8 @@ static void trHornUpdateParams(TrafficSnd* s, float dt)
 	if (s->hornFading && s->hornFade.done) trEndHonk(s);
 }
 
-// CSIS_UpdateHOnk (0x800A4EDC), its ProcessUpdate: the map's level (output
-// 1) through the fade, its azimuth, and the Doppler pitch: GenDopplerFactor
-// (eDOPPLER_PARAMS 0) of the car's 3DTrafficPos (#503).
+// Sends the horn's level (map output 1 through the fade), azimuth and Doppler pitch
+// (CSIS_UpdateHOnk 0x800A4EDC).
 static void trHornProcessUpdate(TrafficSnd* s, uint32_t id)
 {
 	if (!s->horn) return;
@@ -3584,12 +3538,11 @@ static void trHornProcessUpdate(TrafficSnd* s, uint32_t id)
 	aemsSetMemberData(s->horn, s->hornData);
 }
 
-// CARSFX_TrafficWoosh::UpdateParams (0x800A5508): the player within 5 m of
-// a car on the road, going by it at over 15 m/s, at least 3 s after this
-// car's last: an MB_Stitch_Whoosh stitch (colsfx.c type 1) from 9 on, a row
-// of six for each third of (15..60 m/s), the next of the row in turn, and
-// output 2 set for the frame (the map's envelope 0). PORT: a stitch the pool
-// or the bank could not give is no woosh -- retail's wrapper always plays.
+// Starts a woosh when the player passes within 5 m of a car at over 15 m/s, at most
+// every 3 s per car. Each third of 15..60 m/s has its own row of six stitches, from 9
+// on, played in turn. Output 2 is set for the frame, for the map's envelope 0
+// (UpdateParams 0x800A5508).
+// PORT: a stitch that can't be made is no woosh; retail always gets one.
 static void trWooshUpdateParams(TrafficSnd* s)
 {
 	if (s->car < 0 || s->wsh || !s->in.live || !(trDist(s_trPl.pos, s->in.pos) < 5.0f)) return;
@@ -3615,9 +3568,8 @@ static void trWooshUpdateParams(TrafficSnd* s)
 	}
 }
 
-// ProcessUpdate (0x800A5704): output 2 back to 0; the stitch at the map's
-// level and azimuth (output 2), unit pitch, held only while the player is
-// still going by fast, it plays and the game is not paused.
+// Updates the woosh from map output 2, and stops it when it ends, the player is no
+// longer going by fast, or the game pauses (ProcessUpdate 0x800A5704).
 static void trWooshProcessUpdate(TrafficSnd* s, uint32_t id)
 {
 	int32_t* o = mixmapObjOut(id);
@@ -3630,11 +3582,9 @@ static void trWooshProcessUpdate(TrafficSnd* s, uint32_t id)
 	s->wsh = NULL;
 }
 
-// CARSFX_TrafficEngine::ProcessUpdate (0x800A456C): output 3 the effects
-// slider (the map scales both envelopes by it); then, the car on the road,
-// the map's level and azimuth (output 0), its speed in mph over 140 on
-// [0, 1023], and the Doppler pitch, GenDopplerFactor (eDOPPLER_PARAMS 1) of
-// the car's 3DTrafficPos (#503); off the road, silent.
+// Sends the engine's level, azimuth, speed (mph over 140, as 0..1023) and Doppler pitch;
+// silent while the car is off the road. Output 3 is the effects slider, which the map
+// scales both its envelopes by (ProcessUpdate 0x800A456C).
 static void trEngineProcessUpdate(TrafficSnd* s, uint32_t id)
 {
 	int32_t* o = mixmapObjOut(id);
@@ -3656,24 +3606,22 @@ static void trEngineProcessUpdate(TrafficSnd* s, uint32_t id)
 	aemsSetMemberData(s->eng, d);
 }
 
-// The state's Attach: each SFX's NewAttachment. The engine (0x800A43E0,
-// InitEngine 0x800A4290): the other of the two variants, an FX_TRAFFIC
-// instance of it. The stereo (CARSFX_Stereo::NewAttachment 0x800A82E4): a
-// traffic car's plays one time in three, never in car types 0x1F and 0x22,
-// and its track is drawn again.
+// Gives slot s to traffic car k. Starts its engine, alternating the two variants, and
+// draws its stereo: one car in three has one, never types 0x1F and 0x22 (NewAttachment:
+// engine 0x800A43E0, stereo 0x800A82E4).
 static void trAttach(TrafficSnd* s, int k, const CarSfxTrafficCar* car)
 {
 	s->car = k;
 	s->in = *car;
 	s_trVariant = (s_trVariant + 1) % 2;
 	s->variant = (uint8_t)s_trVariant;
-	if (!s->eng && s_trafBank) {   // port guard: no bank, nothing to play
+	if (!s->eng && s_trafBank) {   // PORT: guard; no bank, nothing to play
 		memset(s->engData, 0, sizeof(s->engData));
 		s->engData[0] = s->variant > 0xf ? 0xf : s->variant;
 		s->eng = aemsCreate(aemsClass("FX_TRAFFIC"), s->engData);
 	}
 	s->st.enabled = car->carType != 0x1f && car->carType != 0x22 && rideinfo_random(s_rng, 3) == 0;
-	if (!s_envBank) s->st.enabled = false;   // port guard: no ENV_COMMON_MB
+	if (!s_envBank) s->st.enabled = false;   // PORT: guard; no ENV_COMMON_MB
 	s->st.track = (uint8_t)(8 + rideinfo_random(s_rng, 2));
 	if (s_trLogs < 60) {
 		s_trLogs++;
@@ -3683,8 +3631,7 @@ static void trAttach(TrafficSnd* s, int k, const CarSfxTrafficCar* car)
 	}
 }
 
-// The state's Detach: the engine let go (Detach 0x800A4428), the woosh's
-// stitch (0x800A54B0), the horn ended and the stereo let go.
+// Frees a slot, stopping whatever it was playing.
 static void trDetach(TrafficSnd* s)
 {
 	letGo(&s->eng);
@@ -3700,15 +3647,13 @@ void carsfxTrafficPreMix(const CarSfxTrafficCar* cars, int n, const CarSfxTraffi
 	if (!s_trOn) return;
 	if (!cars) n = 0;
 	s_trPl = *pl;
-	// DisconnectCar: a car gone from the world (the traffic closed, or a
-	// race began) leaves its state.
+	// Free the slots of cars gone from the world (the traffic closed, or a race began).
 	for (int c = 0; c < MIXMAP_TRAFFIC_COPIES; c++) {
 		TrafficSnd* s = &s_tr[c];
 		if (s->car >= 0 && (s->car >= n || !cars[s->car].used)) trDetach(s);
 	}
-	// CSTATEMGR_TrafficCar::UpdateParams: each connected car within 70 m of
-	// the closest player car keeps its state or takes the first free one; a
-	// car out of it lets its state go.
+	// A car within range keeps its slot or takes the first free one; a car out of range
+	// gives its slot up.
 	for (int k = 0; k < n; k++) {
 		if (!cars[k].used) continue;
 		const bool in = trDist(pl->pos, cars[k].pos) < TR_SND_RADIUS;
@@ -3723,9 +3668,8 @@ void carsfxTrafficPreMix(const CarSfxTrafficCar* cars, int n, const CarSfxTraffi
 			if (s) trAttach(s, k, &cars[k]);
 		}
 	}
-	// CSTATEMGR_Base::UpdateParams: each state's clock, its 3DTrafficPos on
-	// the car, the woosh's and the horn's UpdateParams, then the horn's
-	// UpdateMixerOutputs (0x800A4CAC): output 1, a honk sounding.
+	// Then each slot's position, woosh and horn. The horn's output 1 tells the map a
+	// honk is sounding.
 	if (!pl->paused) s_trClock += dt;
 	for (int c = 0; c < MIXMAP_TRAFFIC_COPIES; c++) {
 		TrafficSnd* s = &s_tr[c];
@@ -3743,8 +3687,7 @@ void carsfxTrafficPreMix(const CarSfxTrafficCar* cars, int n, const CarSfxTraffi
 void carsfxTrafficUpdate(float dt)
 {
 	if (!s_trOn) return;
-	// Each state's SFX in ID order: the engine (0), the woosh (1), the horn
-	// (2) and the stereo (3).
+	// Each slot's engine, woosh, horn and stereo.
 	for (int c = 0; c < MIXMAP_TRAFFIC_COPIES; c++) {
 		TrafficSnd* s = &s_tr[c];
 		trEngineProcessUpdate(s, MIXMAP_COPY_ID(MIXMAP_SFX_TRAFFICENGINE, c));
@@ -3770,6 +3713,7 @@ void carsfxTrafficUpdate(float dt)
 	}
 }
 
+// Frees every slot and unloads TRAFFIC_MB.
 static void trShutdown(void)
 {
 	for (int c = 0; c < MIXMAP_TRAFFIC_COPIES; c++) trDetach(&s_tr[c]);
@@ -3780,14 +3724,15 @@ static void trShutdown(void)
 
 // ---------------------------------------------------------------- frontend purge
 
+// The shop's purge preview; see carsfx.h.
 static AemsBank* s_fePurgeBank;
 static AemsInst  s_fePurge;
-static int32_t   s_fePurgeData[4];
+static int32_t   s_fePurgeData[4];   // volume, azimuth, stop, pitch
 static int32_t   fePurgeLevel(void);
 
 bool carsfxFePurgeOpen(const char* audioDir, int nosUpgrade)
 {
-	if (s_fePurgeBank || s_nos.bank) return true;   // the world's still up: its bank
+	if (s_fePurgeBank || s_nos.bank) return true;   // the world's bank does as well
 	static const char* const kNosBank[2] = { "Nitrous_00_MB", "Nitrous_01_MB" };
 	const int which = (nosUpgrade == 2 || nosUpgrade == 3) ? 1 : 0;
 	char path[512];
@@ -3820,12 +3765,9 @@ void carsfxFePurgeStop(void)
 	sfxLog("fe purge: StopPurge");
 }
 
-// The FE object's GetQ15Output(5) (#517), as the port plays the frontend: its
-// menu clicks (EAXFrontEnd::Play, output 1) go out at full scale, so the
-// purge is output 5 under output 1. Both are master 9 of the Main state
-// (SFX 0x40000060: -14 dB, then slot 1 -0.5 dB, slot 5 -3.25 dB, the same in
-// all four MAPOUTPUT files), so the purge sits 2.75 dB under a click -- Q15
-// 23879 -- whether or not the world's map is up.
+// The purge's volume. Retail plays it on the frontend object's output 5 and the menu
+// clicks on output 1, 2.75 dB louder. The port plays the clicks at full scale, so the
+// purge gets the ratio of the two, or that same 2.75 dB when no map is loaded.
 static int32_t fePurgeLevel(void)
 {
 	if (mixmapReady()) {

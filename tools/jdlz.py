@@ -26,6 +26,8 @@ HEADER_SIZE = 16
 
 
 def find_header(data, offset=0):
+    """(uncompressed_len, compressed_len) of the block at `offset`; ValueError
+    if there is no JDLZ block there."""
     if len(data) - offset < HEADER_SIZE or data[offset:offset + 4] != b"JDLZ" or data[offset + 4] != 0x02:
         raise ValueError(f"no valid JDLZ header at offset {offset}")
     uncompressed_len, compressed_len = struct.unpack_from("<II", data, offset + 8)
@@ -42,6 +44,8 @@ def decompress(data, offset=0):
     in_pos = offset + HEADER_SIZE
     in_end = offset + compressed_len
     out_pos = 0
+    # Flag bytes, read from the low bit up. The 0x100 marker added on loading
+    # leaves exactly 1 once all eight bits are used, meaning "fetch the next".
     flags1 = 1
     flags2 = 1
 

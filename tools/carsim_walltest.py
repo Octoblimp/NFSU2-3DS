@@ -1,7 +1,7 @@
 # Builds and runs tools/carsim_walltest.c on the PC: the port's car sim on a
 # flat plane and against one straight wall, for checking the handling and the
-# wall response (TASKS.md #150, #222) without an emulator run. Needs a host gcc -- devkitPro's MSYS2 one is used if gcc is not
-# on PATH.
+# wall response without an emulator run. Needs a host gcc; devkitPro's MSYS2 one
+# is used if gcc is not on PATH.
 #
 # Usage: python tools/carsim_walltest.py [--keep DIR] [case]
 #
@@ -55,6 +55,7 @@ def main():
 
     out = args.keep or tempfile.mkdtemp(prefix="carsim_walltest_")
     os.makedirs(os.path.join(out, "inc"), exist_ok=True)
+    # The shipping code the test includes: the wall resolver and carperf functions.
     with open(os.path.join(out, "inc", "3ds.h"), "w", encoding="utf-8") as f:
         f.write(STUB_3DS_H)
     with open(os.path.join(out, "world_resolve.inc"), "w", encoding="utf-8") as f:

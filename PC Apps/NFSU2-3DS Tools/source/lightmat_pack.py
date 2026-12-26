@@ -46,6 +46,7 @@ VERSION = 1
 
 
 def chunks(data, off, end):
+    """(id, body offset, size) of every chunk, containers walked into."""
     while off + 8 <= end:
         cid, size = struct.unpack_from("<II", data, off)
         yield cid, off + 8, size
@@ -55,6 +56,7 @@ def chunks(data, off, end):
 
 
 def read_materials(path):
+    """{name hash: (name, the 28 floats)} from GLOBALB.BUN."""
     data = open(path, "rb").read()
     mats = {}
     for cid, p, size in chunks(data, 0, len(data)):
@@ -72,6 +74,7 @@ def read_materials(path):
 
 
 def pack(mats):
+    """The LIGHTMATS.nfsl bytes (layout in the module docstring)."""
     out = bytearray(b"NFSL" + struct.pack("<III", VERSION, len(mats), 0x10))
     for h in sorted(mats):
         name, vals = mats[h]

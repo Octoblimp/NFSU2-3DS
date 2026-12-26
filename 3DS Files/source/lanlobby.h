@@ -1,4 +1,4 @@
-// lanlobby -- the LAN lobby over local wireless, the port's (TASKS #321b).
+// The LAN lobby over local wireless.
 //
 // The PC's LAN play (docs/formats/lan-lobby-pc-re.md) has a server, which
 // one PC hosts ("Host LAN Server", UI_PC_LAN_ServerSelect), and on it a
@@ -15,10 +15,10 @@
 // change. A console's own requests, the server's among them, go through
 // the same handler, so the server plays as any other console does.
 //
-// No <3ds.h>: the link comes in through LanNet, which main.c fills with
-// wireless.c's calls, and the state is a LanLobby, so the host check
-// (tools/lanlobby_check.py) runs six consoles in one process. The race's
-// own setup and lockstep (#321c) take over at LAN_EV_GO.
+// No <3ds.h>: the link comes in through LanNet, which main.c fills with wireless.c's
+// calls, and all state is in a LanLobby, so tools/lanlobby_check.py can run six consoles
+// in one process on a PC. The race's own setup and lockstep (lanrace.h) take over at
+// LAN_EV_GO.
 //
 // Console ids: the server is 0, its wireless peer i is i + 1. A client
 // learns its id from the server's welcome. wireless.c keeps a peer's place
@@ -40,7 +40,7 @@
 #define LAN_NAME_MAX     16                      // the PC's 16-byte slots: 12 typed
 #define LAN_NAME_TYPED   12                      // FUN_004a2ff0's limit
 #define LAN_PASSWORD_MAX 13                      // 3..12 characters and the end
-#define LAN_COUNTDOWN_MS 5000                    // PORT: the PC's is the session's
+#define LAN_COUNTDOWN_MS 5000                    // PORT: the PC takes it from the session
 #define LAN_SCAN_MAX     WIRELESS_MAX_HOSTS
 
 // Message types on the link: 0x20..0x3f are the lobby's.
@@ -64,8 +64,8 @@ enum {
 // LAN uses (lan-lobby-pc-re.md, section 1). Ranked and private are never
 // on in LAN (FUN_004b41c0), so they are not here.
 typedef struct LanSettings {
-    uint8_t  maxPlayers;     // 0x850080: 2..6 in every mode (PORT, the user
-                             // 2026-11-09; the PC's 2..4, URL 2..6)
+    uint8_t  maxPlayers;     // 0x850080: 2..6 in every mode (PORT: the PC allows
+                             // 2..4, or 2..6 for URL)
     uint8_t  mode;           // 0x850088: 0 circuit, 1 sprint, 2 drag, 3 drift,
                              // 4 URL, 8 outrun, 10 Street X
     uint16_t track;          // 0x8500b8
@@ -79,7 +79,7 @@ typedef struct LanSettings {
     uint8_t  locked;         // 0x85009b: a password is set
 } LanSettings;
 
-#define LAN_SETTINGS_WIRE 13
+#define LAN_SETTINGS_WIRE 13    // bytes of a LanSettings in a message
 
 typedef struct LanGame {
     uint8_t     id;          // 1..255, 0 for none
@@ -116,7 +116,7 @@ typedef enum LanEventKind {
     LAN_EV_REFUSED,          // a create, join or start refused: `result`
     LAN_EV_CLOSED,           // out of the game this console was in:
                              // `result` LAN_GONE (it closed) or LAN_REMOVED
-    LAN_EV_GO,               // the game is on: lan_go() has it
+    LAN_EV_GO,               // the game is on: lanlobby_go() has it
 } LanEventKind;
 
 typedef struct LanEvent {
@@ -125,7 +125,8 @@ typedef struct LanEvent {
     LanResult    result;
 } LanEvent;
 
-// The race the server started, as every racer gets it.
+// The race the server started, as every racer gets it. All of them seed their random
+// numbers from `seed`.
 typedef struct LanGo {
     uint8_t     game;
     uint32_t    seed;
@@ -141,6 +142,8 @@ typedef struct LanServer {
     int  scanIndex;
 } LanServer;
 
+// The wireless calls the lobby needs, as function pointers. Return values are as the
+// wireless_* functions of the same names in wireless.h.
 typedef struct LanNet {
     void         *ctx;
     int           (*start)(void *ctx);
@@ -174,7 +177,7 @@ typedef struct LanLobby {
     int           self;                     // this console's id, -1 unknown
     char          selfName[LAN_NAME_MAX];
     char          serverName[LAN_NAME_MAX];
-    uint32_t      now;
+    uint32_t      now;                      // ms, from the last lanlobby_frame()
 
     // The lists: the server's own, a client's as last sent.
     char          name[LAN_CONSOLES][LAN_NAME_MAX];
@@ -189,7 +192,7 @@ typedef struct LanLobby {
     uint8_t       carSet;                   // a bit per console id
     uint32_t      countdownEnd[LAN_MAX_GAMES];  // 0: none runs
     uint8_t       nextId;
-    uint32_t      seedMix;
+    uint32_t      seedMix;                  // running state for each race's seed
     int           dirty;                    // the lists go out this frame
 
     LanGo         go;
@@ -235,6 +238,7 @@ void lanlobby_set_racing(LanLobby *L, int racing);
 // The next event: 1, or 0 for none.
 int  lanlobby_event(LanLobby *L, LanEvent *out);
 
+// A game by id (NULL when it is gone), and the race of the last LAN_EV_GO.
 const LanGame *lanlobby_game(const LanLobby *L, uint8_t id);
 const LanGo   *lanlobby_go(const LanLobby *L);
 

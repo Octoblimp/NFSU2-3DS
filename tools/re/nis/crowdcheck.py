@@ -1,12 +1,13 @@
-"""Read a .crowd (tools/crowd_pack.py) back the way crowd.c does and skin the whole
-scene at one time: every entity placed by its matrix, every car by its track.
-Plots a top view and a side view. TASKS.md #354.
+"""Checks a .crowd file (tools/crowd_pack.py) by eye: reads it back the way
+crowd.c does, skins the whole scene at one time with every entity placed by its
+matrix and every car by its track, and plots a top view and a side view.
 usage: crowdcheck.py <file.crowd> <scene seconds> <out.png>"""
 import struct, sys
 import numpy as np
 
 
 class R:
+    """A cursor over little-endian data."""
     def __init__(self, b):
         self.b, self.o = b, 0
 
@@ -20,6 +21,7 @@ class R:
 
 
 def qmat(q):
+    """Rotation matrix of a quaternion (x, y, z, w), for row vectors (v @ M)."""
     x, y, z, w = q
     return np.array([[1 - 2 * (y * y + z * z), 2 * (x * y + z * w), 2 * (x * z - y * w)],
                      [2 * (x * y - z * w), 1 - 2 * (x * x + z * z), 2 * (y * z + x * w)],
@@ -27,6 +29,7 @@ def qmat(q):
 
 
 def qt(q, t):
+    """4x4 row-vector matrix from a quaternion and a translation."""
     m = np.eye(4)
     m[:3, :3] = qmat(q)
     m[3, :3] = t
@@ -34,6 +37,7 @@ def qt(q, t):
 
 
 def load(path):
+    """Parse the file into (models, skels, anims, ents, cars), in file order."""
     r = R(open(path, "rb").read())
     magic, ver, nm, ns, na, ne, nc = r.u("4sIIIIII")
     assert magic == b"CRWD" and ver in (1, 2)
@@ -109,9 +113,10 @@ def sample(keys, f):
 
 
 def anim_frame(e, keys, t):
-    """CAnimCtrl (AdvanceAnimTime): t x 30 x speed x 0.5 anim frames, once to
-    the range's end, then looped in the range (flags & 0x20) or held. The range
-    is the keys, or with flags & 0x40 SetLoopRange's (crowd.c, #422)."""
+    """The anim frame an entity shows at scene time t, as CAnimCtrl's
+    AdvanceAnimTime works it out: t x 30 x speed x 0.5 frames, once to the end of
+    the range, then looped in it (flags & 0x20) or held. The range is all the
+    keys, or SetLoopRange's with flags & 0x40."""
     f = max(0.0, t - e["delay"]) * 30.0 * e["speed"] * 0.5
     last = len(keys) - 1
     lo, hi = 0.0, float(last)
@@ -124,6 +129,7 @@ def anim_frame(e, keys, t):
 
 
 def skin_entity(models, skels, anims, e, t):
+    """World-space vertices of one entity at time t, and its index list."""
     m = models[e["model"]]
     bones = skels[e["skel"]]
     if e["anim"] >= 0:
@@ -131,6 +137,7 @@ def skin_entity(models, skels, anims, e, t):
         loc = sample(keys, anim_frame(e, keys, t))
     else:
         loc = [(np.array(b["q"]), np.array(b["t"])) for b in bones]
+    # Bone matrices down the hierarchy, then up to three weighted bones a vertex.
     g = []
     for i, b in enumerate(bones):
         L = qt(*loc[i])
@@ -165,6 +172,7 @@ if __name__ == "__main__":
             ax[0].plot(pts[:, 0], pts[:, 1], lw=0.2, color="C%d" % (ei % 10))
             ax[1].plot(pts[:, 0], pts[:, 2], lw=0.2, color="C%d" % (ei % 10))
     for ci, tr in enumerate(cars):
+    # The cars, as 4.4 x 1.8 boxes with a red line for the heading.
         if not tr:
             continue
         f = min(t * 30.0 * 0.5, len(tr) - 1)

@@ -1,8 +1,8 @@
-// Host driver for tools/ridephys_check.py: loads GLOBALB.BUN through the port's
-// own cardb.c / perfdb.c, builds every player car with ridephys.c stock and
-// with every level-N package fitted, and prints the measure next to the one the
-// game ships (row 0 = stock, the last row = fully upgraded) plus the three bar
-// ratings (TASKS.md #116).
+// Host driver for tools/ridephys_check.py: checks the port's car physics build
+// against the numbers the game ships. Loads GLOBALB.BUN through the port's own
+// cardb.c / perfdb.c, builds every player car with ridephys.c stock and with
+// every level-N package fitted, and prints the measure next to the shipped one
+// (row 0 = stock, the last row = fully upgraded) plus the three bar ratings.
 #include "cardb.h"
 #include "perfdb.h"
 #include "ridephys.h"
@@ -11,6 +11,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+// Fills `installed` with every performance package up to `level`.
 static void fit_level(const PerfDb* pdb, u8* installed, int level) {
 	memset(installed, 0, PERFDB_NUM_PARTS);
 	// Every package up to `level`, in order: a career car is fitted the same
@@ -81,7 +82,7 @@ int main(int argc, char** argv) {
 
 		// Every row of the car's table, through UnpackUpgradeInfo and the
 		// build: the measure it ships is what RebuildPhysicsInfo gave those
-		// parts (TASKS.md #288, the AI's MatchPerformance installs them).
+		// parts, and the AI's MatchPerformance installs from these rows.
 		const int nr = cardb_read_perf_rows(argv[1], &db, r->carType, rows, CARDB_PERF_MAX_ROWS);
 		double carWorst = 0;
 		int carWorstRow = -1;

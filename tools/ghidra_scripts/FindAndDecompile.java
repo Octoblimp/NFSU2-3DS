@@ -9,16 +9,16 @@ import ghidra.program.model.address.Address;
 import ghidra.program.model.mem.Memory;
 import java.io.PrintWriter;
 
-// Reusable Ghidra headless recipe: looks up functions by exact symbol name (falling back to
-// substring match + xref-caller listing when a name isn't found), and can also dump a vtable's
-// function-pointer slots and decompile whatever each one points to. Edit `names`/`vtableNames`
-// and re-run via the "Ghidra headless decompile recipe" in docs/formats/frontend-menu-re.md.
+// Decompiles functions by exact symbol name, and dumps vtables: the first 8 slots of each, with
+// the function every slot points to decompiled. Edit `names` / `vtableNames` and re-run through
+// the "Ghidra headless decompile recipe" in docs/formats/frontend-menu-re.md.
+// Writes to $DECOMPILE_OUT (default decompile_out.c).
 public class FindAndDecompile extends GhidraScript {
     String[] names = {
         "Startup__9FEPackageP15FEGameInterface",
         "ConnectObjectResources__9FEPackage",
     };
-    // vtable label symbols (e.g. "_vt_17ResourceConnector") to dump + decompile each slot's target
+    // Vtable label symbols to dump.
     String[] vtableNames = {
         "_vt.17ResourceConnector",
     };

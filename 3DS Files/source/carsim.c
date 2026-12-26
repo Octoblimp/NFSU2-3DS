@@ -3,37 +3,28 @@
 #include <math.h>
 #include <string.h>
 
-// Retail's car model (TASKS.md #222), ported function by function from the
-// GameCube Speed.elf. docs/retail_car_physics.md is the write-up; every
-// function here names the retail one it comes from, and every number that is
-// not per-car data is retail's own constant, named after its symbol where the
-// executable has one.
+// Retail's car model, ported function by function from the GameCube Speed.elf (see carsim.h
+// for what it covers and docs/retail_car_physics.md for the write-up). Every function names
+// the retail one it comes from, and every number that is not per-car data is retail's own
+// constant, named after its symbol where the executable has one.
 //
-// Frame: the rigid body's position is the centre of gravity; `rot` holds the
-// car's forward, left and up axes in world space as rows, which is bWare's
-// layout. The record frame is x forward, y LEFT, z up. Units are retail's:
-// tonnes, kN, kN m, metres, seconds, radians.
+// Frame: the rigid body's position is the centre of gravity; `rot` holds the car's forward,
+// left and up axes in world space as rows. The record frame is x forward, y LEFT, z up.
+// Units are retail's: tonnes, kN, kN m, metres, seconds, radians.
 //
-// What is PORT (no retail counterpart, or a part of retail this port has not
-// taken):
-//   * The world query. Retail's CheckTerrain asks the track for the surface
-//     under each wheel every substep; here the world is probed once a frame
-//     (eight points, one batched call) and each answer is kept as a plane the
-//     substeps measure against. See probeGround().
-//   * Where the body hits the ground and the walls. Retail runs its collision
-//     system against the car's collision body; here the four lowest corners of
-//     the record's body box stand in for the body against the ground, and the
-//     existing footprint resolver (CarSimWorld.collide) for the walls. Both
-//     are resolved with retail's Contact::CollisionImpulse numbers.
-//   * Orthonormalising the rotation (Gram-Schmidt), the shift-modifier random
-//     source (a fixed LCG), and reading CollisionBody+0x11c in
-//     TuneBoostAndDampers as "no wheel on the ground".
-//   * Taken since: turbo pressure and engine heat, the drag and drift
-//     physics modes and the catch-up boost (#255, #268 D/E). Not taken: the
-//     first-gear clutch-play graph, the PhysicsMover's JumpStabilizer, road
-//     noise, damage wobble, the burnout mode, the post-collision boost
-//     graphs, the e-brake timer, IsBlinking and the MellowMover's hydraulics
-//     and MaybeForceYaw. Terrain is ROAD everywhere (every factor 1).
+// What is PORT (no retail counterpart, or a part of retail not taken):
+//   * The world query. Retail asks the track for the surface under each wheel every substep;
+//     here the world is probed once a frame (eight points, one call) and each answer is kept
+//     as a plane for the substeps to measure against. See probeGround().
+//   * The body against the world, where the world has no topology: the body's lowest points
+//     stand in for it against the ground, and CarSimWorld.collide for the walls. Both still
+//     use retail's contact impulse. With topology it meets the track polygons as retail does.
+//   * Re-squaring the rotation (Gram-Schmidt), and the random source for the shift points (a
+//     fixed LCG).
+//   * Not taken: the first-gear clutch-play graph, the PhysicsMover's JumpStabilizer, road
+//     noise, damage wobble, the burnout mode, the post-collision boost graphs, the e-brake
+//     timer, IsBlinking and the MellowMover's hydraulics and MaybeForceYaw. The physics
+//     treats every terrain as ROAD (every factor 1).
 
 // ---------------------------------------------------------------------------
 // CarPhysicsInfo offsets (docs/retail_car_physics.md, "Data")
@@ -147,10 +138,9 @@
 #define MELLOW_BOTTOM_OUT       0.2f      // BottomOut's share of the speed
 #define MELLOW_STEER_RATE       120.0f    // deg/s, the wheels as drawn
 
-// A hit, as retail resolves a car against a track polygon (TASKS.md #150):
-// Contact::CollisionImpulse in Speed.elf (0x801b24f4) and what it calls. Not
-// tuning -- every number here is read out of the executable, in the record's
-// tonne units, which is why the impulse below works in tonnes too.
+// A hit: how retail resolves a car against a track polygon (Contact::CollisionImpulse,
+// Speed.elf 0x801B24F4, and what it calls). Not tuning: every number is read out of the
+// executable, in the record's tonne units, so the impulse below works in tonnes too.
 //
 //   BOUNCE    GetBounciness__16CarCollisionBody: 0.1, halved when the other
 //             body IsWallish. Contact::GetBounciness takes the car's value
@@ -187,19 +177,19 @@
 #define RETAIL_WALL_MAX_J       1000.0f
 #define RETAIL_WALL_MAX_L       10.0f
 
-// PORT: how far above the centre of gravity the once-a-frame probe looks for
-// ground. Enough for a wheel climbing a kerb or a ramp; far less than the
-// clearance under any deck carried over a street, so a wheel never stands on
-// the underside of one (see carsim_place for the overpass this was measured
-// against).
+// PORT: how far above the centre of gravity the once-a-frame probe looks for ground. Enough
+// for a wheel climbing a kerb or a ramp, far less than the clearance under any deck over a
+// street, so a wheel never lands on the bridge above.
 #define PORT_PROBE_CEILING      1.0f
 
 // ---------------------------------------------------------------------------
 // Static tables (the initialiser at 0x801d56c0, and PlayerSteering's)
 
+// Damping against rotation (over spin [0,10] rad/s) and motion (over [0,1]), for rbDeriv.
 static const float kAngMomDamp[6] = { 0.05f, 0.05f, 0.25f, 0.7f, 2.0f, 5.0f };   // [0,10]
 static const float kMotionDamp[8] = { 1.5f, 1.0f, 0.6f, 0.22f, 0.06f, 0.03f, 0.015f, 0.0f };   // [0,1]
-// LoadSensitivityTable, Zero..TwelveDegree, each over load [0,10] kN
+// Tyre side force by load ([0,10] kN across) at slip angles of 0, 2, ... 12 degrees (down)
+// (LoadSensitivityTable).
 static const float kLoadSens[7][6] = {
 	{ 0.0f, 0.0f,  0.0f, 0.0f, 0.0f,  0.0f },
 	{ 0.0f, 1.2f,  2.3f, 3.0f, 3.0f,  2.8f },
@@ -209,10 +199,11 @@ static const float kLoadSens[7][6] = {
 	{ 0.0f, 1.86f, 3.7f, 5.1f, 6.13f, 6.7f },
 	{ 0.0f, 1.9f,  3.8f, 5.2f, 6.3f,  7.1f }
 };
-static const float kEBrakeSettings[4] = { 0.0f, 0.0f, 1.0f, 1.0f };
-static const float kClutchSpeed[4] = { -3.0f, 0.0f, 1.5f, 0.0f };   // per clutch state
+static const float kEBrakeSettings[4] = { 0.0f, 0.0f, 1.0f, 1.0f };   // handbrake: rear wheels only
+static const float kClutchSpeed[4] = { -3.0f, 0.0f, 1.5f, 0.0f };   // clutch travel rate, per clutch state
 
-// PlayerSteering (DoUndergroundSteering)
+// PlayerSteering (DoUndergroundSteering): the stick's response curve, then the lock and the
+// turning rate by speed, and the factors on them by recent input.
 static const float kPsycho[21] = {   // over [-1,1]
 	-1.0f, -0.712f, -0.453f, -0.303f, -0.216f, -0.148f, -0.116f, -0.08f, -0.061f, -0.034f,
 	0.0f,
@@ -225,9 +216,8 @@ static const float kYawCoeff[5] = { 0.5f, 0.6f, 0.7f, 0.8f, 0.95f };   // [0,1]
 static const float kInputSpeedCoeff[6] = { 1.0f, 1.05f, 1.1f, 1.5f, 2.2f, 3.1f };   // [0,10]
 static const float kInputCoeff[6] = { 1.0f, 1.05f, 1.1f, 1.2f, 1.3f, 1.4f };   // [0,1]
 
-// The drift (#268 E). The tables below are read out of Speed.elf; the
-// stabilizer's graphs are built by the static initialiser at 0x80041BC0 from
-// the constants at 0x803334C8 (degrees times 0.0174533).
+// The drift. These tables are read out of Speed.elf; the stabilizer's graphs are built by
+// its static initialiser at 0x80041BC0.
 //
 // JoystickInputToSteerRemapDrift, PsychoSteeringCurveTable[4] (0x80352FA4),
 // over [-1,1]: DoUndergroundSteering's input curve in a drag or a drift.
@@ -244,10 +234,8 @@ static const float kDriftYawCoeff[5] = { 0.2f, 0.3f, 0.5f, 0.7f, 1.0f };
 static const float kDriftControl[6][2] = {
 	{ 0.0f, 1.0f }, { 1.0f, 1.1f }, { 2.0f, 1.2f }, { 3.0f, 1.25f }, { 4.0f, 1.3f }, { 5.0f, 1.35f }
 };
-// PostCollisionSteerReductionData (0x803960BC), the PostCollisionSteerReduction
-// graph (r13-0x53D8) the PS2 static constructor builds (0x80318BE4, 0x80318C20,
-// 0x80318C00, 0x80318C9C, 0x80318BF0): the share of the steering lock kept
-// over the seconds since the last hit, at full speed.
+// How much of the steering lock is kept, over the seconds since the last hit, at full speed
+// (PostCollisionSteerReduction, 0x803960BC).
 static const float kPostCollisionSteer[4][2] = {
 	{ 0.0f, 0.15f }, { 0.15f, 0.5f }, { 0.5f, 0.7f }, { 0.7f, 1.0f }
 };
@@ -282,9 +270,8 @@ static const DriftMisc kDriftMisc[3] = {
 };
 static float graphGet(const float (*p)[2], int n, float x);
 
-// The 350Z's CarPhysicsInfo as shipped (CTI+0x110..+0x3C0 of its GLOBALB
-// record), used when a car's own block is missing or unusable so that the
-// fallback is a real car and not an invented one.
+// The 350Z's CarPhysicsInfo as shipped (CTI+0x110..+0x3C0 of its GLOBALB record): the
+// fallback when a car's own block is missing or unusable.
 static const u32 k350zCpi[CARPHYS_CPI_SIZE / 4] = {
 	0x3E800001, 0x00000000, 0x3E800001, 0x00000000, 0x3FAED3D9, 0x3F4147AF,
 	0x3E2ED13B, 0x00000000, 0x3EA8240D, 0x3E666668, 0x00000000, 0x3F61BB07,
@@ -333,6 +320,7 @@ static float tableGet(const float* d, int n, float x0, float x1, float x) {
 	return d[i] + (d[i + 1] - d[i]) * (t - (float)i);
 }
 
+// The CarPhysicsInfo value at byte offset `off`: as a float, an int, or a pointer to it.
 static float cf(const CarSim* s, int off) {
 	return s->cpi[off >> 2];
 }
@@ -390,6 +378,7 @@ static float wrapPi(float a) {
 	return a;
 }
 
+// The gear's ratio, in the drivetrain's numbering (0 R, 1 N, 2 first).
 static float dtRatio(const CarSim* s, int gear) {
 	return cf(s, CPI_DTI + DTI_RATIO + 4 * gear);
 }
@@ -398,8 +387,7 @@ static int numGears(const CarSim* s) {
 	return ci(s, CPI_DTI + DTI_NUM_GEARS);
 }
 
-// World::Random: uniform in [0, range). A fixed LCG rather than retail's
-// generator (PORT), so a run is repeatable.
+// Uniform in [0, range) (World::Random). PORT: a fixed LCG, so a run is repeatable.
 static float randomRange(CarSim* s, float range) {
 	s->rng = s->rng * 1664525u + 1013904223u;
 	return (float)(s->rng >> 8) * (1.0f / 16777216.0f) * range;
@@ -421,9 +409,8 @@ static float carYawAlways(const CarSim* s) {
 	return wrapPi(heading - travel);
 }
 
-// The "special physics" test DoUndergroundSteering, CalculateMaxSteering and
-// TuneWheelParams share: TheRaceParameters +0x40 (drag) or +0x44 (drift).
-// Its g_tweak terms are 0 on the disc.
+// Drag and drift races share special steering and tyre rules (TheRaceParameters +0x40 or
+// +0x44). Retail's g_tweak terms in this test are 0 on the disc.
 static bool driftPhysics(const CarSim* s) {
 	return s->drag || s->drift;
 }
@@ -443,9 +430,8 @@ static float groundElev(const CarSim* s, int slot, float x, float y, float* n) {
 	return p->p[2] - (p->n[0] * (x - p->p[0]) + p->n[1] * (y - p->p[1])) / p->n[2];
 }
 
-// The record's body box, as eight corners from the centre of gravity: the box
-// is centred on the record origin in plan, and runs from the wheel centres up
-// to the body's height above the ground at rest.
+// Corner `k` (0..7) of the record's body box, from the centre of gravity. The box is centred
+// on the record origin in plan and runs from the wheel centres up to the body's height.
 static void boxCorner(const CarSim* s, int k, float* c) {
 	const float L = cf(s, CPI_DIMS), W = cf(s, CPI_DIMS + 4), H = cf(s, CPI_DIMS + 8);
 	float zLo = 0.0f;
@@ -456,19 +442,12 @@ static void boxCorner(const CarSim* s, int k, float* c) {
 	c[2] = (k & 4) ? (H - s->hRest) : zLo;
 }
 
-// The body, as points from the centre of gravity. Retail's body is the car's
-// collision hull (CarCollisionBody's ctor, Speed.elf 0x801AFAD4: the "<CAR>_CV"
-// polytope, MoveCenterOfGravity'd by the CarPhysicsInfo CG), and that is what
-// meets the world once the car is off its wheels -- GetGJKPoly (0x801AFF10)
-// hands back the polytope's bounding box only for an AI car on all four
-// wheels against another such car. So the hull's vertices, less the CG; the
-// box's eight corners when there is no hull.
+// The body's collision shape, as points from the centre of gravity: the hull's vertices
+// (retail's "<CAR>_CV" polytope), or the body box's eight corners without a hull.
 //
-// The box is not a stand-in on its side. Its floor is the wheel centres,
-// 0.08-0.13 m below the CG on the traffic record every traffic car shares,
-// where their hulls go down 0.17-0.26 m: a car on its side had its CG barely
-// inside the edge it stood on, and the sideways scrub of a slide tipped it
-// back onto its wheels (TASKS.md #316, the user's "moonwalked on its side").
+// The box is a poor stand-in for a car on its side: its floor is the wheel centres, well
+// above where the hulls end, so a sliding car tips back onto its wheels too easily. Give
+// every car its hull where there is one.
 static int bodyPoints(const CarSim* s) {
 	return s->hullN > 0 ? s->hullN : 8;
 }
@@ -565,8 +544,8 @@ static void rbApplyForceInFrame(CarSim* s, const float* Fc, const float* rc) {
 	rbApplyForce(s, F, r);
 }
 
-// RigidBody::ApplyImpulse (ApplyImpulseWithScaledInverseInertiaTensor with a
-// scale of `spin`).
+// Applies impulse `J` at `r` from the CG, both capped; `spin` scales how much of it turns
+// the car (RigidBody::ApplyImpulseWithScaledInverseInertiaTensor).
 static void rbApplyImpulse(CarSim* s, const float* J, const float* r, float spin) {
 	float j[3] = { J[0], J[1], J[2] };
 	clampLen3(j, RB_IMPULSE_CLAMP);
@@ -577,8 +556,8 @@ static void rbApplyImpulse(CarSim* s, const float* J, const float* r, float spin
 	s->L[0] += spin * l[0]; s->L[1] += spin * l[1]; s->L[2] += spin * l[2];
 }
 
-// The inverse inertia in use: Izz scaled up by the record's factor while
-// Z-rotation damping is on, which it is for the player (SetZRotationDamping).
+// Inverse inertia times `v`, world space. Izz is scaled up by the record's factor while
+// Z-rotation damping is on (SetZRotationDamping).
 static void rbInvInertiaWorld(const CarSim* s, const float* v, float* o) {
 	const float* inv = s->zdamp ? s->IinvZ : s->Iinv;
 	float c[3];
@@ -587,7 +566,7 @@ static void rbInvInertiaWorld(const CarSim* s, const float* v, float* o) {
 	toWorld(s->rot, c, o);
 }
 
-// The velocities half of RigidBody::ComputeAuxiliaries.
+// Velocity and spin from the momenta, clamped (half of RigidBody::ComputeAuxiliaries).
 static void rbVelocities(CarSim* s) {
 	s->rbVel[0] = s->P[0] * s->invMass;
 	s->rbVel[1] = s->P[1] * s->invMass;
@@ -604,7 +583,8 @@ static void rbVelocities(CarSim* s) {
 	clampLen3(s->w, RB_ANG_VEL_CLAMP);
 }
 
-// RigidBody::ComputeAuxiliaries.
+// Starts a substep: velocities worked out, forces cleared, gravity applied
+// (RigidBody::ComputeAuxiliaries).
 static void rbAux(CarSim* s) {
 	rbVelocities(s);
 	if (s->damping < 0.0f) s->damping = 0.0f;
@@ -617,13 +597,15 @@ static void rbAux(CarSim* s) {
 	}
 }
 
+// The rates of change of the integrated state, for one Euler step.
 typedef struct {
 	float pos[3], rot[3][3], P[3], L[3], damping;
 	float angle[CARPHYS_WHEELS], w[CARPHYS_WHEELS];
 	float engW, clutch;
 } Deriv;
 
-// RigidBody::GetDerivative, speed governor first.
+// The body's rates of change: the speed governor cuts the drive force first, then the
+// damping terms and the yaw clamp (RigidBody::GetDerivative).
 static void rbDeriv(CarSim* s, Deriv* d) {
 	if (s->governor != 0.0f) {
 		float lim = s->governor * s->govBoost + RB_GOVERNOR_SLACK;
@@ -668,7 +650,8 @@ static void rbDeriv(CarSim* s, Deriv* d) {
 	}
 }
 
-// Gram-Schmidt on the rows (PORT: retail's own routine is not ported).
+// Squares the rotation up again after integrating it, by Gram-Schmidt on the rows
+// (PORT: retail's own routine is not ported).
 static void orthonormalise(float R[3][3]) {
 	float l = len3(R[0]);
 	if (l < 1e-6f) return;
@@ -684,7 +667,8 @@ static void orthonormalise(float R[3][3]) {
 // ---------------------------------------------------------------------------
 // Wheel and Suspension
 
-// Wheel::ComputeAuxiliaries.
+// Clears the wheel's forces, keeps its angle in range and stops it at a spin reversal
+// (Wheel::ComputeAuxiliaries).
 static void wheelAux(CarSimWheel* wh) {
 	wh->T = 0.0f;
 	wh->s = 0.0f;
@@ -794,7 +778,8 @@ static float pilotFactor(const CarSim* s, const CarSimWheel* wh, int i) {
 	return 1.0f;
 }
 
-// Wheel::CheckForBrakeLock.
+// Locks the wheel when the brakes hold harder than the road can turn it, `Fp` being the
+// road's force (Wheel::CheckForBrakeLock).
 static void checkBrakeLock(const CarSim* s, CarSimWheel* wh, float Fp) {
 	const float* ctl = cpiAt(s, CPI_CTL);
 	float tb = (BRAKING_TORQUE * wh->brake * ctl[1] + EBRAKING_TORQUE * wh->ebrake * ctl[2]) *
@@ -838,7 +823,8 @@ static float wheelSlipAngle(const CarSimWheel* wh, float* vx, float* vy) {
 	return a;
 }
 
-// Wheel::GuessGroundForce(0).
+// First guess at the tyre's force: brake torque, slip, and whether it slides or grips
+// (Wheel::GuessGroundForce).
 static void wheelGuess(CarSim* s, int i) {
 	CarSimWheel* wh = &s->wheel[i];
 	const float* tire = wh->tire;
@@ -900,7 +886,8 @@ static void wheelModify(CarSimWheel* wh, float ax, float ay) {
 		(wh->rowC[0][0] * ax + wh->rowC[1][0] * ay)) * WHEEL_INERTIA / r;
 }
 
-// Wheel::FinalizeGroundForce: the friction cap, and the force into the world.
+// Caps the tyre force at what friction allows and turns it into the world
+// (Wheel::FinalizeGroundForce).
 static void wheelFinalize(CarSim* s, int i) {
 	CarSimWheel* wh = &s->wheel[i];
 	int ellipse = wh->T > 0.0f && !wh->locked;
@@ -927,7 +914,7 @@ static void wheelFinalize(CarSim* s, int i) {
 		wh->F[k] = wh->Flong * wh->fwd[k] + wh->Flat * wh->side[k] + wh->Fz * wh->up[k];
 }
 
-// Wheel::GetDerivative.
+// The wheel's spin rates for the Euler step (Wheel::GetDerivative).
 static void wheelDeriv(const CarSim* s, CarSimWheel* wh, float* dAngle, float* dW) {
 	*dAngle = wh->w;
 	wh->g = 0.5f * (wh->g + (wh->T - wh->Flong * wh->radius));
@@ -960,22 +947,21 @@ static float groundPenalty(CarSim* s, int i) {
 // ---------------------------------------------------------------------------
 // Nitrous (CarState, Speed.elf 0x801AA248..0x801AB1C4)
 //
-// The bottle is held as WorldTimer ticks: nosLeft is what was in it when it
-// was last shut, and while it is open what has burnt since nosOnAt comes off
-// that. NitrousContinuous (0x8046E31C) is 1, so a shot is the whole bottle for
-// as long as the button is held (RacingJoyHandler stops it on the release).
+// nosLeft is what was in the bottle when it was last shut; while it is open, what has burnt
+// since nosOnAt comes off that. A shot lasts as long as the button is held, up to the whole
+// bottle (NitrousContinuous is 1 on the disc).
 
 #define NOS_TICKS 4000.0f   // WorldTimer per second (0.00025 at 0x80331A40)
 #define NOS_UNSET 0x7FFFFFFF
 
-// GameBrakerPercentThresholds (0x803335A8) and the two GameBreaker tables
-// indexed by the level less one: a bottle that is not overfilled is level 1,
-// where both multipliers are 1.
+// How full the bottle must be for each level, and what each level multiplies the nitrous
+// torque and the grip by. Only an overfilled bottle gets past level 1
+// (GameBrakerPercentThresholds 0x803335A8).
 static const float kNosLevelPct[3] = { 0.0f, 1.4f, 1.7f };
 static const float kNosTorqueMul[3] = { 1.0f, 1.4f, 1.7f };    // 0x803335B4
 static const float kNosFrictionMul[3] = { 1.0f, 1.4f, 1.7f };  // 0x803335C0
-// NOSCurve (0x8035FAB8), Engine+0x60: the nitrous's torque over [idle,
-// redline], where the engine's own curve runs to the limiter.
+// The nitrous's torque curve, over [idle, redline] where the engine's own runs to the
+// limiter (NOSCurve 0x8035FAB8).
 static const float kNosCurve[9] = { 0.3f, 0.4f, 0.45f, 0.5f, 0.55f, 0.6f, 0.7f, 1.0f, 0.7f };
 
 static bool nosTickSet(int t) { return t != 0 && t != NOS_UNSET; }
@@ -1000,8 +986,7 @@ static float nosRemaining(const CarSim* s) {
 	return left - used;
 }
 
-// The level IsNitrousOn and IsNitrousAvailable count off the fraction left:
-// 3 past 1.7, 2 past 1.4, 1 past 0, else none.
+// The burn level for a bottle this full: 3 past 1.7, 2 past 1.4, 1 past 0, else 0.
 static int nosLevelOf(float f) {
 	if (f > kNosLevelPct[2]) return 3;
 	for (int i = 2; i > 0; i--)
@@ -1035,7 +1020,7 @@ int carsim_nos_available(const CarSim* s) {
 bool carsim_nos_start(CarSim* s) {
 	if (!carsim_nos_available(s)) return false;
 	s->nosOnAt = nosNow(s);
-	s->nosShot = s->nosLeft;   // NitrousContinuous
+	s->nosShot = s->nosLeft;   // one shot is the whole bottle
 	return true;
 }
 
@@ -1044,7 +1029,7 @@ void carsim_nos_stop(CarSim* s) {
 	float left = (float)s->nosLeft / NOS_TICKS - (float)(nosNow(s) - s->nosOnAt) / NOS_TICKS;
 	if (left < 0.0f) left = 0.0f;
 	s->nosLeft = (int)(left * NOS_TICKS + 0.5f);
-	s->nosShot = 0;            // NitrousContinuous
+	s->nosShot = 0;
 	s->nosOnAt = 0;
 }
 
@@ -1055,20 +1040,19 @@ int carsim_nos_on(CarSim* s) {
 	return level;
 }
 
-// FillNitrous's step: d bottles more (or less) in what was left at the last
-// shut, as seconds of the bottle's size.
+// Adds `d` bottles (or takes them, below 0) to what was left at the last shut. `cap` is the
+// bottle's size in seconds.
 static void nosAdd(CarSim* s, float cap, float d) {
 	float left = nosTickSet(s->nosLeft) ? (float)s->nosLeft / NOS_TICKS : 0.0f;
 	s->nosLeft = (int)((cap * d + left) * NOS_TICKS + 0.5f);
 }
 
-// FillNitrous (0x801AB1C4): a fill tops the bottle up to full, then what is
-// over goes on into the overfill up to two bottles; a drain takes off the
-// overfill first, then down to empty.
 void carsim_nos_reset(CarSim* s) {
 	nosReset(s);
 }
 
+// A fill tops the bottle up to full, then overfills it up to two bottles; a drain takes the
+// overfill first, then down to empty (FillNitrous 0x801AB1C4).
 void carsim_nos_fill(CarSim* s, float amount) {
 	float cap = nosTickSet(s->nosCap) ? (float)s->nosCap / NOS_TICKS : 0.0f;
 	float pct = carsim_nos_fraction(s);
@@ -1096,11 +1080,9 @@ void carsim_nos_fill(CarSim* s, float amount) {
 // ---------------------------------------------------------------------------
 // Engine
 
-// Engine::ComputeEngineHeat (0x801B3420), at the step's dt: while heat
-// builds (Engine::GetAccumulatingHeat, 0 <= heat < 2) it climbs 0.45 a
-// second over the redline and sheds 0.1 a second under it, and at 1.2 the
-// engine blows (2). It does not build while the launch's bonus is paying out
-// in first.
+// Builds or sheds a drag car's engine heat: 0.45 a second over the redline, -0.1 under it,
+// and at 1.2 the engine blows (heat 2). It holds still while the launch bonus is paying out
+// in first (Engine::ComputeEngineHeat 0x801B3420).
 static void engineHeat(CarSim* s, float dt) {
 	if (!(s->heat >= 0.0f && s->heat < 2.0f)) return;
 	if (s->dtGear == GEAR_FIRST && s->shiftBonus > 0.0f) return;
@@ -1109,19 +1091,14 @@ static void engineHeat(CarSim* s, float dt) {
 	if (s->heat >= 1.2f) s->heat = 2.0f;
 }
 
-// Engine::ComputeTurboPressure (0x801B3154), at the step's dt. Nothing moves
-// without a turbo (Engine+0x98, turboMax, 0). The boost runs between a vacuum
-// of -1/4 of the full boost (turboMax / 0.19) and that full boost:
-//   0 at rest: under 0.3 effective throttle the vacuum, scaled by twice how
-//     far the revs are from idle to the limiter (at most 1); more throttle
-//     starts the build;
-//   1 building: up 2 x (that rev fraction) x throttle a second, capped at the
-//     full boost; off the throttle (and not on the limiter) the blow-off;
-//   2 the blow-off: a sine wobble from the boost it let go at, decaying with
-//     its clock, never under twice the vacuum nor over where it began; back
-//     to rest after 0.5 s, or once a swing crosses within 0.15 of the last.
-// It only feeds the HUD's TurboMeter: the torque's turbo share is in
-// CarPhysicsInfo +0x200 already (BuildTurboPackage adds +0x224 into it).
+// Moves the turbo boost, for the HUD's gauge only: the torque's turbo share is already in
+// the engine curve. The boost runs between a vacuum of -1/4 of the full boost and the full
+// boost (turboMax / 0.19). States:
+//   0 at rest: a vacuum that deepens with the revs; past 0.3 throttle it starts to build;
+//   1 building with revs x throttle, up to the full boost; off the throttle it blows off;
+//   2 the blow-off: a decaying sine wobble from the boost it let go at, back to rest after
+//     0.5 s or once the swings get small.
+// (Engine::ComputeTurboPressure 0x801B3154)
 static void engineTurbo(CarSim* s, float dt) {
 	if (!(s->turboMax > 0.0f) || dt == 0.0f) return;
 	const float* ei = cpiAt(s, CPI_EI);
@@ -1178,8 +1155,8 @@ static void engineTurbo(CarSim* s, float dt) {
 	}
 }
 
-// Engine::ComputeAuxiliaries: the rev range and the limiter, then the turbo
-// and the heat.
+// The engine's part of each substep: clamps the revs, trips and resets the limiter, then
+// the turbo and the heat (Engine::ComputeAuxiliaries).
 static void engineAux(CarSim* s) {
 	const float* ei = cpiAt(s, CPI_EI);
 	float lo = ei[0] * RADS_PER_RPM, hi = ei[2] * RADS_PER_RPM;
@@ -1196,21 +1173,22 @@ static void engineAux(CarSim* s) {
 	engineHeat(s, s->ugly);
 }
 
-// SetBoost's argument: Car +0x478, never under 1 (TASKS.md #255).
+// The catch-up boost to use, never under 1.
 static inline float catchupOf(const CarSim* s) {
 	return s->catchup > 1.0f ? s->catchup : 1.0f;
 }
 
-// Engine::GetTotalEngineTorque.
+// The torque the engine puts out now: throttle, nitrous, heat loss and engine braking
+// (Engine::GetTotalEngineTorque).
 static float engineTotal(const CarSim* s) {
 	const float* ei = cpiAt(s, CPI_EI);
 	float rpm = s->engW * RPM_PER_RADS;
 	float eff = s->limiter ? 0.0f : s->engThr * s->engMult;
-	// Engine::GetTorque scales the table by Engine +0x90, SetBoost's.
+	// The catch-up boost scales the torque table (Engine::GetTorque).
 	float tq = tableGet(ei + 4, 9, ei[0], ei[2], rpm) * catchupOf(s);
 	if (s->boostFlag) tq *= 1.05f;                        // TorqueHPMultiplier
 	float total = tq * eff;
-	// The nitrous, at the level DelegateDriverInput handed SetNitroFlag.
+	// The nitrous, at the level delegateDriverInput set.
 	if (s->nosLevel > 0)
 		total += kNosTorqueMul[s->nosLevel - 1] * cf(s, CPI_NOS_TORQUE) *
 			tableGet(kNosCurve, 9, ei[0], ei[1], rpm) * eff;
@@ -1250,7 +1228,8 @@ static float diffShare(const CarSimWheel* a, const CarSimWheel* b) {
 	return f;
 }
 
-// DriveTrain::ApplyClutchTorque.
+// Puts clutch torque `T` on the driven wheels through the gear and differentials, and its
+// reaction on the engine (DriveTrain::ApplyClutchTorque).
 static void applyClutchTorque(CarSim* s, float T) {
 	if (s->dtGear == GEAR_N) return;
 	s->clutchT += T;
@@ -1273,7 +1252,8 @@ static void applyClutchTorque(CarSim* s, float T) {
 	if (!W[3].locked) W[3].T += rear * (1.0f - fr);
 }
 
-// DriveTrain::GuessClutchTorque.
+// First guess at the clutch torque: all of the engine's when engaged, a slip spring while it
+// engages or lets go (DriveTrain::GuessClutchTorque).
 static void guessClutchTorque(CarSim* s) {
 	s->clutchT = 0.0f;
 	if (s->clutchState == 3) {
@@ -1316,7 +1296,9 @@ static void modifyClutchTorque(CarSim* s) {
 	applyClutchTorque(s, (engAcc - diffAcc) / denom);
 }
 
-// DriveTrain::SetDifferentialAngularVelocity.
+// Changes the driven wheels' speeds so the drivetrain turns at `target`; below 40 mph, or
+// with the axle in the air, each axle's pair is evened out first
+// (DriveTrain::SetDifferentialAngularVelocity).
 static void setDiffAngVel(CarSim* s, float target) {
 	float d = diffAngVel(s);
 	float ratio = dtRatio(s, s->dtGear);
@@ -1340,7 +1322,7 @@ static void setDiffAngVel(CarSim* s, float target) {
 	}
 }
 
-// DriveTrain::GetDriveWheelSlippage.
+// The driven wheels' mean slip, m/s (DriveTrain::GetDriveWheelSlippage).
 static float driveSlip(const CarSim* s) {
 	float split = cf(s, CPI_DTI + DTI_SPLIT);
 	float sum = 0.0f;
@@ -1350,7 +1332,9 @@ static float driveSlip(const CarSim* s) {
 	return n ? sum / (float)n : 0.0f;
 }
 
-// DriveTrain::FinalizeClutchTorque.
+// With the clutch engaged, ties engine and wheels back together: by a torque while they
+// grip, by setting the wheels to the engine's speed while they spin
+// (DriveTrain::FinalizeClutchTorque).
 static void finalizeClutchTorque(CarSim* s) {
 	if (s->dtGear == GEAR_N || s->clutchState != 3 || s->wheelsDown <= 0) return;
 	if (s->engThr <= 0.2f || driveSlip(s) <= 0.1f) {
@@ -1362,8 +1346,8 @@ static void finalizeClutchTorque(CarSim* s) {
 	}
 }
 
-// DriveTrain::ChooseNewShiftModifiers: each somewhere in its range (the
-// ctor's -100..0, or an AI drag racer's skill).
+// Draws new random offsets for the automatic box's shift points, one per kind of shift
+// (DriveTrain::ChooseNewShiftModifiers).
 static void chooseShiftModifiers(CarSim* s) {
 	s->mod78 = s->modLo[0] + randomRange(s, s->modHi[0] - s->modLo[0]);
 	s->mod7c = s->modLo[1] + randomRange(s, s->modHi[1] - s->modLo[1]);
@@ -1379,10 +1363,10 @@ static const float kPerfectShiftMaxRpmDiff[4][9] = {
 	{ 0.0f, 1100.0f, 750.0f, 400.0f, 325.0f, 290.0f, 230.0f, 0.0f, 0.0f }
 };
 
-// DriveTrain::GetPotentialShiftBonus (0x801B54AC): an upshift out of `g` at
-// `rpm` against the shift point up[g]. Over it by less than 5% of the range
-// is perfect (1), further over is -1; under it, the bonus falls off across
-// 95% of the range, and a scored shift (`actual`) rounds it to 0.85 or 0.5.
+// The bonus an upshift out of gear `g` at `rpm` earns, against the shift point up[g]. A
+// little over it is perfect (1), further over is -1; under it the bonus falls off across the
+// range, and a scored shift (`actual`) rounds it to 0.85 or 0.5
+// (DriveTrain::GetPotentialShiftBonus 0x801B54AC).
 static float shiftBonusAt(const CarSim* s, float rpm, int g, int actual) {
 	if (g < 0 || g > 8) return 0.0f;
 	float d = s->up[g] - rpm;
@@ -1394,14 +1378,15 @@ static float shiftBonusAt(const CarSim* s, float rpm, int g, int actual) {
 	return r;
 }
 
-// DriveTrain::CheckPerfectShift (0x801B5438): in a drag, an upshift asked for
-// at `rpm` scores the bonus the shift then pays out (dtAux, integrate).
+// Scores an upshift asked for at `rpm` in a drag; dtAux and integrate then pay the bonus out
+// (DriveTrain::CheckPerfectShift 0x801B5438).
 static void checkPerfectShift(CarSim* s, float rpm) {
 	if (!s->drag || s->dtGear > s->desired) return;
 	s->shiftBonus = shiftBonusAt(s, rpm, s->dtGear, 1);
 }
 
-// DriveTrain::ComputeAuxiliaries: the clutch's four states.
+// Steps the clutch through its four states, changing gear while it is open, and pays out a
+// scored shift (DriveTrain::ComputeAuxiliaries).
 static void dtAux(CarSim* s) {
 	s->diffW = diffAngVel(s);
 	float idleW = cf(s, CPI_EI + EI_IDLE) * RADS_PER_RPM;
@@ -1417,8 +1402,8 @@ static void dtAux(CarSim* s) {
 		break;
 	case 1:   // disengaged: the gear changes here
 		s->engMult = 0.0f;
-		// RacingCarStats::Update (0x802267D0) counts each step up into a
-		// gear, and a perfect one when Car::GetShiftBonus is over 0.5.
+		// Count each step up into a gear for the results screen, and the perfect ones
+		// (RacingCarStats::Update 0x802267D0).
 		if (s->desired > s->dtGear && s->desired != 0) {
 			s->shifts++;
 			if (s->shiftBonus > 0.5f) s->perfectShifts++;
@@ -1459,8 +1444,9 @@ static void dtAux(CarSim* s) {
 	}
 }
 
-// DriveTrain::GetShiftUpRPM / GetShiftDownRPM.
-// A drag lets the box run to the limiter, anything else to the redline.
+// The RPM the automatic box shifts up / down at in gear `g`; `f` uses the ranges' lower ends
+// instead of the drawn offsets. A drag lets the box run to the limiter, anything else to
+// the redline (DriveTrain::GetShiftUpRPM / GetShiftDownRPM).
 static float shiftUp(const CarSim* s, int g, int f) {
 	float v = s->up[g] + (f ? s->modLo[0] : (g == 3 ? s->mod80 : s->mod78));
 	float cap = cf(s, CPI_EI + (s->drag ? EI_LIMITER : EI_REDLINE));
@@ -1474,7 +1460,7 @@ static float shiftDown(const CarSim* s, int g, int f) {
 void carsim_shift_band(const CarSim* s, float* lo, float* hi) {
 	const int g = s->dtGear < 0 ? 0 : (s->dtGear > 9 ? 9 : s->dtGear);
 	if (s->mellow) {
-		// The Mellovator's own tables, +0x19C up and +0x1C0 down.
+		// The MellowMover shifts at the plain shift points.
 		*lo = s->down[g];
 		*hi = s->up[g];
 	} else {
@@ -1483,7 +1469,8 @@ void carsim_shift_band(const CarSim* s, float* lo, float* hi) {
 	}
 }
 
-// DriveTrain::SetDesiredGear: retail's automatic box, or an explicit gear.
+// Chooses the gear to go to: `param` if it is a gear, or the automatic's choice for -1
+// (DriveTrain::SetDesiredGear).
 static void setDesiredGear(CarSim* s, float rpm, int param) {
 	int g = s->dtGear;
 	if (param != -1) {
@@ -1517,8 +1504,8 @@ static void setDesiredGear(CarSim* s, float rpm, int param) {
 	if (g < s->desired) checkPerfectShift(s, rpm);
 }
 
-// CalculateShiftPoints (GearShiftMethod 0), then the DriveTrain ctor's scale
-// on the launch point out of MiscCarTunings.
+// Works out every gear's shift points from the engine and gearing. The launch point is
+// scaled by the drive layout (CalculateShiftPoints).
 static void calcShiftPoints(CarSim* s) {
 	const float* ei = cpiAt(s, CPI_EI);
 	memset(s->up, 0, sizeof(s->up));
@@ -1537,11 +1524,11 @@ static void calcShiftPoints(CarSim* s) {
 }
 
 // ---------------------------------------------------------------------------
-// Aerodynamics::ResolveForces. The object's +8 is SetBoost's catch-up boost
-// (TASKS.md #255): the speed both forces are worked from is |v| / boost, so a
-// boosted car feels the drag and the downforce of a slower one; +0xC is
-// 1 - Car +0x4DC, which nothing sets. [10] and [11] are aeroScale and
-// aeroSurf, which only the MellowMover moves off 1.
+// Aerodynamics
+//
+// Drag, more of it off the throttle, and downforce on each axle. Both are worked out for the
+// speed over the catch-up boost, so a boosted car feels the air of a slower one
+// (Aerodynamics::ResolveForces).
 
 static void aeroResolve(CarSim* s) {
 	const float* ai = cpiAt(s, CPI_AERO);
@@ -1611,11 +1598,10 @@ static void iterateForces(CarSim* s) {
 	finalizeClutchTorque(s);
 }
 
-// PhysicsMover::DriftStabilizer (0x801C22B0). With the car sliding the way it
-// is rotating and more than one wheel down (Car+0x434), a moment about the
-// car's up axis (Car+0xA8, its matrix's third row) against the yaw rate,
-// strongest near 89 degrees of slide; and always, the rear tyres' Wheel+0x184
-// set from the slide and the yaw rate, for the next step's lateral cap.
+// Holds a drift: while the car slides the way it is rotating, a moment against the yaw rate,
+// strongest near 89 degrees of slide. It also always sets the rear tyres' friction factor
+// from the slide and the yaw rate, for the next step (PhysicsMover::DriftStabilizer
+// 0x801C22B0).
 static void driftStabilizer(CarSim* s) {
 	const float split = cf(s, CPI_DTI + DTI_SPLIT);
 	const DriftMisc* m = &kDriftMisc[split < 0.2f ? 0 : (split > 0.8f ? 2 : 1)];
@@ -1633,15 +1619,11 @@ static void driftStabilizer(CarSim* s) {
 	s->wheel[3].grip3 = rear;
 }
 
-// PhysicsMover::ResolveHydraulicForces (0x801C1748, TASKS.md #313). Each
-// corner's extension walks toward 0.2 m times the driver's extend at 0.5 m/s
-// (HydraulicExtendMaxLength / HydraulicExtendSpeed); a bounce first lifts the
-// pair across from it to 0.2 m (HydraulicBounceMinExtend) as anchors, then,
-// on every substep in which no bounced corner's spring is compressed past
-// 1 cm (HydraulicBounceTrigger), kicks each bounced corner moving off the
-// ground by up to 0.9 m/s (HydraulicBounceVel) less 0.3 of that speed
-// (HydraulicBounceImpulseCoeff) along its ground normal. Car +0x3C's +0x16,
-// the body touching something last frame (`contacts`), turns it off.
+// The hydraulics. Each corner's extension moves toward 0.2 m times the driver's `extend` at
+// 0.5 m/s. A bounce first raises the opposite pair as anchors, then kicks each bounced corner
+// up along its ground normal, less some of the speed it already has, whenever no bounced
+// corner's spring is extended past 1 cm. Off while the body touches something
+// (PhysicsMover::ResolveHydraulicForces 0x801C1748).
 static void resolveHydraulics(CarSim* s) {
 	if (s->contacts >= 1)
 		return;
@@ -1679,6 +1661,7 @@ static void resolveHydraulics(CarSim* s) {
 	}
 	if (!ok)
 		return;
+	// A bounced corner's spring still hangs out past its trigger length: not yet.
 	for (int i = 0; i < CARPHYS_WHEELS; i++)
 		if (b[i] > 0.0f && s->susp[i].x < -0.01f)
 			return;
@@ -1724,9 +1707,8 @@ void carsim_set_hydraulics(CarSim* s, const float bounce[CARPHYS_WHEELS],
 	}
 }
 
-// PhysicsMover::ResolveForces. PORT: JumpStabilizer and MaybeForceYaw, which
-// retail runs between the wheel forces and the drift's stabilizer, are not
-// taken (see the header).
+// Gathers every force of the substep: air, tyres, drift stabilizer, hydraulics
+// (PhysicsMover::ResolveForces). PORT: JumpStabilizer and MaybeForceYaw are not taken.
 static void resolveForces(CarSim* s) {
 	aeroResolve(s);
 	for (int i = 0; i < CARPHYS_WHEELS; i++)
@@ -1738,12 +1720,13 @@ static void resolveForces(CarSim* s) {
 		float r[3] = { wh->gpt[0] - s->rbPos[0], wh->gpt[1] - s->rbPos[1], wh->gpt[2] - s->rbPos[2] };
 		rbApplyForce(s, wh->F, r);
 	}
-	// TheRaceParameters +0x44 and not +0x40: a drift that is not a drag.
+	// Only a drift that is not a drag.
 	if (s->drift && !s->drag) driftStabilizer(s);
 	resolveHydraulics(s);
 }
 
-// PhysicsSystem::ComputeAuxiliaries, in the system's component order.
+// Refreshes everything derived from the state, in retail's component order: body, wheels and
+// suspensions, engine, drivetrain (PhysicsSystem::ComputeAuxiliaries).
 static void systemAux(CarSim* s) {
 	rbAux(s);
 	for (int i = 0; i < CARPHYS_WHEELS; i++) {
@@ -1762,10 +1745,10 @@ static int driveWheelsOffGround(const CarSim* s) {
 	return 1;
 }
 
-// CheckDampingSuitability: 0 leave it be, 1 bleed it off, 2 hold it still.
+// Whether a nearly stopped car should be brought to rest: 0 leave it be, 1 bleed its speed
+// off, 2 hold it still (CheckDampingSuitability 0x801C2EDC). `prev` is the last answer.
 static int checkDampingSuitability(const CarSim* s, int prev) {
-	// 0x801C2EDC's first test (#313): a bouncing car, or a corner rising or
-	// lowering, is left be.
+	// A bouncing car, or one with a corner rising or lowering, is left be.
 	if (!s->mellow) {
 		if (carsim_hyd_bouncing(s)) return 0;
 		for (int i = 0; i < CARPHYS_WHEELS; i++)
@@ -1781,11 +1764,10 @@ static int checkDampingSuitability(const CarSim* s, int prev) {
 	return 2;
 }
 
-// MovementDousingAndRoofReset: a car that has all but stopped is stopped, and
-// one stuck on its roof (or beached on its driven wheels) for a second asks to
-// be put back. `mover` is the PhysicsMover argument: the MellowMover passes
-// none, so its wheels are left alone and it never asks for the reset (the
-// timer still runs). Gravity is WildCollisionGravity in dampening mode 1.
+// Stops a car that has all but stopped, and asks for a reset of one stuck on its roof (or
+// beached with its driven wheels up) for a second. `mover` is false for the MellowMover,
+// whose wheels are left alone and which never asks for the reset. Also sets the step's
+// gravity (MovementDousingAndRoofReset).
 static int dousing(CarSim* s, int mover) {
 	int st = checkDampingSuitability(s, s->dousing);
 	s->dousing = st;
@@ -1820,8 +1802,8 @@ static int dousing(CarSim* s, int mover) {
 	return 1;
 }
 
-// PhysicsMover::BottomOut (0x801C0240), which keeps each wheel's penalty in
-// CarState +0x328 for the sound.
+// Stops a resting car, or pushes back at wheels on their bump stops, and keeps each wheel's
+// push for the scrape sound (PhysicsMover::BottomOut 0x801C0240).
 static void bottomOut(CarSim* s) {
 	int r = dousing(s, 1);
 	if (r == 0) {
@@ -1833,20 +1815,22 @@ static void bottomOut(CarSim* s) {
 		}
 	}
 	if (r) {
+		// ugly = 0: the refresh below must not take spring speeds over a step.
 		s->ugly = 0.0f;
 		systemAux(s);
 	}
 }
 
-// PhysicsMover::ComputeAuxiliaries.
+// One substep's refresh: derived values, resting and bump stops, then the forces
+// (PhysicsMover::ComputeAuxiliaries).
 static void computeAux(CarSim* s) {
 	systemAux(s);
 	bottomOut(s);
 	resolveForces(s);
 }
 
-// PhysicsSystem::IntegrateEuler: every derivative from the same state, then
-// the step, then the auxiliaries.
+// One Euler step of `h` seconds: every derivative from the same state, then the step, then
+// the refresh (PhysicsSystem::IntegrateEuler).
 static void integrate(CarSim* s, float h) {
 	Deriv d;
 	rbDeriv(s, &d);
@@ -1876,8 +1860,8 @@ static void integrate(CarSim* s, float h) {
 	computeAux(s);
 }
 
-// PhysicsMover::Calibrate: the static load each spring carries. Mellovator::
-// Calibrate is the same, from the same GetDownforceAtSpeed (scaled by [10]).
+// Sets the static load each spring carries (weight plus downforce at this speed) and where
+// it is mounted (PhysicsMover::Calibrate; the Mellovator's is the same).
 static void calibrate(CarSim* s) {
 	const float* ai = cpiAt(s, CPI_AERO);
 	float a = s->wheel[0].pos[0] - s->cg[0];
@@ -1890,14 +1874,14 @@ static void calibrate(CarSim* s) {
 		CarSimSusp* su = &s->susp[i];
 		su->preload = load * (i < 2 ? front : rear);
 		for (int k = 0; k < 3; k++) su->attach[k] = s->wheel[i].pos[k] - s->cg[k];
-		// Suspension::Calibrate (0x801D0AE0): the mount's z less CarState
-		// +0x3BC, so an extended corner stands the body up by it (#313).
+		// An extended hydraulic corner stands the body up by its extension
+		// (Suspension::Calibrate 0x801D0AE0).
 		su->attach[2] -= s->hydExt[i];
 	}
 }
 
-// YawFrictionBoost. In any control mode but 0, p5 is scaled by the post-
-// collision yaw boost, which the port does not model (0).
+// The rear tyres' extra grip while the car is yawed, up to MAX_YAW_BONUS over 1. In any
+// control mode but 0, retail scales p5 by a post-collision boost that is not ported (0).
 static float yawFrictionBoost(float yaw, float eb, float speed, float p4, float p5,
 	int mode, float fz)
 {
@@ -1921,20 +1905,20 @@ static void setZRotationDamping(CarSim* s, int on) {
 	s->zdamp = on;
 }
 
-// PhysicsMover::TuneBoostAndDampers.
+// Per-frame tuning before the substeps: damping, gravity, the catch-up boost, the yaw clamp,
+// the governor and the drive split (PhysicsMover::TuneBoostAndDampers).
 static void tuneBoostAndDampers(CarSim* s, const CarSimInput* in) {
 	s->flag13c = 1;
 	s->flag140 = 1;
 	s->g = GRAVITY;
-	// On unless no wheel touches the ground: Car+0x434 is CarState+0x3f4, the
-	// count SetWheelTouchingGround keeps (not the control mode, CarState+0x434).
+	// On unless no wheel touches the ground.
 	setZRotationDamping(s, s->wheelsDown != 0);
 	if (in->racing) {
 		carsim_set_heat(s, s->drag);
 		if (s->thr > 0.3f || (s->wheelsDown == 4 && fabsf(s->rot[0][2]) > 0.15f))
 			s->flag13c = 0;
 	}
-	// SetBoost(Car +0x478): RigidBody +0x1F0 and each tyre's +0x180.
+	// The catch-up boost, on the governor and each tyre's grip.
 	s->govBoost = catchupOf(s);
 	for (int i = 0; i < CARPHYS_WHEELS; i++) s->wheel[i].grip2 = s->govBoost;
 
@@ -1959,10 +1943,10 @@ static void tuneBoostAndDampers(CarSim* s, const CarSimInput* in) {
 	}
 }
 
-// PhysicsMover::TuneWheelParams. Control mode 0 takes NFSAdjust off every
-// tyre's grip (outside a drag or a drift) and adds 0.5 to any e-brake over
-// 0.2; the other modes only near a spin below 80 mph. A drag or a drift also
-// leaves the rear tyres without the yaw friction boost.
+// Sets each wheel's brakes and grip for the frame. Stability control (mode 0) trims every
+// tyre's grip, outside a drag or a drift, and adds to any strong e-brake; the other modes add
+// that only near a spin below 80 mph. A drag or a drift also leaves the rear tyres without
+// the yaw friction boost (PhysicsMover::TuneWheelParams).
 static void tuneWheelParams(CarSim* s, float dt) {
 	float mph = s->vfwd * MPS_TO_MPH;
 	const bool special = driftPhysics(s);
@@ -1994,15 +1978,15 @@ static void tuneWheelParams(CarSim* s, float dt) {
 				cf(s, CPI_YFB_P5), s->controlMode, s->rot[0][2]);
 			wh->grip1 = grip * (s->ebrakeRecovery * (yfb - 1.0f) + 1.0f);
 		}
-		// Wheel+0x17C, the yaw boost's factor, takes the nitrous's
-		// (0x801C12C4).
+		// The nitrous adds grip too.
 		if (nos > 0)
 			wh->grip1 *= kNosFrictionMul[nos - 1];
 	}
 }
 
-// RealDriver::SetLowGear (0x80025748): first for a manual box, the
-// automatic's choice otherwise, and in a drag the launch timer.
+// Puts the driver in a forward gear: first on a manual box, the automatic's choice otherwise.
+// On a manual box in a drag it also starts the launch timer (RealDriver::SetLowGear
+// 0x80025748).
 static void setLowGear(CarSim* s) {
 	if (s->transmission != 1) {
 		s->driverGear = -1;
@@ -2012,11 +1996,12 @@ static void setLowGear(CarSim* s) {
 	if (s->drag) s->launchTicks = 1000;
 }
 
-// RealDriver::Drive (0x800257A8) and its DoThrottleBrakeReverse (0x80026780):
-// the brake is a brake while moving and reverse from a stop. The e-brake
-// timer and the burnout map are not ported.
+// Turns the player's or AI's pedals into throttle, brake, e-brake and gear. For the player
+// the brake pedal is a brake while moving and reverse from a stop (RealDriver::Drive
+// 0x800257A8, DoThrottleBrakeReverse 0x80026780). The e-brake timer and the burnout map are
+// not ported.
 static void driverInput(CarSim* s, const CarSimInput* in, float dt) {
-	// PsychoDriver: the pedals as Drive set them, and the gear it asked for.
+	// An AI's pedals and gear are used as they are.
 	if (in->aiDriver) {
 		s->thr = clampf(in->throttle, 0.0f, 1.0f);
 		s->brakeIn = clampf(in->brake, 0.0f, 1.0f);
@@ -2026,9 +2011,8 @@ static void driverInput(CarSim* s, const CarSimInput* in, float dt) {
 		s->drvThr = s->thr;
 		return;
 	}
-	// JoyHandler_ShiftUp / ShiftDown (0x80026D9C / 0x80026ECC) with a manual
-	// box: one gear up as far as the top, one down as far as neutral, and
-	// neither while in reverse.
+	// A manual box: one gear up as far as the top, one down as far as neutral, and neither
+	// while in reverse (JoyHandler_ShiftUp / ShiftDown).
 	if (s->transmission == 1 && s->driverGear != GEAR_R) {
 		if (in->shiftUp && s->driverGear < numGears(s) + 1) s->driverGear++;
 		if (in->shiftDown && s->driverGear > GEAR_N) s->driverGear--;
@@ -2051,8 +2035,8 @@ static void driverInput(CarSim* s, const CarSimInput* in, float dt) {
 		brake = 0.0f;
 	}
 	float revThr = 2.0f * rev > 1.0f ? 1.0f : 2.0f * rev;
-	// A drag's launch: Timer::CountDown at 4000 ticks a second, and while the
-	// timer SetLowGear started runs, the pedal is doubled into 0.7..1.
+	// A drag's launch: while the timer setLowGear started runs, the pedal is doubled into
+	// 0.7..1.
 	if (s->drag && s->launchTicks > 0) {
 		s->launchTicks -= (int)(dt * 4000.0f);
 		if (s->launchTicks < 0) s->launchTicks = 0;
@@ -2062,10 +2046,9 @@ static void driverInput(CarSim* s, const CarSimInput* in, float dt) {
 		s->thr = revThr;
 		s->driverGear = GEAR_R;
 	} else {
-		// In a drag, with the car in neutral (Car+0x444), the throttle follows
-		// the pedal at MaxThrottleSpeed, 1.0 a second up and 1.5 down from the
-		// last step's; with the pedal past 0.6 and the revs under idle + 1000
-		// (Car+0x450; TestRPM is left at its 100) it is at least 0.6.
+		// In a drag with the car in neutral the throttle follows the pedal at a limited
+		// rate, 1.0 a second up and 1.5 down; with the pedal past 0.6 and the revs still
+		// under idle + 1000 it is at least 0.6.
 		if (s->drag && s->dtGear == GEAR_N) {
 			fwdThr = clampf(fwdThr, s->drvThr - 1.5f * dt, s->drvThr + 1.0f * dt);
 			if (rawT > 0.6f && s->rpmSmooth < cf(s, CPI_EI + EI_IDLE) + 1000.0f && fwdThr < 0.6f)
@@ -2077,15 +2060,15 @@ static void driverInput(CarSim* s, const CarSimInput* in, float dt) {
 	s->brakeIn = brake;
 	s->ebrakeIn = in->handbrake ? 1.0f : 0.0f;
 	s->drvThr = s->thr;
-	// Drive: on the start line the driver holds neutral and the brake, and
-	// the throttle stays the pedal's.
+	// On the start line the driver holds neutral and the brake; the throttle is still the
+	// pedal's.
 	if (s->startLine) {
 		s->driverGear = GEAR_N;
 		s->brakeIn = 1.0f;
 	}
 }
 
-// AverageWindow::Record.
+// Adds sample `v` at time `t` and drops the ones that have aged out (AverageWindow::Record).
 static void windowRecord(CarSimWindow* a, float v, float t) {
 	if (a->value[a->idx] == 0.0f && a->time[a->idx] == 0.0f) a->count++;
 	else a->sum -= a->value[a->idx];
@@ -2111,7 +2094,8 @@ static void windowInit(CarSimWindow* a, int cap, float length) {
 	a->length = length;
 }
 
-// PlayerSteering::CalcMaxSteering: the lock on offer, in degrees.
+// The steering lock on offer, in degrees: less with speed, less just after a hit, and tied to
+// the slide angle while counter-steering (PlayerSteering::CalcMaxSteering).
 static float steerCalcMax(CarSim* s, float in) {
 	float pedal = ((s->thr + 1.0f) - (s->brakeIn + s->ebrakeIn) * 0.5f) * 0.5f;
 	float v = s->vfwd;
@@ -2119,10 +2103,8 @@ static float steerCalcMax(CarSim* s, float in) {
 	float range = tableGet(kSteerRange, 10, 0.0f, 160.0f, v) *
 		((1.0f - pedal) * tableGet(kSteerSpeed, 10, 0.0f, 160.0f, v) + 1.0f) *
 		tableGet(kRangeCoeff, 6, 0.0f, 1.0f, avgA);
-	// For a second after a hit the lock closes in, the more so the faster the
-	// car is going against 0.7 of its theoretical top speed (0x803178B4).
-	// Skipped in a drift (TheRaceParameters +0x44); the timer is in WorldTimer
-	// ticks there, times 0.00025 (0x803178B0), seconds here.
+	// For a second after a hit the lock closes in, the more so the faster the car is going
+	// against 0.7 of its theoretical top speed. Not in a drift.
 	if (!s->drift) {
 		const float t = s->clock - s->yawHitAt;
 		if (t < 1.0f) {
@@ -2152,11 +2134,9 @@ static float steerCalcMax(CarSim* s, float in) {
 	return range;
 }
 
-// PlayerSteering::CalcSteeringSpeed: how fast the wheel turns, degrees/s.
-// The base is 110 in a drag or a drift (0x803178CC; SPEED2.EXE 0x4060E0 reads
-// 110 at 0x783AE8 under the same test) and 180 otherwise (0x803178D0) -- the
-// drift's wheel turns at 0.61 of the street rate (#462). The test's other arm,
-// the burnout (TheRaceParameters +0x54), has no race here.
+// How fast the steering turns, degrees/s. The base is slower in a drag or a drift, 110
+// against 180 (0x803178CC / 0x803178D0; SPEED2.EXE 0x4060E0 has the same test)
+// (PlayerSteering::CalcSteeringSpeed).
 static float steerCalcSpeed(CarSim* s, float in, float dt) {
 	float rate = dt > 0.0f ? fabsf((in - s->steerLastIn) / dt) : 0.0f;
 	windowRecord(&s->winB, tableGet(kInputSpeedCoeff, 6, 0.0f, 10.0f, rate), s->clock);
@@ -2164,10 +2144,10 @@ static float steerCalcSpeed(CarSim* s, float in, float dt) {
 		tableGet(kInputCoeff, 6, 0.0f, 1.0f, fabsf(s->winA.avg));
 }
 
-// PlayerSteering::DoUndergroundSteering. In a drag or a drift the input
-// takes the drift's curve, and the lock and its rate grow with the yaw
-// acceleration while the wheel is turned the way the car is rotating
-// (DriftControlTable).
+// The player's steering: stick to wheel angle (steerU16), through the response curve, the
+// lock and the turning rate. In a drag or a drift it uses the drift's curve, and lock and
+// rate grow with the yaw acceleration while the wheel is turned the way the car rotates
+// (PlayerSteering::DoUndergroundSteering).
 static void steering(CarSim* s, float raw, float dt) {
 	const bool special = driftPhysics(s);
 	float in = tableGet(special ? kPsychoDrift : kPsycho, 21, -1.0f, 1.0f, clampf(raw, -1.0f, 1.0f));
@@ -2187,7 +2167,8 @@ static void steering(CarSim* s, float raw, float dt) {
 	s->steerLastIn = in;
 }
 
-// TwoWheelAckermanSteering::SetSteering: the inside wheel turns further.
+// Splits the steering angle over the front wheels, the inside one turning further
+// (TwoWheelAckermanSteering::SetSteering).
 static void ackerman(CarSim* s) {
 	float th = (float)s->steerU16 * (6.2831853f / 65536.0f);
 	if (th > 3.14159265f) th -= 6.2831853f;
@@ -2204,7 +2185,9 @@ static void ackerman(CarSim* s) {
 	}
 }
 
-// PhysicsMover::DelegateDriverInput.
+// Hands the driver's input to the car's parts: steering, engine, nitrous, gearbox and
+// aerodynamics. Of throttle and brake, the smaller is dropped when it is light
+// (PhysicsMover::DelegateDriverInput).
 static void delegateDriverInput(CarSim* s) {
 	if (s->dtGear != GEAR_N) {
 		if (s->thr <= s->brakeIn || s->thr <= s->ebrakeIn) {
@@ -2226,9 +2209,8 @@ static void delegateDriverInput(CarSim* s) {
 	s->aeroDown = (float)s->wheelsDown * 0.25f;
 }
 
-// The wheels as drawn (CarState +0x3DE) turn toward the steering at 120
-// degrees a second: PhysicsMover::UpdateCar (0x801C1AC0) and
-// MellowMover::UpdateCar alike, out of the car's own steering (+0x1C4).
+// Turns the wheels as drawn toward the steering at MELLOW_STEER_RATE (PhysicsMover::UpdateCar
+// 0x801C1AC0; the MellowMover's does the same).
 static void steerVis(CarSim* s, float dt) {
 	float target = (float)s->steerU16 * (360.0f / 65536.0f);
 	if (target >= 180.0f) target -= 360.0f;
@@ -2236,7 +2218,8 @@ static void steerVis(CarSim* s, float dt) {
 	s->mlSteerVis = clampf(target, cur - dt * MELLOW_STEER_RATE, cur + dt * MELLOW_STEER_RATE);
 }
 
-// PhysicsMover::UpdateCar: what the rest of the game reads.
+// After the substeps: the speeds, smoothed revs and wheels on the ground that the rest of the
+// game reads (PhysicsMover::UpdateCar).
 static void updateCar(CarSim* s, float dt) {
 	steerVis(s, dt);
 	s->vfwd = dot3(s->rbVel, s->rot[0]);
@@ -2255,16 +2238,14 @@ static void updateCar(CarSim* s, float dt) {
 }
 
 // ---------------------------------------------------------------------------
-// MellowMover (TASKS.md #280)
+// MellowMover
 //
-// Car::SetMovementMode's mode 3, which GetDefaultMovementMode (0x8021D7C8)
-// hands every AI racer and RaceCarController::Think (0x80027EDC) switches it
-// to once its physics timer runs out. It keeps the PhysicsMover's rigid body
-// but replaces the rest with the Mellovator: four sprung wheels whose tyres
-// push back in proportion to their slip speed, up to the wheel's load times a
-// friction cap (mlMu, 4 on a street course), and an engine that is only a rev
-// figure read off the driven wheels. That cap is what lets retail's AI hold
-// its racing line: the PhysicsMover's tyres give a racer about a third of it.
+// The cheap mover retail puts an AI racer on once it is away from the player
+// (RaceCarController::Think 0x80027EDC, movement mode 3). It keeps the PhysicsMover's rigid
+// body but replaces the rest with the Mellovator: four sprung wheels whose tyres push back in
+// proportion to their slip speed, up to the wheel's load times a friction cap (mlMu), and an
+// engine that is only a rev figure read off the driven wheels. That cap is about three times
+// the PhysicsMover's grip, and is what lets retail's AI hold its racing line.
 //
 // The Mellovator's fields, against the CarSim ones they are kept in:
 //   +0x20 w          wheel[i].w           +0x90 slip       wheel[i].s / .slip
@@ -2278,12 +2259,12 @@ static void updateCar(CarSim* s, float dt) {
 //   +0x134 gear asked for  driverGear     +0x144 rating    mlRating
 //   +0x148 preload   susp[i].preload      +0x19C/0x1C0 shift points up/down
 //
-// Not taken: the frozen flag (+0x138, never set on a racing AI car), NOS
-// (+0x198, an AI car has none), the hydraulic and ride-height offsets (+0x1E8,
-// +0x1F8: 0 without hydraulics), the rain term on the friction boost, and the
-// catch-up boost (+0x13C and +0x140 are SetBoost's argument, which is 1).
+// Not taken: the frozen flag (+0x138, never set on a racing AI car), NOS (+0x198, an AI car
+// has none), the hydraulic and ride-height offsets (+0x1E8, +0x1F8: 0 without hydraulics)
+// and the rain term on the friction boost.
 
-// MellowForceFeedbackGraph and MellowJumpStabilization, (x, y) pairs.
+// Graphs as (x, y) pairs: how much of a tyre's force slows its wheel, by speed; and how hard
+// spin is damped in the air, by spin rate.
 static const float kMellowFeedback[3][2] = { { 0.0f, 0.05f }, { 2.0f, 0.322f }, { 20.0f, 0.5f } };
 static const float kMellowJumpStab[3][2] = { { 0.0f, 0.0f }, { 0.1f, 0.0f }, { 2.0f, 20.0f } };
 
@@ -2296,11 +2277,9 @@ static float graphGet(const float (*p)[2], int n, float x) {
 	return p[n - 1][1];
 }
 
-// Mellovator::ComputeSuspensionForces, through GetGroundHeightAndWheelPos:
-// each wheel's spring measured from the record's wheel centre to the surface
-// under it, along the surface normal over the car's up. Unlike the
-// PhysicsMover's, a wheel past its bump stop is held there and the overshoot
-// kept for BottomOut.
+// Each wheel's spring, measured from the record's wheel centre to the surface under it.
+// Unlike the PhysicsMover's, a wheel past its bump stop is held there and the overshoot kept
+// for mlBottomOut (Mellovator::ComputeSuspensionForces).
 static void mlSuspension(CarSim* s) {
 	for (int i = 0; i < CARPHYS_WHEELS; i++) {
 		CarSimWheel* wh = &s->wheel[i];
@@ -2407,13 +2386,10 @@ static void mlDeriv(const CarSim* s, float* dw) {
 	}
 }
 
-// Mellovator::ResolveForces: each tyre's force in proportion to its slip
-// speed, capped at the wheel's load times the friction cap, plus the term
-// that keeps a car parked across a slope where it is.
-//
-// ResolveForces also reads +0x1E4 against the ticker, and zeroes every force
-// while that grace time is ahead; +0x1E4 is 0 from the constructor on, so the
-// grace has always passed and the term is left out.
+// Each tyre's force in proportion to its slip speed, capped at the wheel's load times the
+// friction cap, plus the term that keeps a car parked on a slope where it is
+// (Mellovator::ResolveForces). Retail's grace time with no forces (+0x1E4) is left out: it
+// is always 0.
 static void mlTyreForces(CarSim* s) {
 	const float boost = catchupOf(s), fboost = boost;   // +0x13C, +0x140: SetBoost
 	float heading = atan2f(s->rot[0][1], s->rot[0][0]);
@@ -2508,28 +2484,23 @@ static float mlBottomOut(CarSim* s) {
 	return sum;
 }
 
-// MellowMover::JumpStabilizer: a car on fewer than two wheels has its spin
-// damped by MellowJumpStabilization. The airborne realign that follows (no
-// wheel down, up.z over 0.1) only turns the car when mass * 100 * (dot - 1)
-// reaches 1e-5, and a dot of two unit vectors never takes that above 0, so
-// its moment is always zero and it is left out.
+// Damps the spin of a car on fewer than two wheels (MellowMover::JumpStabilizer). Retail's
+// airborne realign after it is left out: its moment always works out to zero.
 static void mlJumpStabilizer(CarSim* s) {
 	if (s->dampenMode == 1 || s->wheelsDown >= 2) return;
 	float k = -s->mass * graphGet(kMellowJumpStab, 3, len3(s->w));
 	for (int i = 0; i < 3; i++) s->T[i] += s->w[i] * k;   // ApplyMoment
 }
 
-// PhysicsSystem::ComputeAuxiliaries over the MellowMover's two components.
+// Refreshes the body and the Mellovator from the state (PhysicsSystem::ComputeAuxiliaries).
 static void mlSystemAux(CarSim* s) {
 	rbAux(s);
 	mlAux(s);
 }
 
-// MellowMover::ComputeAuxiliaries, then its ResolveForces (the Mellovator's
-// tyres, Aerodynamics, the hydraulics an AI car has none of, JumpStabilizer;
-// MaybeForceYaw is not taken). The second system pass after a dousing or a
-// bottom-out runs at the same timestep, so it reads the springs as still:
-// retail's, kept.
+// One substep's refresh and forces (MellowMover::ComputeAuxiliaries, ResolveForces). The
+// second pass after a dousing or a bottom-out runs at the same timestep, so it reads the
+// springs as still: retail's, kept. MaybeForceYaw is not taken.
 static void mlComputeAux(CarSim* s) {
 	mlSystemAux(s);
 	int r = dousing(s, 0);
@@ -2541,7 +2512,7 @@ static void mlComputeAux(CarSim* s) {
 	mlJumpStabilizer(s);
 }
 
-// PhysicsSystem::IntegrateEuler over the rigid body and the four wheel spins.
+// One Euler step of the rigid body and the four wheel spins.
 static void mlIntegrate(CarSim* s, float h) {
 	Deriv d;
 	float dw[CARPHYS_WHEELS];
@@ -2558,7 +2529,7 @@ static void mlIntegrate(CarSim* s, float h) {
 	mlComputeAux(s);
 }
 
-// MellowMover::Move, after Car::Move's ResetDampenMode and the driver.
+// The MellowMover's move over `dt`: tuning, then substeps (MellowMover::Move).
 static void mlMove(CarSim* s, float dt) {
 	// The surface factor is the mean over the touching wheels; ROAD is 1.
 	const float surface = 1.0f;
@@ -2581,7 +2552,7 @@ static void mlMove(CarSim* s, float dt) {
 	s->mlBrake = s->brakeIn > s->ebrakeIn * 0.5f ? s->brakeIn : s->ebrakeIn * 0.5f;
 	s->aeroThr = s->thr;
 	s->aeroDown = (float)s->wheelsDown * 0.25f;
-	s->govBoost = catchupOf(s);   // SetBoost(Car +0x478): RigidBody +0x1F0
+	s->govBoost = catchupOf(s);
 	int n = (int)(dt / MELLOW_MAX_TIME_STEP) + 1;
 	float h = dt / (float)n;
 	for (int i = 0; i < n; i++) {
@@ -2591,8 +2562,8 @@ static void mlMove(CarSim* s, float dt) {
 	}
 }
 
-// MellowMover::UpdateCar: the wheels as drawn turn toward the steering at
-// 120 degrees a second, and the CarState reads the Mellovator.
+// After the substeps: the wheels as drawn, their spin, and the readouts
+// (MellowMover::UpdateCar).
 static void mlUpdateCar(CarSim* s, float dt) {
 	steerVis(s, dt);
 	s->steerFL = s->steerFR = s->mlSteerVis * 0.0174533f;
@@ -2613,16 +2584,16 @@ static void mlUpdateCar(CarSim* s, float dt) {
 // ---------------------------------------------------------------------------
 // Contacts (PORT geometry, retail impulse)
 
-// The SPIN scale an impulse on the car turns it by: its whole inertia in
-// dampening mode 1, 0.4 of it in every other.
+// How much of an impulse's moment turns the car: all of it in dampening mode 1, 0.4 of it in
+// every other.
 static float dampenSpin(const CarSim* s) {
 	return s->dampenMode == 1 ? 1.0f : RETAIL_DAMPED_SPIN;
 }
 
-// Car::ResetDampenMode (0x80223E84), first thing in Car::Move, on what the
-// body touched last frame. Mode 1 holds until the car has had all four wheels
-// down and nothing against it for 0.1 s; anything against the body puts
-// mode 0 into 2, and 2 drops back to 0 as soon as it is clear on four wheels.
+// Steps the dampening mode on what the body touched last frame, first thing in the frame.
+// Mode 1 holds until the car has had all four wheels down and nothing against it for 0.1 s;
+// contact puts mode 0 into 2, and 2 drops back to 0 once clear on four wheels
+// (Car::ResetDampenMode 0x80223E84).
 #define RETAIL_WILD_SETTLE 0.1f
 static void resetDampenMode(CarSim* s, float dt) {
 	const bool quiet = s->contacts == 0 && s->wheelsDown == 4;
@@ -2659,21 +2630,18 @@ void carsim_remove_impulse_hook(CarSimImpulseHook fn) {
 		if (s_impulseHook[i] == fn) s_impulseHook[i] = NULL;
 }
 
-// CheckForWildCollision's drag arm (0x801ABE94), which every Collision::
-// AddImpulse runs for each car it touches: in a drag (TheRaceParameters
-// +0x40) a racing car (Car+0x1C) hit by an impulse of 30 or more, its size
-// counted to 40 as the wild test counts it, is totaled -- Car+0x964, which
-// Race::Update finishes with reason 9. The arm's other test, a float read
-// through the body's +0x58 interface (+0x34, then +0x38 < -0.5), is not
-// decoded and not ported. Its SetVisibleDamageEnabled is main.c's
-// carDamageUpdate, which reads `totaled` (#324).
+// Marks a drag car as wrecked when a hit of 30 or more lands (the size capped at 40, as the
+// wild-hit test counts it). The race then ends for it, and main.c shows the damage. A second
+// retail condition is not decoded and not ported (CheckForWildCollision's drag arm
+// 0x801ABE94).
 static void dragTotal(CarSim* s, const float* J) {
 	float jl = len3(J);
 	if (jl > 40.0f) jl = 40.0f;
 	if (s->drag && jl >= 30.0f) s->totaled = true;
 }
 
-// Collision::AddImpulse's call: the impulse negated, at the contact (carsim.h).
+// Tells the listeners about impulse `J` on the car at `r` from its CG; they get it negated,
+// as retail passes it (Collision::AddImpulse).
 static void hookImpulse(const CarSim* s, const CarSim* other, CarSimProp* prop, bool ground,
 		const float* r, const float* J, float slip) {
 	const float pos[3] = { s->rbPos[0] + r[0], s->rbPos[1] + r[1], s->rbPos[2] + r[2] };
@@ -2689,15 +2657,15 @@ void carsim_prop_world_impulse(CarSimProp* p, bool ground, const float pos[3],
 		if (s_impulseHook[i]) s_impulseHook[i](NULL, NULL, p, ground, pos, imp, slip);
 }
 
-// Contact::CollisionImpulse against a static surface, normal `n` facing the
-// car, `r` the contact point from the centre of gravity. Returns the speed
-// into the surface, 0 if the point was already leaving it. `ground` is only
-// for the impulse hook: which of the world's surfaces it was.
+// Gives the car the impulse of a hit on a static surface: normal `n` facing the car, `r` the
+// contact point from the CG. Returns the speed into the surface, 0 if the point was already
+// leaving it. `ground` only tells the listeners which surface it was
+// (Contact::CollisionImpulse 0x801B24F4).
 static float contactImpulse(CarSim* s, const float* n, const float* r, float bounce, float friction,
 		bool ground) {
 	float rr[3] = { r[0], r[1], r[2] };
-	// With all four wheels down the lever arm loses its up component, so the
-	// hit turns the car about its up axis only ((+0x124)+0x434 == 4).
+	// With all four wheels down the lever arm loses its up component, so the hit only turns
+	// the car about its up axis.
 	if (s->wheelsDown == 4) {
 		float u = dot3(rr, s->rot[2]);
 		for (int k = 0; k < 3; k++) rr[k] -= u * s->rot[2][k];
@@ -2733,19 +2701,12 @@ static float contactImpulse(CarSim* s, const float* n, const float* r, float bou
 	return -vn;
 }
 
-// The body against the ground: the deepest of the four probed body points is
-// pushed out along the surface normal and given a ground impulse.
+// The body against the ground, for a world without track polygons (PORT): the deepest of the
+// four probed body points is pushed out along the surface normal and given an impulse.
 //
-// A surface higher than the box reaches over that corner is not one the body
-// is in: the body is under it (TASKS.md #251). The walls stop a footprint
-// 0.92 of the box (main.c's WORLD_FOOTPRINT), so a car pressed against one has
-// its corners just past it, where the section tree may have nothing at street
-// level and hand back the road over the top. Taking that as ground stood the
-// car on an overpass deck 10.8 m up. Retail never moves the car onto ground
-// above it -- Car::LandSharkDetector (0x80223df8) asks for a reset instead.
-// The body's reach is its highest point: a car on its side has the box
-// corner's own top (`^ 4`) on the ground beside it, which passed every surface
-// the corner was in as one over the car, and the car sank through the road.
+// A surface above the body's highest point is not one the body is in: it is a road passing
+// overhead, and taking it as ground would lift the car onto the overpass. The test has to use
+// the whole body's top, not the corner's, or a car on its side sinks through the road.
 static void bodyGroundContact(CarSim* s) {
 	float deepest = 0.0f, dn[3] = { 0.0f, 0.0f, 1.0f }, dr[3] = { 0.0f, 0.0f, 0.0f };
 	int found = 0;
@@ -2780,17 +2741,11 @@ static void bodyGroundContact(CarSim* s) {
 	if (hit > s->lastImpact) s->lastImpact = hit;
 }
 
-// The body against the walls, through the footprint resolver: the box's plan
-// centre moved from where it was drawn last frame to where it is now.
-// GetCollisionClassification (0x8000E564) for a contact at `at` (world XY),
-// kept as a run per side: a side touched again within CARSIM_TOUCH_GAP is the
-// same Collision, still ageing. The contact is taken into the car's frame from
-// its position (WorldToCar 0x801AA6E4 from CarState +0x18, the rigid body's)
-// and is on a side at 0.95 (0x80316324) of GetCarSpaceBoundingBox's width or
-// further (0x802230F0: the polytope's box, BuildBoundingVolumes' +0xDC /
-// +0xEC), each side against its own bound. `with` is CARSIM_TOUCH_WALL or the
-// other car's speed. PORT: that speed is the one it had at the touch, where
-// Drive reads the car's speed when it steers, a frame later.
+// Notes which side of the body a contact at `at` (world XY) is on, for the AI (CARSIM_TOUCH_*):
+// a side past 0.95 of the body's half-width, otherwise front or behind. A side touched again
+// within CARSIM_TOUCH_GAP continues the same contact. `with` is CARSIM_TOUCH_WALL or the
+// other car's speed (AIAction::GetCollisionClassification 0x8000E564). PORT: that speed is
+// taken at the touch, where retail reads it a frame later.
 static void recordTouch(CarSim* s, const float at[2], float with) {
 	const float arm[2] = { at[0] - s->rbPos[0], at[1] - s->rbPos[1] };
 	float fwd = arm[0] * s->rot[0][0] + arm[1] * s->rot[0][1];
@@ -2806,6 +2761,8 @@ static void recordTouch(CarSim* s, const float at[2], float with) {
 	s->touchWith[c] = with;
 }
 
+// The body against the walls through the footprint resolver, for a world without track
+// polygons (PORT): the box's plan centre moved from `from` to where it is now.
 static void wallContact(CarSim* s, const CarSimWorld* w, const float from[3]) {
 	if (!w || !w->collide) return;
 	float c[3];
@@ -2832,67 +2789,56 @@ static void wallContact(CarSim* s, const CarSimWorld* w, const float from[3]) {
 }
 
 // ---------------------------------------------------------------------------
-// Track polygons (TASKS.md #223)
+// Track polygons
 //
-// Retail's body against the track. Every polygon the topology hands back round
-// the car -- the roads, the walls and the 0x08 surfaces alike -- becomes a
-// TrackPolygonCollisionBody: a flat GJKWafer of its three or four vertices
-// (the wafer's 1 m extrusion is for Smokeables only), static, at the world's
-// origin. A CollisionBodyWitness between it and the car keeps the GJK distance
-// from the car's hull, and at a millimetre or less the pair is a Contact:
-// backed up to where it first touched, crowbarred out when it never came
-// apart, given Contact::CollisionImpulse and moved on again for the rest of
-// the step. docs/retail_track_collision.md is the write-up; each function
-// here names the retail one it is.
+// Retail's body against the track. Every polygon near the car (roads, walls and the 0x08
+// surfaces alike) becomes a flat, static collision shape, a "wafer". A witness for each
+// car-polygon pair keeps the GJK distance from the car's hull, and at a millimetre or less
+// the pair is a contact: the car is backed up to where it first touched (or crowbarred out if
+// it never came apart), given the impulse, and moved on again for the rest of the step.
+// docs/retail_track_collision.md is the write-up.
 //
 // PORT:
-//   * Each car's contacts are resolved on their own, 20 to a car, where
-//     retail sorts every body's into one list and stops at 20 for the world.
-//     Against a static polygon only the car moves, so only the order between
-//     cars differs.
-//   * The GJK core, SCEA_GJKdistance, is not in the dumps. tpGjk() is van den
-//     Bergen's loop over Ericson's closest points on the simplex: an exact
-//     distance with its two closest points is the same answer.
-//   * It runs in a frame at the car, the polygon clipped to TP_CLIP round it:
-//     an unbounded wall reaches 2048 m up and down, and float GJK loses the
-//     millimetres the contact is decided on at that scale.
-//   * A body retail made for another car gets this car's witness on the box
-//     overlap alone (MaybeCreateWitnesses' sweep); here every witness passes
-//     TrackPolygonCheck, because each car keeps its own polygons.
-//   * Car::Move's ResetDampenMode is not run again for the rest of a step
-//     after a contact: the port counts the body's contacts per frame (see
-//     resetDampenMode), where retail's Collision count lives for 0.3 s.
+//   * Each car's contacts are resolved on their own, 20 to a car, where retail sorts every
+//     body's into one list and stops at 20 for the world. Only the order between cars differs.
+//   * Retail's GJK core, SCEA_GJKdistance, is not in the dumps. tpGjk() is van den Bergen's
+//     loop over Ericson's closest points on the simplex, which gives the same exact answer.
+//   * It runs in a frame at the car, with the polygon clipped to TP_CLIP round it: an
+//     unbounded wall reaches 2048 m up and down, and float GJK loses the millimetres the
+//     contact is decided on at that scale.
+//   * Every witness must pass tpCheck, because each car keeps its own polygons; retail skips
+//     that test for a polygon another car already uses.
+//   * The dampening mode is not stepped again after a contact: the port counts contacts per
+//     frame (see resetDampenMode), where retail's live for 0.3 s.
 
-#define TP_BOX_PAD          0.1f     // SetInterestBBox's pad (0x80336080)
-#define TP_LOOK_AHEAD       0.2f     // its look-ahead, s (0x80336084)
-#define TP_LOOK_MAX         3.0f     // clamped to this (0x80336088)
-#define TP_SLAB_PAD         0.05f    // BuildBoundingVolumes' (0x80331E08)
-#define TP_OUTSIDE_PAD      0.1f     // TrackPolygonCheck's R + 0.1 (0x80331EC8)
-#define TP_SAME_VERT        0.001f   // the key table's compare (0x80331EB4), GJKWafer::Init's (0x80332428)
-#define TP_MOVED            0.001f   // UpdateWorldMatrices' (0x803323BC)
-#define TP_COLLIDING        0.001f   // RecalcDistance's (0x803323CC)
-#define TP_DEEP             1e-5f    // (0x803323C8)
+// Retail's numbers unless marked PORT (metres and seconds).
+#define TP_BOX_PAD          0.1f     // pad on the box polygons are gathered for
+#define TP_LOOK_AHEAD       0.2f     // and how far ahead along the velocity it reaches, s
+#define TP_LOOK_MAX         3.0f     // at most this
+#define TP_SLAB_PAD         0.05f    // added to the hull's reach below and above
+#define TP_OUTSIDE_PAD      0.1f     // past the car's radius, how far tpCheck looks
+#define TP_SAME_VERT        0.001f   // vertices this close are the same one
+#define TP_MOVED            0.001f   // a car that moved less keeps its last distance
+#define TP_COLLIDING        0.001f   // this near or nearer is a contact
+#define TP_DEEP             1e-5f    // and this near counts as overlapping
 #define TP_LIFETIME         0.3f     // CollisionLifetime
 #define TP_MAX_RESOLVES     20       // MAX_CONTACT_RESOLUTIONS
 #define TP_MAX_PER_WITNESS  2        // MAX_CONTACTS_PER_FRAME
-#define TP_PROBES           8        // FindContactTime's halvings
+#define TP_PROBES           8        // halvings when looking for the time of contact
 #define TP_CROWBAR_PASSES   20
-#define TP_CROWBAR_Z        0.15f    // Crowbar's clamp on the push's height (0x80332104)
-#define TP_WALLISH          0.1f     // IsWallish (0x8033200C)
-#define TP_GROUNDISH        0.7f     // IsGroundish (0x80332010)
+#define TP_CROWBAR_Z        0.15f    // limit on the crowbar push's height
+#define TP_WALLISH          0.1f     // |normal z| under this is a wall
+#define TP_GROUNDISH        0.7f     // and over this is ground
 #define TP_GJK_ITERATIONS   32       // PORT
 #define TP_CLIP             16.0f    // PORT: the clip round the car, m
 #define TP_CLIP_MAX         10       // a quad cut by six planes
 
-// The dyno's hold after each step (carsim_set_dyno): back on the spot, the
-// momentum kept only along the car's own level heading and no yaw.
-// PORT: retail (ResolveDynoForces 0x801C2CB0) springs a virtual body back to
-// the spot and leaves the real body's height and attitude to the suspension;
-// here the body keeps the 49 m/s of a pull while it stands still, and the
-// tyres and dampers fed by that speed pitched it by up to 15 degrees and
-// bounced it 20 cm (the user, 2026-11-08: "THE CAR IS SUPPOSED TO BE STILL
-// DURING THESE TESTS"). The whole pose is held as it stood at the start of
-// the run: only the wheels and the engine move.
+// Holds a car on the dyno after each substep: the whole pose goes back to where the run
+// started, and the momentum is kept only along the car's own level heading, with no yaw.
+// Only the wheels and the engine move.
+// PORT: retail (ResolveDynoForces 0x801C2CB0) springs a virtual body to the spot and leaves
+// height and attitude to the suspension. Here the real body carries the speed of the pull,
+// and tyres and dampers fed by it would pitch and bounce the car.
 static void dynoHold(CarSim* s, float h) {
 	s->rbPos[0] = s->dynoXY[0];
 	s->rbPos[1] = s->dynoXY[1];
@@ -2906,7 +2852,7 @@ static void dynoHold(CarSim* s, float h) {
 		fx /= n;
 		fy /= n;
 		float p = s->P[0] * fx + s->P[1] * fy;
-		// #494: the coast's roller drag, towards a stop and never past it.
+		// The rollers' drag while coasting, towards a stop and never past it.
 		if (s->dynoDrag > 0.0f) {
 			const float dp = s->mass * s->dynoDrag * h;
 			p = p > dp ? p - dp : p < -dp ? p + dp : 0.0f;
@@ -2918,9 +2864,8 @@ static void dynoHold(CarSim* s, float h) {
 	computeAux(s);
 }
 
-// The mover's Move over `dt`: the step's own, and the rest of it after a
-// contact (CarCollisionBody::Move). The mellow mover's, or PhysicsMover::Move,
-// which first clears CarState +0x328..+0x334.
+// Runs the car's current mover over `dt`: the frame's step, or the rest of it after a contact
+// (CarCollisionBody::Move).
 static void moverMove(CarSim* s, const CarSimInput* in, float dt) {
 	if (s->mellow) {
 		mlMove(s, dt);
@@ -2928,7 +2873,7 @@ static void moverMove(CarSim* s, const CarSimInput* in, float dt) {
 	}
 	for (int i = 0; i < CARPHYS_WHEELS; i++) {
 		s->bottomPen[i] = 0.0f;
-		s->hydFired[i] = 0;   // CarState +0x3CC, PhysicsMover::Move
+		s->hydFired[i] = 0;
 	}
 	calibrate(s);
 	tuneBoostAndDampers(s, in);
@@ -2945,19 +2890,12 @@ static void moverMove(CarSim* s, const CarSimInput* in, float dt) {
 	}
 }
 
-// The car's GJK polytope from the centre of gravity (MoveCenterOfGravity) is
-// bodyPoint()'s: the hull's vertices, or the record's body box. PORT: retail's
-// last resort for a car with no polytope, FindGJKPolytope's box
-// (0x80331EE0..0x80331EF4, -2.217,-0.971,-0.2 .. 2.165,0.971,0.624 in the
-// model), reaches 4 cm under the road at the 350Z's CG and ride height, and
-// no shipped car takes it: every car folder on the PC disc but four has a
-// hull, and those four (IMPREZA, LANCER, NEON, S2000) hold only vinyls. On
-// the port a car goes without one only when CARHULLS.nfsg is missing, and it
-// then meets the track with the box it meets the ground with.
+// PORT: without a hull the car meets the track with its body box (bodyPoint), not retail's
+// fixed fallback polytope, which would reach under the road. That only happens when
+// CARHULLS.nfsg is missing.
 
-// BuildBoundingVolumes (0x801AE39C): the polytope's box with the centre of
-// gravity always inside it, the largest radius, the two slab heights
-// TrackPolygonCheck reads and the box's middle.
+// Works out the body shape's bounds, always including the CG: box, largest radius, the two
+// slab heights tpCheck reads and the box's middle (BuildBoundingVolumes 0x801AE39C).
 static void tpVolumes(CarSim* s) {
 	float r2 = 0.0f;
 	for (int i = 0; i < 3; i++) s->tpMin[i] = s->tpMax[i] = 0.0f;
@@ -2978,9 +2916,8 @@ static void tpVolumes(CarSim* s) {
 	for (int i = 0; i < 3; i++) s->tpCentre[i] = 0.5f * (s->tpMin[i] + s->tpMax[i]);
 }
 
-// DynamicCollisionBody::BeginMove (0x801AE8A4): the pose and velocity the step
-// starts from, which a contact backs up toward, and UpdatePosition's +0xFC,
-// the middle of the car's box where the step starts.
+// Remembers the pose and velocity a move of `dt` starts from, which a contact backs up
+// toward, and the middle of the car's box there (DynamicCollisionBody::BeginMove 0x801AE8A4).
 static void beginMove(CarSim* s, float dt) {
 	memcpy(s->mvRot, s->rot, sizeof(s->rot));
 	for (int k = 0; k < 3; k++) {
@@ -2992,12 +2929,13 @@ static void beginMove(CarSim* s, float dt) {
 	for (int k = 0; k < 3; k++) s->mvCentre[k] += s->rbPos[k];
 }
 
-// DynamicCollisionBody::Interpolate (0x801AE9F8): the pose `t` seconds back
-// from the end of the step, every element of the matrix lerped on its own.
+// How far through the move the car was `t` seconds before its end, 0..1.
 static float tpBackFraction(const CarSim* s, float t) {
 	return s->mvDt >= 1e-6f ? (s->mvDt - t) / s->mvDt : 1.0f;
 }
 
+// The car's pose `t` seconds before the end of the move, every element of the matrix lerped
+// on its own (DynamicCollisionBody::Interpolate 0x801AE9F8).
 static void tpInterpolate(const CarSim* s, float t, float R[3][3], float p[3]) {
 	const float f = tpBackFraction(s, t);
 	for (int k = 0; k < 3; k++) {
@@ -3007,12 +2945,11 @@ static void tpInterpolate(const CarSim* s, float t, float R[3][3], float p[3]) {
 	}
 }
 
-// TrackPolygon's edges in GetAmountOutside's order: v0-v1, v1-v2, v3-v0, and
-// v2-v3 on a quad.
+// A polygon's edges in retail's order; the last is a quad's only.
 static const u8 kTpEdge[4][2] = { { 0, 1 }, { 1, 2 }, { 3, 0 }, { 2, 3 } };
 
-// TrackPolygon::GetAmountOutside (0x801F0494), read for its sign: <= 0 is
-// inside the polygon seen from above.
+// Whether (x, y) is inside the polygon seen from above: <= 0 is inside. Only the sign means
+// anything (TrackPolygon::GetAmountOutside 0x801F0494).
 static float tpAmountOutside(const TrackPoly* p, float x, float y) {
 	float worst = -1.0f;
 	const int ne = p->nv == 4 ? 4 : 3;
@@ -3028,9 +2965,9 @@ static float tpAmountOutside(const TrackPoly* p, float x, float y) {
 	return worst;
 }
 
-// TrackPolygon::GetDistanceOutside (0x801F058C): 0 inside a polygon that is
-// not a wall, otherwise the first edge nearer (x, y) than `maxDist`, otherwise
-// maxDist.
+// How far (x, y) is outside the polygon seen from above: 0 inside one that is not a wall,
+// else the distance to the first edge nearer than `maxDist`, else maxDist
+// (TrackPolygon::GetDistanceOutside 0x801F058C).
 static float tpDistanceOutside(const TrackPoly* p, float x, float y, float maxDist) {
 	if (!(p->flags & 0x02) && tpAmountOutside(p, x, y) <= 0.0f) return 0.0f;
 	const int ne = p->nv == 4 ? 4 : 3;
@@ -3048,9 +2985,9 @@ static float tpDistanceOutside(const TrackPoly* p, float x, float y, float maxDi
 	return maxDist;
 }
 
-// TrackPolygonCheck (0x801AF8B4): whether the polygon's plane is within the
-// slab the car's polytope can reach at the car's tilt, and its outline within
-// the car's radius seen from above.
+// Quick test for a polygon worth a witness: its plane must be within the car's reach at the
+// car's tilt, and its outline within the car's radius from above (TrackPolygonCheck
+// 0x801AF8B4).
 static bool tpCheck(const CarSim* s, const TrackPoly* p) {
 	float c = dot3(s->rot[2], p->n);
 	if (c > 1.0f) c = 1.0f;
@@ -3062,18 +2999,18 @@ static bool tpCheck(const CarSim* s, const TrackPoly* p) {
 	return tpDistanceOutside(p, s->rbPos[0], s->rbPos[1], s->tpR + TP_OUTSIDE_PAD) <= s->tpR;
 }
 
-// bEqual (0x8005D588): every axis within `tol`.
+// Whether two vertices are the same within TP_SAME_VERT on every axis.
 static bool tpSameVert(const float* a, const float* b) {
 	return fabsf(a[0] - b[0]) <= TP_SAME_VERT && fabsf(a[1] - b[1]) <= TP_SAME_VERT &&
 		fabsf(a[2] - b[2]) <= TP_SAME_VERT;
 }
 
-// The car's box seen from above (UpdatePosition: pos.xy +- R) against a
-// polygon's, edges included.
+// Whether two boxes seen from above meet, edges included.
 static bool tpBoxesMeet(const float a[4], const float b[4]) {
 	return !(b[2] < a[0] || b[0] > a[2] || b[3] < a[1] || b[1] > a[3]);
 }
 
+// The car's box seen from above: its radius round the CG.
 static void tpCarBox(const CarSim* s, float bb[4]) {
 	bb[0] = s->rbPos[0] - s->tpR;
 	bb[1] = s->rbPos[1] - s->tpR;
@@ -3081,12 +3018,11 @@ static void tpCarBox(const CarSim* s, float bb[4]) {
 	bb[3] = s->rbPos[1] + s->tpR;
 }
 
-// SetInterestBBox (0x801F1198), then CreateTrackPolygonCollisionBodies
-// (0x801AF514) and MaybeCreateWitnesses (0x801AF2BC) for the car: a witness
-// for each polygon near enough to matter that has none yet. The polygon list
-// is fetched again only once the car's box leaves the one it was fetched for,
-// which is padded and stretched ahead along the velocity. False when the
-// world has no topology to ask.
+// Makes a witness for each polygon near enough to matter that has none yet. The polygon list
+// is fetched again only once the car's box leaves the one it was fetched for, which is padded
+// and stretched ahead along the velocity. False when the world has no topology
+// (SetInterestBBox 0x801F1198, CreateTrackPolygonCollisionBodies 0x801AF514,
+// MaybeCreateWitnesses 0x801AF2BC).
 static bool tpCreate(CarSim* s, const CarSimInput* in, const CarSimWorld* w) {
 	float bb[4];
 	tpCarBox(s, bb);
@@ -3108,8 +3044,8 @@ static bool tpCreate(CarSim* s, const CarSimInput* in, const CarSimWorld* w) {
 		memcpy(s->tpBox, nb, sizeof(nb));
 	}
 
-	// The polygons under the car's box with no witness yet that pass the
-	// check, at most 48, sorted by the polygon.
+	// Candidates: polygons under the car's box with no witness yet that pass the check,
+	// sorted by id.
 	u32 cand[CARSIM_WITNESS_MAX];
 	int nc = 0;
 	for (int i = 0; i < s->tpN && nc < CARSIM_WITNESS_MAX; i++) {
@@ -3128,8 +3064,7 @@ static bool tpCreate(CarSim* s, const CarSimInput* in, const CarSimWorld* w) {
 	for (int i = 0; i < nc && s->witN < CARSIM_WITNESS_MAX; i++) {
 		CarSimWitness* wt = &s->wit[s->witN];
 		if (!w->trackPoly(w->ctx, cand[i], &wt->poly)) continue;
-		// TrackPolygonKeyTable: a polygon with the same vertices as one that
-		// has a body already is that body.
+		// A polygon with the same vertices as one that has a witness is already covered.
 		bool dup = false;
 		for (int j = 0; j < s->witN && !dup; j++) {
 			dup = true;
@@ -3137,11 +3072,11 @@ static bool tpCreate(CarSim* s, const CarSimInput* in, const CarSimWorld* w) {
 		}
 		if (dup) continue;
 		wt->id = cand[i];
-		// GJKWafer::Init counts a triangle by its fourth vertex being its
-		// third, not by the flag: an unbounded triangle's fourth is not.
+		// A triangle is told by its fourth vertex being its third, not by the flag: an
+		// unbounded triangle's fourth is not.
 		wt->wnv = tpSameVert(wt->poly.v[2], wt->poly.v[3]) ? 3 : 4;
-		// CarCollisionBody::GetGJKPoly (0x801AFF10), once, at the witness's
-		// making: the polytope's box for an AI car with its four wheels down.
+		// Which shape is chosen once, here: the hull's box for an AI car with its four
+		// wheels down, else the hull (CarCollisionBody::GetGJKPoly 0x801AFF10).
 		wt->box = in->aiDriver && s->wheelsDown == 4;
 		for (int k = 0; k < 3; k++) {
 			wt->lastPos[k] = 1e30f;
@@ -3157,27 +3092,28 @@ static bool tpCreate(CarSim* s, const CarSimInput* in, const CarSimWorld* w) {
 
 // ---- GJK (PORT core, see the section header)
 
+// A simplex point.
 typedef struct {
 	float w[3], a[3], b[3];   // a - b, and the two support points it came from
 } TpGjkPt;
 
+// One GJK query: the car's shape against a clipped polygon or, with `sb` set, another car.
 typedef struct {
 	const CarSim* s;
 	bool  box;
 	float R[3][3];               // the car's matrix
 	float poly[TP_CLIP_MAX][3];  // the wafer, clipped, from the car's position
 	int   pn;
-	// Another car in the wafer's place (carsim_car_contact): its shape, its
-	// matrix and its centre of gravity from the first car's.
+	// The other car, in the polygon's place (carsim_car_contact): its shape, its matrix and
+	// its centre of gravity from the first car's.
 	const CarSim* sb;
 	bool  boxB;
 	float Rb[3][3];
 	float ob[3];
 } TpGjk;
 
-// GetSupportPoint on a car's shape at matrix `R`, world direction `d`: the
-// polytope's point furthest along it (the first of equals), or its box's
-// corner, from the car's centre of gravity.
+// The point of a car's shape furthest along world direction `d`, at matrix `R`, from its CG:
+// a hull vertex, or a corner of the hull's box.
 static void carSupport(const CarSim* s, bool box, const float R[3][3], const float* d,
 		float* out) {
 	float dc[3], c[3];
@@ -3201,11 +3137,11 @@ static void carSupport(const CarSim* s, bool box, const float R[3][3], const flo
 	toWorld(R, c, out);
 }
 
+// The two shapes' support points: the car's, then the polygon's or the other car's.
 static void tpSupportA(const TpGjk* g, const float* d, float* out) {
 	carSupport(g->s, g->box, g->R, d, out);
 }
 
-// GJKWafer::GetSupportPoint (0x801BA1D4) over the face, or the other car's.
 static void tpSupportB(const TpGjk* g, const float* d, float* out) {
 	if (g->sb) {
 		carSupport(g->sb, g->boxB, g->Rb, d, out);
@@ -3224,8 +3160,8 @@ static void tpSupportB(const TpGjk* g, const float* d, float* out) {
 	for (int i = 0; i < 3; i++) out[i] = g->poly[best][i];
 }
 
-// PORT: the wafer from `o`, clipped to TP_CLIP round it (Sutherland-Hodgman
-// on the six faces of the box). 0 when none of it is that near.
+// PORT: the polygon relative to `o`, clipped to a TP_CLIP box round it (Sutherland-Hodgman).
+// Returns the vertex count, 0 when none of it is that near.
 static int tpClip(const TrackPoly* p, int nv, const float* o, float out[TP_CLIP_MAX][3]) {
 	float bufA[TP_CLIP_MAX][3], bufB[TP_CLIP_MAX][3];
 	float (*src)[3] = bufA, (*dst)[3] = bufB;
@@ -3413,9 +3349,8 @@ static bool tpSimplex(TpGjkPt* sx, int* n, float* lam, float* v) {
 	return false;
 }
 
-// SCEA_GJKdistance's answer (PORT, see the section header): the distance from
-// the car's shape to the wafer, and the closest point on each, from the
-// frame's origin (the car's centre of gravity).
+// The distance from the car's shape to the polygon (or other car), 0 when they overlap, and
+// the closest point on each, from the car's CG. PORT, see the section header.
 static float tpGjk(const TpGjk* g, float pa[3], float pb[3]) {
 	TpGjkPt sx[4], keep[4];
 	float lam[4] = { 1.0f, 0.0f, 0.0f, 0.0f }, keepLam[4];
@@ -3482,10 +3417,9 @@ static float tpGjk(const TpGjk* g, float pa[3], float pb[3]) {
 	return inside ? 0.0f : sqrtf(vv);
 }
 
-// GJKWitness::UpdateWorldMatrices (0x801B8848) and RecalcDistance
-// (0x801B8AB0) with the car at (R, p). Nothing is worked out again unless
-// the car has moved more than a millimetre along some axis since the last
-// time it was, so a turn on the spot keeps the old answer, as retail's does.
+// Updates a witness's distance and closest points with the car at (R, p). Skipped unless the
+// car has moved more than a millimetre along some axis since the last time, so a turn on the
+// spot keeps the old answer, as retail's does (GJKWitness::RecalcDistance 0x801B8AB0).
 static void witRecalc(const CarSim* s, CarSimWitness* wt, const float R[3][3], const float p[3]) {
 	if (fabsf(p[0] - wt->lastPos[0]) <= TP_MOVED && fabsf(p[1] - wt->lastPos[1]) <= TP_MOVED &&
 	    fabsf(p[2] - wt->lastPos[2]) <= TP_MOVED)
@@ -3512,8 +3446,7 @@ static void witRecalc(const CarSim* s, CarSimWitness* wt, const float R[3][3], c
 	wt->deep = wt->dist <= TP_DEEP;
 }
 
-// GJKWafer::Init's face centroid (+0x1D0), the weights its constants give:
-// 0.33 / 0.33 / 0.34 on a triangle, a quarter each on a quad.
+// The polygon's centre, with retail's weights (GJKWafer::Init).
 static void tpWaferCentroid(const CarSimWitness* wt, float c[3]) {
 	const float (*v)[3] = wt->poly.v;
 	for (int i = 0; i < 3; i++)
@@ -3521,9 +3454,9 @@ static void tpWaferCentroid(const CarSimWitness* wt, float c[3]) {
 		                    : 0.25f * (v[0][i] + v[1][i] + v[2][i] + v[3][i]);
 }
 
-// FindWaferNormal (0x801B1628), the wafer's normal toward the car. A
-// single-sided polygon (group 0) has its own face's whichever side the car is
-// on; any other's points to the side the car's box started the step on.
+// The polygon's normal toward the car. A single-sided polygon (group 0) always uses its own
+// face's; any other's points to the side the car's box started the step on
+// (FindWaferNormal 0x801B1628).
 static void tpWaferNormal(const CarSim* s, const CarSimWitness* wt, float n[3]) {
 	for (int k = 0; k < 3; k++) n[k] = wt->poly.n[k];
 	if (wt->poly.group == 0) return;
@@ -3534,11 +3467,10 @@ static void tpWaferNormal(const CarSim* s, const CarSimWitness* wt, float n[3]) 
 		for (int k = 0; k < 3; k++) n[k] = -n[k];
 }
 
-// Contact::Crowbar (0x801B18E8): the car as it was `t` back, pushed out along
-// the wafer's normal in growing steps -- 5 mm, then 10 mm more a step up to
-// 0.1 m a step, 1.55 m by the twentieth -- until the pair is no longer deep,
-// the push's height held to 0.15 m either way. A car whose movement is doused
-// is not moved (IsMoveable). The push is kept in `off`.
+// Pushes a car that never came apart from the polygon out along its normal: from the pose
+// `t` back, in growing steps, until the pair no longer overlaps, with the push's height held
+// to TP_CROWBAR_Z. A car being held still (dousing 2) is not moved. The push is left in
+// `off` (Contact::Crowbar 0x801B18E8).
 static void tpCrowbar(const CarSim* s, CarSimWitness* wt, float t, float off[3]) {
 	float R[3][3], p0[3], n[3];
 	tpInterpolate(s, t, R, p0);
@@ -3556,12 +3488,10 @@ static void tpCrowbar(const CarSim* s, CarSimWitness* wt, float t, float off[3])
 	} while (wt->colliding && wt->deep && ++i < TP_CROWBAR_PASSES);
 }
 
-// Contact::FindContactTime (0x801B13EC): how far back from the end of the
-// step the car first touched, by eight halvings of the step -- only for a
-// contact more than a hundredth of a millimetre deep; a shallower one is
-// resolved where it is. The answer is the probe that only touched, else the
-// nearest one that was clear; a contact that never came apart is crowbarred
-// out at the last probe instead, and its push left in `off`.
+// How far back from the end of the step the car first touched, by halving the step. A contact
+// that is not deep is resolved where it is (0). The answer is a probe that only just touched,
+// else the nearest that was clear; if none was, the car is crowbarred out at the last probe,
+// with the push left in `off` (Contact::FindContactTime 0x801B13EC).
 static float tpContactTime(const CarSim* s, CarSimWitness* wt, float off[3]) {
 	off[0] = off[1] = off[2] = 0.0f;
 	if (!wt->deep) return 0.0f;
@@ -3585,13 +3515,10 @@ static float tpContactTime(const CarSim* s, CarSimWitness* wt, float off[3]) {
 	return t;
 }
 
-// Contact::Resolve (0x801B1E10), the car against a wafer: backed up `t`
-// (Backup 0x801AEF50: the pose and the linear momentum; the angular momentum
-// is left as it is), pushed out by the crowbar's `off`, given Contact::
-// CollisionImpulse at the middle of the witness's last closest points -- from
-// the last distance worked out, which need not be the pose at `t`, as in
-// retail -- and moved on again over the `t` it gave back (CarCollisionBody::
-// Move 0x801AFFC4).
+// Resolves one contact: backs the car up `t` seconds (pose and linear momentum; the angular
+// momentum is left as it is), pushes it out by the crowbar's `off`, gives it the impulse, and
+// moves it on again over `t`. The contact point is from the last distance worked out, which
+// need not be the pose at `t`: retail's, kept (Contact::Resolve 0x801B1E10).
 static void tpResolve(CarSim* s, const CarSimInput* in, CarSimWitness* wt, float t,
 		const float off[3]) {
 	float R[3][3], p[3];
@@ -3608,10 +3535,8 @@ static void tpResolve(CarSim* s, const CarSimInput* in, CarSimWitness* wt, float
 	float n[3], r[3];
 	tpWaferNormal(s, wt, n);
 	for (int k = 0; k < 3; k++) r[k] = 0.5f * (wt->pa[k] + wt->pb[k]) - s->rbPos[k];
-	// Contact::GetBounciness / GetFriction take the car's own against a track
-	// polygon (CarCollisionBody 0x801B0690 / 0x801B0590): half the bounce and
-	// the friction squared against a wall, the friction growing with the
-	// wheels off the ground against the ground.
+	// Against a wall: half the bounce and the friction squared. Against the ground the
+	// friction grows with the wheels off it (CarCollisionBody 0x801B0690 / 0x801B0590).
 	const float nz = fabsf(n[2]);
 	const bool ground = nz > TP_GROUNDISH;
 	float bounce = RETAIL_GROUND_BOUNCE, friction = RETAIL_GROUND_FRICTION;
@@ -3638,11 +3563,10 @@ static void tpResolve(CarSim* s, const CarSimInput* in, CarSimWitness* wt, float
 	}
 }
 
-// TestForContact (0x801AD7C0) over the car's witnesses at the end of the
-// step: each one closer than a millimetre is a Contact, its time found as it
-// is made, kept in AddSorted's order -- latest backup first, which is the
-// earliest touch, equals in the order they came. `again` is the re-test
-// after a resolution, which skips a witness resolved twice already.
+// Tests every witness at the car's current pose and lists the contacts, earliest touch first
+// (the longest time back), equals in the order they came. Returns how many. `again` is the
+// re-test after a resolution, which skips a witness resolved twice already
+// (TestForContact 0x801AD7C0).
 static int tpTestAll(CarSim* s, u8* order, float* tOf, float (*offOf)[3], bool again) {
 	int nc = 0;
 	for (int i = 0; i < s->witN; i++) {
@@ -3672,14 +3596,11 @@ static int tpTestAll(CarSim* s, u8* order, float* tOf, float (*offOf)[3], bool a
 	return nc;
 }
 
-// World::DoTimestepCollisions (0x80210838) for one car, after its move: the
-// witnesses that lapsed dropped (HasExpired 0x801AD444: one stays while its
-// Collision lives, 0.3 s past its last impulse, or while the boxes still
-// meet), new ones made, every one tested, and the earliest contact resolved.
-// The car is then somewhere new, so the other contacts are thrown away, the
-// witnesses brought up to date and tested again, up to 20 resolutions. False
-// when the world has no track polygons; the caller then has the planes and
-// the footprint resolver.
+// Collides the car with the track after its move: drops the witnesses that lapsed (0.3 s
+// after their last impulse, once the boxes no longer meet), makes new ones, tests them all
+// and resolves the earliest contact. The car is then somewhere new, so everything is tested
+// again, up to TP_MAX_RESOLVES times. False when the world has no track polygons; the caller
+// then uses the planes and the footprint resolver (World::DoTimestepCollisions 0x80210838).
 static bool tpCollide(CarSim* s, const CarSimInput* in, const CarSimWorld* w) {
 	if (!w || !w->trackPolys || !w->trackPoly) return false;
 	float bb[4];
@@ -3716,6 +3637,7 @@ static bool tpCollide(CarSim* s, const CarSimInput* in, const CarSimWorld* w) {
 // ---------------------------------------------------------------------------
 // Outputs
 
+// Fills the fields the renderer, HUD and camera read from the physics state.
 static void publish(CarSim* s) {
 	float c[3];
 	toWorld(s->rot, s->cg, c);
@@ -3739,7 +3661,8 @@ void carsim_publish(CarSim* s) {
 }
 
 // ---------------------------------------------------------------------------
-// The HUD's copies, for a record whose own blocks were missing
+// The HUD's perf and chassis blocks, rebuilt from the physics block for a car record whose
+// own were missing.
 
 static void perfFromCpi(const CarSim* s, CarPerf* p) {
 	memset(p, 0, sizeof(*p));
@@ -3779,7 +3702,7 @@ static void chassisFromCpi(const CarSim* s, CarChassis* c) {
 	c->cgToFront = c->wheel[0].pos[0];
 	c->cgToRear = -c->wheel[3].pos[0];
 	c->wheelRadius = r * 0.25f;
-	c->dragCoef = cf(s, CPI_EI + EI_INERTIA);
+	c->dragCoef = cf(s, CPI_EI + EI_INERTIA);   // not drag: the car record's field of this name holds the engine inertia too
 	c->valid = true;
 }
 
@@ -3801,10 +3724,9 @@ static bool cpiUsable(const CarSim* s) {
 // ---------------------------------------------------------------------------
 // API
 
-// RidePhysicsInfo::GetTheoreticalTopSpeed over carsim_accel_table (the
-// Table at +0x550): up from 0 in 3 mph steps (0x80332C8C) to the first where
-// the acceleration is under v^2 * Cd / mass, capped at the governor (mph,
-// 0x80332C90 the m/s of one).
+// The theoretical top speed, m/s: up from 0 in 3 mph steps to the first where the gears'
+// acceleration falls under the drag, capped at the governor
+// (RidePhysicsInfo::GetTheoreticalTopSpeed 0x801C8FE0).
 static float theoreticalTop(const CarSim* s) {
 	float acc[CARSIM_ACCEL_N];
 	const float vmax = carsim_accel_table(s, acc);
@@ -3845,7 +3767,7 @@ void carsim_init(CarSim* s, const CarPerf* perf, const CarChassis* chassis,
 	for (int k = 0; k < 3; k++) s->cg[k] = cf(s, CPI_CG + 4 * k);
 	tpVolumes(s);
 
-	// RigidBody / CalculateInertiaTensor
+	// Mass and inverse inertia; IinvZ has Izz scaled up, for Z-rotation damping.
 	s->mass = cf(s, CPI_MASS);
 	s->invMass = 1.0f / s->mass;
 	s->Iinv[0] = 1.0f / cf(s, CPI_IXX);
@@ -3859,9 +3781,9 @@ void carsim_init(CarSim* s, const CarPerf* perf, const CarChassis* chassis,
 	s->flag13c = s->flag140 = 1;
 	s->g = GRAVITY;
 	s->govBoost = 1.0f;
-	s->aeroScale = s->aeroSurf = 1.0f;   // the Aerodynamics ctor's [10], and [11]
+	s->aeroScale = s->aeroSurf = 1.0f;
 	s->mlMu = carsim_mellow_mu(false, 0);
-	s->controlMode = 1;   // Default__14PlayerSettings: Stability Control Off
+	s->controlMode = 1;   // Stability Control off, the player settings' default
 
 	// Wheels and suspensions: the front two share info [0], the rear [1].
 	float rSum = 0.0f, zSum = 0.0f;
@@ -3887,11 +3809,10 @@ void carsim_init(CarSim* s, const CarPerf* perf, const CarChassis* chassis,
 
 	s->split = cf(s, CPI_DTI + DTI_SPLIT);
 	calcShiftPoints(s);
-	carsim_set_shift_tuning(s, 3, 1.0f, 1.0f, NULL, NULL);   // the DriveTrain ctor's
+	carsim_set_shift_tuning(s, 3, 1.0f, 1.0f, NULL, NULL);
 	s->theoTop = theoreticalTop(s);
 	s->heat = -1.0f;
-	// The Engine ctor (0x801B2DF8): +0x98 the largest of EngineInfo +0x34's
-	// nine turbo values, from 0; the pressure at rest.
+	// The turbo's peak is the largest of EngineInfo's nine turbo values; none means no turbo.
 	{
 		const float* ei = cpiAt(s, CPI_EI);
 		s->turboMax = 0.0f;
@@ -3904,12 +3825,12 @@ void carsim_init(CarSim* s, const CarPerf* perf, const CarChassis* chassis,
 	s->ebrakeRecovery = 1.0f;
 	s->driverGear = -1;
 	s->clock = 10.0f;   // the world timer does not start at zero
-	s->yawHitAt = s->clock;   // CarCollisionBody's constructor stamps +0x134
+	s->yawHitAt = s->clock;   // retail counts the car's creation as a hit too
 	windowInit(&s->winA, 33, 0.55f);
 	windowInit(&s->winB, 9, 0.15f);
 
-	// Not used by the model; the HUD and the debug overlay want to know what
-	// the gearing would allow, and the governor caps it.
+	// The top speed the gearing allows, capped by the governor. The model does not use it;
+	// the HUD and the debug overlay do.
 	float fin = cf(s, CPI_DTI + (s->split >= 0.5f ? DTI_REAR_FINAL : DTI_FRONT_FINAL));
 	float top = dtRatio(s, numGears(s) + 1) * fin;
 	float rr = s->wheel[s->split >= 0.5f ? 2 : 0].radius;
@@ -3925,7 +3846,7 @@ void carsim_init(CarSim* s, const CarPerf* perf, const CarChassis* chassis,
 
 void carsim_set_transmission(CarSim* s, int manual) {
 	s->transmission = manual ? 1 : 0;
-	s->driverGear = manual ? s->dtGear : -1;   // Car+0x444, the gear it is in
+	s->driverGear = manual ? s->dtGear : -1;   // a manual box keeps the gear it is in
 }
 
 void carsim_set_drag(CarSim* s, bool on) {
@@ -3944,8 +3865,7 @@ void carsim_set_drift(CarSim* s, bool on, int skill) {
 	s->drift = on;
 	s->driftSkill = skill < 0 ? 0 : (skill > 2 ? 2 : skill);
 	if (!on) {
-		// Wheel+0x184 is DriftStabilizer's alone; a car kept after the race
-		// goes back to the constructor's 1.
+		// Only the drift stabilizer moves grip3, so put it back for the next race.
 		for (int i = 0; i < CARPHYS_WHEELS; i++) s->wheel[i].grip3 = 1.0f;
 		s->yawAccel = 0.0f;
 	}
@@ -3999,7 +3919,7 @@ void carsim_net_pull(CarSim* s, const float pos[3], const float fwd[3],
 		}
 		orthonormalise(s->rot);
 	}
-	// P = m v; L = I w, the world inertia the step's own (rbInvInertiaWorld).
+	// Momenta from the velocities: P = m v, L = I w with the step's own world inertia.
 	const float* inv = s->zdamp ? s->IinvZ : s->Iinv;
 	float wv[3], c[3];
 	for (int i = 0; i < 3; i++) {
@@ -4031,7 +3951,7 @@ void carsim_set_dyno(CarSim* s, bool on) {
 	for (int i = 0; i < CARPHYS_WHEELS; i++)
 		s->wheel[i].w = 0.0f;
 	if (on) {
-		// StartDynoRun: car +0x444 = 1 (neutral), the rpm fields cleared.
+		// Neutral, as at the start of a dyno run.
 		s->dtGear = GEAR_N;
 		s->desired = GEAR_N;
 		s->dtShifting = 0;
@@ -4099,25 +4019,10 @@ void carsim_place(CarSim* s, const CarSimWorld* w, const float pos[3], float yaw
 	float gz = pos[2];
 	float n[3] = { 0.0f, 0.0f, 1.0f };
 
-	// Dropped onto the surface under the car's middle: a spawn point is a
-	// place to be put, and the first frame re-probes all eight points anyway.
-	//
-	// The ceiling is 1.5 m and not the 8 m it used to be, because the probe
-	// answers with the HIGHEST surface under the ceiling and counts a face as
-	// ground on the size of its normal's z without looking at the sign -- so
-	// the underside of a deck carried over the street is ground too. At the
-	// career respawn point (-992.0, 818.0, 39.2) the street in C32 is at
-	// z 38.8 and the underside of the overpass in C12 is at z 42.8: both are
-	// under a 47.2 ceiling, the higher one wins, and the car is parked in
-	// mid-air under the overpass.
-	//
-	// 1.5 m is chosen against what a placement point actually is. Both callers
-	// hand this function a position that is already on or just above its own
-	// surface -- the career path passes the authored respawn z, which sits
-	// 0.4 m over its street, and the fallback path has just been clamped to a
-	// surface by world_ground_z(). Neither needs to look further up than the
-	// car is tall, and the clearance under a road deck is several metres, so
-	// this reaches the surface the point belongs to and nothing above it.
+	// Find the surface under the car's middle. The look-up ceiling must stay low: the probe
+	// answers with the HIGHEST surface under it, and the underside of a road deck counts as
+	// ground too, so a high ceiling parks the car in mid-air under an overpass. Callers pass
+	// a point on or just above its own surface, so 1.5 m reaches that and nothing above.
 	if (w && w->groundProbe) {
 		float q[2] = { pos[0], pos[1] };
 		float z[1], nn[3];
@@ -4128,9 +4033,8 @@ void carsim_place(CarSim* s, const CarSimWorld* w, const float pos[3], float yaw
 		}
 	}
 
-	// Square to the surface (PORT): `yaw` laid onto the plane the probe
-	// answered with, so a car put down on a hill stands on all four wheels
-	// rather than on two with the other two in the air.
+	// PORT: `yaw` is laid onto the plane found, so a car put down on a hill stands on all
+	// four wheels.
 	float c = cosf(yaw), sn = sinf(yaw);
 	float f[3] = { c, sn, 0.0f };
 	float d = dot3(f, n);
@@ -4171,7 +4075,7 @@ void carsim_place(CarSim* s, const CarSimWorld* w, const float pos[3], float yaw
 		s->susp[i].x = s->susp[i].xdot = 0.0f;
 	}
 
-	// InitializeStateFromCar: the engine at idle, the box engaged in first.
+	// The engine at idle, the box engaged in first.
 	s->engW = cf(s, CPI_EI + EI_IDLE) * RADS_PER_RPM;
 	s->limiter = 0;
 	s->clutchState = 3;
@@ -4180,7 +4084,7 @@ void carsim_place(CarSim* s, const CarSimWorld* w, const float pos[3], float yaw
 	s->dtShifting = 0;
 	s->diffW = 0.0f;
 	s->rpmSlip = 0.0f;
-	s->driverGear = s->transmission == 1 ? GEAR_FIRST : -1;   // a manual box keeps first
+	s->driverGear = s->transmission == 1 ? GEAR_FIRST : -1;
 	s->reverseFlag = 0;
 	s->thr = s->brakeIn = s->ebrakeIn = 0.0f;
 	s->drvThr = 0.0f;
@@ -4192,8 +4096,7 @@ void carsim_place(CarSim* s, const CarSimWorld* w, const float pos[3], float yaw
 	s->resetRequest = false;
 	s->touching = false;
 	s->lastImpact = 0.0f;
-	// A car put down somewhere new has no track polygons yet, and no move
-	// to back up through.
+	// No track polygons yet, and no move to back up through.
 	s->tpN = -1;
 	s->witN = 0;
 	s->mvDt = 0.0f;
@@ -4206,26 +4109,24 @@ void carsim_place(CarSim* s, const CarSimWorld* w, const float pos[3], float yaw
 	s->rpmSmooth = cf(s, CPI_EI + EI_IDLE);
 	s->wheelsDown = 4;
 	s->aeroDown = 1.0f;
-	// CarState::ResetCar fills the bottle only while it has no size
-	// (0x801AA1A8): the first placing after carsim_init(), which is
-	// BuildCarPhysicsInfo's ResetNitrous. A reset does not top it up.
+	// Only the first placing after carsim_init() fills the bottle; a reset does not top it up
+	// (CarState::ResetCar 0x801AA1A8).
 	if (!nosTickSet(s->nosCap)) nosReset(s);
 
 	s->steerU16 = 0;
 	s->steerLastIn = s->steerLastMax = 0.0f;
 	s->slideState = 0;
 	s->steerFL = s->steerFR = 0.0f;
-	s->mlSteerVis = 0.0f;   // CarState::ResetCar: +0x3DE = 0
+	s->mlSteerVis = 0.0f;
 	windowInit(&s->winA, 33, 0.55f);
 	windowInit(&s->winB, 9, 0.15f);
 
-	// The ctor's Calibrate and ComputeAuxiliaries: the force on the body is
-	// gravity alone until the first substep resolves the rest.
+	// Settle the derived values: the only force on the body is gravity until the first
+	// substep works out the rest.
 	calibrate(s);
 	s->ugly = 0.0f;
 	if (s->mellow) {
-		// The Mellovator as InitializeStateFromCar leaves it (see
-		// carsim_set_mellow), at idle in first.
+		// The MellowMover's own state, at idle in first (see carsim_set_mellow).
 		for (int i = 0; i < CARPHYS_WHEELS; i++) {
 			s->mlFc[i][0] = s->mlFc[i][1] = 0.0f;
 			s->mlPen[i] = 0.0f;
@@ -4247,9 +4148,8 @@ void carsim_place(CarSim* s, const CarSimWorld* w, const float pos[3], float yaw
 void carsim_set_mellow(CarSim* s, bool on, float rating, float mu) {
 	if ((s->mellow != 0) == on) return;
 
-	// Either way a new mover, with a new RigidBody whose SetState takes the
-	// CarState's pose and both velocities: the momenta carry over as they
-	// are, and the body's own integrator state starts again.
+	// A new mover starts from the car's pose and momenta, which carry over as they are; the
+	// body's own integrator state starts again.
 	s->damping = 0.0f;
 	s->yawClamp = 0.0f;
 	s->aeroScale = s->aeroSurf = 1.0f;
@@ -4257,14 +4157,12 @@ void carsim_set_mellow(CarSim* s, bool on, float rating, float mu) {
 	s->roofTimer = 0.0f;
 	s->governor = cf(s, CPI_GOVERNOR);   // RigidBody +0x1EC
 	s->govBoost = 1.0f;
-	s->ugly = 0.0f;   // the ctor's UglyTimestepHack
+	s->ugly = 0.0f;
 
 	if (on) {
-		// MellowMover's ctor and InitializeStateFromCar (0x801BB200,
-		// 0x801BB648). SetFrictionRating takes the measure over 10 into
-		// [0.25, 0.5]. Mellovator::SetState keeps the wheel spins and zeroes
-		// each spring and brake lock; the gear and the revs are the
-		// CarState's, which dtGear and rpmSmooth are.
+		// To the MellowMover (InitializeStateFromCar 0x801BB648): the friction rating is
+		// the performance measure mapped to 0.25..0.5, the wheels keep their spin, the
+		// springs and brake locks start at rest, and gear and revs carry over.
 		s->mellow = 1;
 		s->mlRating = clampf(rating, 0.0f, 10.0f) / 10.0f * 0.25f + 0.25f;
 		s->mlMu = mu;
@@ -4281,18 +4179,16 @@ void carsim_set_mellow(CarSim* s, bool on, float rating, float mu) {
 			s->mlPen[i] = 0.0f;
 		}
 		calibrate(s);
-		// InitializeStateFromCar runs ComputeAuxiliaries twice: with the
-		// timestep at 0 the first pass's spring speeds are nonsense, and
-		// the second reads the springs as still.
+		// Twice, as retail does: with the timestep at 0 the first pass's spring speeds
+		// are nonsense, and the second reads the springs as still.
 		mlComputeAux(s);
 		mlComputeAux(s);
 		return;
 	}
 
-	// PhysicsMover::InitializeStateFromCar (0x801C0718): each spring at rest,
-	// each wheel at the CarState's angle and spin, the engine at the
-	// CarState's revs and the box engaged in the CarState's gear. The rest is
-	// the components' constructors.
+	// To the PhysicsMover (InitializeStateFromCar 0x801C0718): springs at rest, each wheel
+	// at its angle and spin, the engine at the current revs and the box engaged in the
+	// current gear.
 	s->mellow = 0;
 	for (int i = 0; i < CARPHYS_WHEELS; i++) {
 		CarSimWheel* wh = &s->wheel[i];
@@ -4324,22 +4220,19 @@ void carsim_update(CarSim* s, const CarSimInput* in, const CarSimWorld* w, float
 
 	probeGround(s, w, dt);
 
-	// RealDriver and PlayerSteering, which run ahead of the physics. An AI
-	// driver has already done its own steering: PsychoDriver::Drive writes
-	// CarDriver +0x1C4 itself, so the player's lock and rate are skipped and
-	// the angle goes straight to the Ackerman (see CarSimInput.steerIsAngle).
+	// The driver runs ahead of the physics. An AI has already done its own steering, so its
+	// angle is used as it is (see CarSimInput.steerIsAngle).
 	driverInput(s, in, dt);
 	if (in->steerIsAngle) s->steerU16 = in->steerAngleU16;
 	else steering(s, in->steer, dt);
 
-	// Car::Move's mover, then World::DoTimestepCollisions for the car against
-	// the track's polygons: the step backed up and moved on again at each
-	// contact (tpCollide). A world with no topology keeps the port's planes
-	// and footprint resolver (PORT geometry).
+	// Move the car, then collide it with the track: the step is backed up and moved on again
+	// at each contact (tpCollide). A world with no topology uses the planes and the footprint
+	// resolver instead (PORT).
 	s->aiDriven = in->aiDriver;
 	s->mvIn = *in;
 	s->posed = false;
-	s->prevWz = s->w[2];   // Car+0x530, the rate the step starts from
+	s->prevWz = s->w[2];   // the yaw rate the step starts from
 	beginMove(s, dt);
 	moverMove(s, in, dt);
 	s->lastImpact = 0.0f;
@@ -4352,14 +4245,11 @@ void carsim_update(CarSim* s, const CarSimInput* in, const CarSimWorld* w, float
 	if (s->mellow) mlUpdateCar(s, dt);
 	else updateCar(s, dt);
 
-	// Car::FinishMovement (0x8021FB80): Car+0x118, the world angular
-	// velocity's change over the step; its z is the drift steering's input.
+	// The yaw acceleration over the step, which the drift steering reads.
 	s->yawAccel = (s->w[2] - s->prevWz) / dt;
 
-	// Car::UpdateSpinners (0x80223DA8), from Car::Move: each spinner's rate
-	// closes 0.0035 / 0.0225 of the gap to its wheel's spin a second, and its
-	// angle runs on at that rate. PORT: the angle is kept within a turn,
-	// which the u16 it is drawn by never sees.
+	// The rim spinners: each one's rate slowly closes on its wheel's spin, and its angle runs
+	// on at that rate (Car::UpdateSpinners 0x80223DA8). PORT: the angle is kept within a turn.
 	for (int i = 0; i < CARPHYS_WHEELS; i++) {
 		s->spinnerRate[i] += (s->wheel[i].w - s->spinnerRate[i]) * (0.0035f / 0.0225f) * dt;
 		s->spinnerAngle[i] = fmodf(s->spinnerAngle[i] + s->spinnerRate[i] * dt, 6.2831855f);
@@ -4369,8 +4259,7 @@ void carsim_update(CarSim* s, const CarSimInput* in, const CarSimWorld* w, float
 
 void carsim_wheel_state(const CarSim* s, float spin[CARPHYS_WHEELS],
 		float susp[CARPHYS_WHEELS], float* steer) {
-	// CarState +0x2F8 the spin angle, +0x338 min(x, SuspensionInfo [7]) less
-	// +0x3BC (the hydraulics' extension, #313), +0x3DE the steering as drawn.
+	// The lift is the spring's travel, capped, less the hydraulics' extension.
 	for (int i = 0; i < CARPHYS_WHEELS; i++) {
 		spin[i] = s->wheel[i].angle;
 		const float x = s->susp[i].x;
@@ -4381,74 +4270,41 @@ void carsim_wheel_state(const CarSim* s, float spin[CARPHYS_WHEELS],
 }
 
 // ---------------------------------------------------------------------------
-// Car against car (TASKS.md #223)
+// Car against car
 //
-// Retail resolves this through the CollisionBody stack the track polygons go
-// through above: every car owns a CarCollisionBody, MaybeCreateWitnesses
-// pairs two whose boxes meet seen from above, the CollisionBodyWitness keeps
-// the GJK distance between the two bodies' GetGJKPoly shapes, and at a
-// millimetre or less the pair is a Contact -- FindContactTime backs both cars
-// up to where they first touched (or Crowbar pushes them apart),
-// FindContactPointAndNormal takes the closest points' middle and the line
-// between them, and Contact::CollisionImpulse (0x801B24F4) resolves the pair.
-// carsim_car_contact() is that, for one pair (docs/retail_track_collision.md
-// sections 4-7; the GJK is tpGjk() with the other car in the wafer's place).
+// The same machinery as the track polygons above, with another car's hull in the polygon's
+// place (docs/retail_track_collision.md sections 4-7). Two cars whose hulls come within a
+// millimetre are both backed up to where they first touched, or pushed apart if they never
+// were; the contact is the middle of the closest points along the line between them; the
+// two-body impulse is applied, and both move on again.
 //
 // PORT:
-//   * No witness is kept between frames: the distance is worked out at every
-//     call, and GetGJKPoly's shape is chosen at it, where retail chooses it
-//     once, at the witness's making, and works the distance out again only
-//     when a body has moved a millimetre.
-//   * Each pair is its own list: resolved at most twice a call
-//     (MAX_CONTACTS_PER_FRAME), in the order the caller offers the pairs,
-//     where retail sorts every contact of the step into one list by time.
-//   * After the impulse each car runs its mover again for the time it was
-//     backed up (CarCollisionBody::Move) with its step's input; a car the
-//     traffic mover put down (carsim_traffic_pose) moves on in a straight
-//     line instead, that mover being traffic.c's.
-//   * Retail then tests a moved car's witnesses again, the track polygons'
-//     among them. Here a car pushed into a wall meets it at its next step,
-//     crowbarred out if it never comes apart from it.
+//   * No witness is kept between frames: the distance and the choice of shape are worked out
+//     at every call.
+//   * Each pair is resolved on its own, at most twice a call, in the order the caller offers
+//     the pairs, where retail sorts every contact of the step into one list by time.
+//   * A car the traffic mover put down (carsim_traffic_pose) moves on in a straight line
+//     after the impulse, since its mover is traffic.c's.
+//   * A car pushed into a wall meets it at its next step, where retail tests it at once.
 //
-// The numbers, read out of the executable rather than tuned:
-//
-//   BOUNCE    GetBounciness__16CarCollisionBody (0x801B0690) returns 0.1 and
-//             only halves it against a wallish track polygon, so a car-on-car
-//             hit keeps the whole 0.1. Contact::GetBounciness picks the larger
-//             of the two bodies' values; both are cars here, so it is 0.1.
-//   FRICTION  GetFriction__16CarCollisionBody (0x801B0590) returns 0.3 and
-//             only changes it against ground; car on car is the flat 0.3.
-//   SPIN      The dampening mode's, as against a wall: 0.4 of the car's
-//             inertia, and the whole of it only in mode 1. Contact::
-//             CollisionImpulse (0x801B24F4) passes the impulse to
-//             Collision::AddImpulse, whose CheckForWildCollision (0x801ABE94)
-//             puts a car in mode 1 only when the impulse is 30 or more and the
-//             hit is car on car (IsCarWorldObjectCollision is a stub that
-//             returns 0) -- a crash, not the trading of paint. Until the port
-//             read that, every car-car hit turned the cars at full inertia,
-//             two and a half times retail, and the testers found the AI cars
-//             "very light" and easy to spin out (2026-10-26).
-//   MIN_J     MinimumContactImpulseFactor, 0.3, the same floor on the normal
-//             impulse: two cars leaning on each other always come apart.
-//   SCRAPE    MaxFrictionScrapeSpeed, so a slow nudge is not reversed.
-//
-// The impulse itself is Contact::CollisionImpulse's two-body form, which the
-// static version in contactImpulse() above is the other half of: there the
-// second body's inverse mass and inverse inertia are zero because a track
-// polygon cannot move, and here both terms are real.
+// The numbers are retail's:
+//   BOUNCE    0.1, the larger of the two bodies' values (halved only against a wall).
+//   FRICTION  0.3, which only changes against walls and ground.
+//   SPIN      The dampening mode's: 0.4 of the car's inertia, and the whole of it only in mode
+//             1, after a car-on-car impulse of 30 or more. Keep that condition: turning cars
+//             at full inertia in every bump makes them feel light and spin out easily.
+//   MIN_J     0.3, the same floor on the normal impulse: two cars leaning on each other
+//             always come apart.
+//   SCRAPE    Friction ramps down below this sliding speed, so a slow nudge is not reversed.
 #define RETAIL_CARCAR_BOUNCE    0.10f
 #define RETAIL_CARCAR_FRICTION  0.30f
 
-// A car and a prop (carsim_prop_contact): how much of the overlap is taken out
-// per frame when the pair was already overlapping as the step began
-// (FindContactTime finds no time they were apart, retail's Contact::Crowbar
-// case): the depth is split between them by inverse mass over a few frames
-// rather than in one, which keeps a scrape from firing them apart. PORT: the
-// share is the port's own.
+// PORT: a car and a prop that already overlapped when the step began are eased apart by this
+// share of the overlap a frame, split by inverse mass, so a scrape does not fire them apart.
 #define CARCAR_SEPARATION 0.35f
 
-// The car's plan rectangle: half length and half width of the body box, and
-// the plan centre, which is the rigid body's position less the CG offset.
+// The car's footprint: the body box's plan centre, its unit forward and left axes from above,
+// and its half length and half width.
 static void carPlanBox(const CarSim* s, float c[2], float ax[2][2], float half[2]) {
 	float cg[3];
 	toWorld(s->rot, s->cg, cg);
@@ -4498,9 +4354,9 @@ static bool planBoxOverlap(const float ca[2], const float axa[2][2], const float
 	return true;
 }
 
-// CarCollisionBody::ApplyImpulse (0x801B0350): scaled back down for a car the
-// mass clamp made heavier than it is, then turned by the dampening mode's
-// share of the inertia.
+// Applies a contact impulse to a car: scaled down for one lighter than the collision counts
+// it, and turning it by the dampening mode's share (CarCollisionBody::ApplyImpulse
+// 0x801B0350).
 static void carBodyImpulse(CarSim* s, const float* J, const float* r) {
 	float j[3] = { J[0], J[1], J[2] };
 	if (s->invMass > RETAIL_WALL_INV_MASS)
@@ -4508,21 +4364,14 @@ static void carBodyImpulse(CarSim* s, const float* J, const float* r) {
 	rbApplyImpulse(s, j, r, dampenSpin(s));
 }
 
-// Collision::CheckForWildCollision (0x801ABE94) for one car of a two-car hit:
-// `J` the impulse on it, `r` the contact from its centre. The impulse's size,
-// counted to 40, has to reach 30 and the car must not be in mode 1 already;
-// then it goes into mode 1 (Car::SetDampenMode) and is kicked twice more.
-// Hit nearly head-on -- the impulse within 0.97 of straight against its
-// velocity -- it is pushed sideways off the line, 0.2 of the impulse, at the
-// contact. Then it is lifted, 0.1 x 1.1 of the impulse's part along its
-// velocity and at most 4.51, at the contact taken into the car's own plane:
-// pushed 1.19 times further out to the side (no further than 0.595 of the
-// front track, Car+0x20 being the CarPhysicsInfo) so the car rolls, or,
-// head-on, at one end or -- half the time -- 1.1 times as far out at the
-// other, nearly on the centre line, so it pitches. The player's crash camera,
-// the arm after this one, is main.c's (it watches `wildHits`). The
-// visible-damage arm and the 1.2 in place of 1.1 hang off globals
-// (0x803FCA80/84 and two r13 flags) the port has no counterpart for.
+// Puts a car into dampening mode 1 when a car-on-car impulse `J` on it is hard enough, and
+// throws it about: that is what makes a big crash look like one. `r` is the contact from its
+// CG. Returns whether it did (Collision::CheckForWildCollision 0x801ABE94).
+//
+// Hit nearly head-on it is first pushed sideways off the line. Then it is lifted at the
+// contact, moved out to the side so the car rolls or, head-on, to one end (half the time the
+// other) so it pitches. main.c starts the player's crash camera off `wildHits`. Retail's
+// visible-damage arm, and a 1.2 in place of 1.1, depend on globals the port does not have.
 #define RETAIL_WILD_IMPULSE  30.0f
 #define RETAIL_WILD_CAP      40.0f
 #define RETAIL_WILD_HEAD_ON  (-0.97f)
@@ -4539,7 +4388,7 @@ static bool wildCollision(CarSim* s, const float* J, const float* r) {
 	s->dampenQuiet = -1.0f;
 	s->wildHits++;
 
-	// bNormalize leaves a zero vector zero, so a car at rest is never head-on.
+	// Retail's normalise leaves a zero vector zero, so a car at rest is never head-on.
 	float eJ[3], eV[3];
 	float l = len3(J), v = len3(s->rbVel);
 	for (int k = 0; k < 3; k++) {
@@ -4577,9 +4426,8 @@ static bool wildCollision(CarSim* s, const float* J, const float* r) {
 	return true;
 }
 
-// The CollisionBodyWitness between two cars: each car's pose at the probe and
-// the shape GetGJKPoly gave it, the GJK distance between the two shapes and
-// the closest point on each (world), from the last time it was worked out.
+// Two cars being tested against each other: each one's pose at the probe and which shape it
+// uses, and the last distance with the closest point on each (world).
 typedef struct {
 	CarSim* s;
 	bool  box;
@@ -4594,9 +4442,8 @@ typedef struct {
 	float maxBack;   // the caller's step: no backup further than it
 } CarPair;
 
-// GJKWitness::RecalcDistance (0x801B8AB0) at the two poses: tpGjk() in a
-// frame at the first car's centre of gravity, the second car in the wafer's
-// place.
+// Works out the distance between the two cars at their probe poses, in a frame at the first
+// car's CG (GJKWitness::RecalcDistance 0x801B8AB0).
 static void pairRecalc(CarPair* c) {
 	TpGjk g;
 	g.s = c->a.s;
@@ -4617,7 +4464,7 @@ static void pairRecalc(CarPair* c) {
 	c->deep = c->dist <= TP_DEEP;
 }
 
-// TestForContact's pose: both cars where they are now.
+// The same with both cars where they are now.
 static void pairNow(CarPair* c) {
 	memcpy(c->a.R, c->a.s->rot, sizeof(c->a.R));
 	memcpy(c->b.R, c->b.s->rot, sizeof(c->b.R));
@@ -4628,18 +4475,17 @@ static void pairNow(CarPair* c) {
 	pairRecalc(c);
 }
 
-// Contact::Crowbar (0x801B18E8) for two cars: both as they were `t` back,
-// pushed apart along the line from the first's centre of gravity to the
-// second's, in Crowbar's growing steps with the push's height held to 0.15 m,
-// until they are no longer deep. Each car takes the whole push (a car whose
-// movement is doused, none). The push is kept in `off`, the first car's to
-// take away and the second's to add.
+// Pushes two cars that never came apart away from each other: both from their pose `t` back,
+// along the line between their CGs, in growing steps until they no longer overlap, with the
+// push's height held to TP_CROWBAR_Z. A car being held still (dousing 2) is not moved. The
+// push is left in `off`, the first car's to subtract and the second's to add
+// (Contact::Crowbar 0x801B18E8).
 static void pairCrowbar(CarPair* c, float t, float off[3]) {
 	float pa0[3], pb0[3];
 	tpInterpolate(c->a.s, t, c->a.R, pa0);
 	tpInterpolate(c->b.s, t, c->b.R, pb0);
 	float n[3] = { pb0[0] - pa0[0], pb0[1] - pa0[1], pb0[2] - pa0[2] };
-	// bNormalize leaves a zero vector zero.
+	// Two CGs in one place give no direction, as in retail.
 	const float nl = len3(n);
 	for (int k = 0; k < 3; k++) n[k] = nl > 0.0f ? n[k] / nl : 0.0f;
 	float total = 0.0f, step = 0.005f;
@@ -4657,14 +4503,9 @@ static void pairCrowbar(CarPair* c, float t, float off[3]) {
 	} while (c->colliding && c->deep && ++i < TP_CROWBAR_PASSES);
 }
 
-// Contact::FindContactTime (0x801B13EC) for two cars, as tpContactTime() is
-// for a car and a wafer: eight halvings of the shorter of the two cars' steps
-// (GetMaxBackupTime, each car's BeginMove dt), both cars interpolated at each
-// probe, for a contact deeper than a hundredth of a millimetre.
-//
-// Retail's answer to the car that went through another at nitrous speed (the
-// user's hardware run, TASKS.md #316): the pair is resolved where it first
-// touched, not where the step left it, driven well into the other.
+// When the two cars first touched, as time back from the end of the step: tpContactTime()
+// for a pair, over the shorter of the two moves. Resolving there, and not where the step left
+// them, stops a fast car from passing through another (Contact::FindContactTime 0x801B13EC).
 static float pairContactTime(CarPair* c, float off[3]) {
 	off[0] = off[1] = off[2] = 0.0f;
 	if (!c->deep) return 0.0f;
@@ -4690,9 +4531,8 @@ static float pairContactTime(CarPair* c, float off[3]) {
 	return t;
 }
 
-// DynamicCollisionBody::Backup (0x801AEF50): the pose `t` back and the linear
-// momentum there, the angular momentum left as it is; then Resolve's crowbar
-// push, `sign` of `off`, for a car that can be moved.
+// Puts a car back to its pose and linear momentum `t` ago (the angular momentum is left as it
+// is), plus `sign` times the crowbar's push (DynamicCollisionBody::Backup 0x801AEF50).
 static void pairBackup(CarSim* s, float t, const float off[3], float sign) {
 	float R[3][3], p[3];
 	tpInterpolate(s, t, R, p);
@@ -4706,9 +4546,9 @@ static void pairBackup(CarSim* s, float t, const float off[3], float sign) {
 	rbVelocities(s);
 }
 
-// CarCollisionBody::Move (0x801AFFC4) over the `t` Resolve backed the car up:
-// the mover again from where it now is, with its step's input. A car the
-// traffic mover put down has no mover here (PORT, see the section header).
+// Moves a car on again over the `t` it was backed up, with its step's input
+// (CarCollisionBody::Move 0x801AFFC4). A traffic car has no mover here, so it goes straight
+// on (PORT).
 static void pairMove(CarSim* s, float t) {
 	if (t >= 1e-6f) {
 		if (s->posed) {
@@ -4723,11 +4563,9 @@ static void pairMove(CarSim* s, float t) {
 	publish(s);
 }
 
-// Contact::Resolve (0x801B1E10) for two cars: both backed up `t` and pushed
-// apart by the crowbar's `off`; FindContactPointAndNormal (0x801B2164) -- the
-// middle of the last closest points, and the line between them from the first
-// car to the second, or between the two centres of gravity when the points
-// are one; Contact::CollisionImpulse (0x801B24F4); and both moved on again.
+// Resolves two touching cars: both backed up `t` and pushed apart by `off`, given the impulse
+// at the middle of the last closest points, along the line between them (or between the CGs
+// when the points are one), and both moved on again (Contact::Resolve 0x801B1E10).
 static void pairResolve(CarPair* c, float t, const float off[3]) {
 	CarSim* a = c->a.s;
 	CarSim* b = c->b.s;
@@ -4759,10 +4597,8 @@ static void pairResolve(CarPair* c, float t, const float off[3]) {
 	recordTouch(a, pt, speedB);
 	recordTouch(b, pt, speedA);
 
-	// Contact::CollisionImpulse, both bodies live. `n` points from a to b, so
-	// the pair is closing while the relative velocity along it is positive for
-	// a and negative for b -- written here as b's velocity minus a's, against
-	// -n, exactly as the static case uses the surface normal facing the car.
+	// The impulse, both bodies movable. `n` points from a to b, so the pair is closing while
+	// a's velocity less b's along it is positive.
 	float vpa[3], vpb[3], wxr[3];
 	cross3(a->w, rA, wxr);
 	for (int k = 0; k < 3; k++) vpa[k] = a->rbVel[k] + wxr[k];
@@ -4786,11 +4622,8 @@ static void pairResolve(CarPair* c, float t, const float off[3]) {
 	// Already coming apart: no impulse, and both still move on.
 	if (vn > 0.0f && denom > 1e-6f) {
 		float j = (1.0f + RETAIL_CARCAR_BOUNCE) * vn / denom;
-		// The floor's divisor is the LARGER of the two inverse masses, not
-		// their sum: 0x801B27D4 picks max(imA, imB) into f13 and divides
-		// MinimumContactImpulseFactor by that, which is what makes the floor
-		// mean "the lighter car leaves at 0.3 m/s" whichever car it is paired
-		// with.
+		// The floor divides by the LARGER inverse mass, not their sum, so that the lighter
+		// car leaves at 0.3 m/s at least whichever car it is paired with (0x801B27D4).
 		float imMax = imaC > imbC ? imaC : imbC;
 		float jMin = RETAIL_WALL_MIN_J / imMax;
 		if (j < jMin) j = jMin;
@@ -4804,13 +4637,10 @@ static void pairResolve(CarPair* c, float t, const float off[3]) {
 		for (int k = 0; k < 3; k++)
 			J[k] = -n[k] * j - (vtl > 1e-5f ? vt[k] / vtl * jf : 0.0f);
 
-		// Collision::AddImpulse, before the impulse is applied: a crash puts
-		// either car into mode 1 and kicks it (wildCollision). Only such a
-		// collision (Collision+0x10, which nothing else sets) then has the
-		// lever arm of a car with all four wheels down lose its up component,
-		// so the hit turns that car about its up axis alone --
-		// CollisionImpulse 0x801B2A4C, after the impulse was worked out on the
-		// whole arm.
+		// A crash throws either car about before the impulse is applied (wildCollision). Only
+		// then does the lever arm of a car with all four wheels down lose its up component,
+		// so the hit turns it about its up axis alone. The impulse itself was worked out on
+		// the whole arm (0x801B2A4C).
 		float Jb[3] = { -J[0], -J[1], -J[2] };
 		hookImpulse(a, b, NULL, false, rA, J, vtl);
 		dragTotal(a, J);
@@ -4851,7 +4681,7 @@ float carsim_car_distance(const CarSim* a, const CarSim* b) {
 bool carsim_car_contact(CarSim* a, CarSim* b, float dt) {
 	if (!a || !b || a == b)
 		return false;
-	// MaybeCreateWitnesses' sweep: the two boxes seen from above meet.
+	// Quick reject: the two boxes seen from above.
 	float ba[4], bb[4];
 	tpCarBox(a, ba);
 	tpCarBox(b, bb);
@@ -4861,11 +4691,10 @@ bool carsim_car_contact(CarSim* a, CarSim* b, float dt) {
 	CarPair c;
 	c.a.s = a;
 	c.b.s = b;
-	// Backed up within each car's own move (its BeginMove), and never further
-	// than the step the caller names.
+	// Backed up within each car's own move, and never further than the caller's step.
 	c.maxBack = dt > 0.0f ? dt : 0.0f;
-	// CarCollisionBody::GetGJKPoly (0x801AFF10): the polytope's box for both
-	// when both are AI cars with their four wheels down, the polytope else.
+	// The hulls' boxes when both are AI cars with their four wheels down, else the hulls
+	// (CarCollisionBody::GetGJKPoly 0x801AFF10).
 	c.a.box = c.b.box = a->aiDriven && a->wheelsDown == CARPHYS_WHEELS &&
 		b->aiDriven && b->wheelsDown == CARPHYS_WHEELS;
 	bool touched = false;
@@ -4881,38 +4710,24 @@ bool carsim_car_contact(CarSim* a, CarSim* b, float dt) {
 	return touched;
 }
 
-// ---------------------------------------------------------------------------
-// Car against a smokeable prop (TASKS.md #318)
+// Car against a loose prop
 //
-// The crash barrels, signs, bins and bumpers smokeable.c keeps. In retail each
-// is a Smokeable, a DynamicCollisionBody of type 1, and meets the car through
-// the same Contact::CollisionImpulse (0x801B24F4) as another car does. The
-// geometry is the car-on-car pair's -- the car's plan box against the prop's
-// box seen from above, backed up to where they first touched -- and the rest
-// is retail's, with the Smokeable's half of each call:
+// The crash barrels, signs, bins and bumpers smokeable.c keeps. Retail resolves them with the
+// same contact impulse as another car. PORT: the geometry is boxes: the car's plan box against
+// the prop's seen from above, backed up to where they first touched. The prop's side:
 //
-//   MASS      GetMassInverse__9Smokeable (0x801D6264) is 0 while the prop's
-//             anchor (+0x144) is not, and its RigidBody's 1/mass after; its
-//             inverse inertia the same (GetInertiaTensorInverse, 0x801D6284).
-//   BOUNCE    Contact::GetBounciness (0x801B2D3C) takes the larger of the
-//   FRICTION  two bodies' values (only a type-0 body against a type-3 one
-//             keeps the first's), and GetFriction (0x801B2C80) the same: the
-//             car's 0.1 against the prop's 0.005 at most, and the larger of
-//             the car's 0.3 and the prop's 0.3-0.6.
-//   ANCHOR    Smokeable::ConsiderImpulse (0x801D47C8), asked first with the
-//             impulse the prop is to take. Asleep with no anchor it wakes and
-//             takes all of it. Anchored, it stays put unless the impulse or
-//             its moment about the base, the larger, reaches the anchor; then
-//             it takes the anchor's share s of it, is kicked over by -s J at
-//             its base, wakes with no anchor, and the impulse loop goes round
-//             again with the prop's mass in it.
-//   APPLY     Smokeable::ApplyImpulse (0x801D6228) acts only on an awake one:
-//             RigidBody::ApplyImpulse, the impulse clamped to 1000 and its
-//             moment to 10, into the momenta.
+//   MASS      Infinite while the prop is anchored, its RigidBody's after.
+//   BOUNCE    The larger of the two bodies' values, and the same for friction.
+//   FRICTION
+//   ANCHOR    Asleep with no anchor, a prop wakes and takes all of the impulse. Anchored, it
+//             stays put unless the impulse or its moment about the base reaches the anchor;
+//             then it takes the anchor's share, is kicked over by the reverse of that at its
+//             base, wakes with no anchor, and the impulse is worked out again with its mass
+//             (Smokeable::ConsiderImpulse 0x801D47C8).
+//   APPLY     Only an awake prop moves, with the RigidBody's usual caps.
 //
-// PORT: a barrel already against a wall (IsCarSmokeableWallContact, which
-// then keeps the car's impulse from pointing down) has no counterpart: the
-// props do not meet the walls here.
+// PORT: retail's rule for a barrel already against a wall is left out: the props do not meet
+// the walls here.
 
 // The prop's half-axes seen from above, and the centre of its box.
 static void propPlan(const CarSimProp* p, float c[3], float e[3][2], float h[3]) {
@@ -4989,7 +4804,8 @@ static void propInvInertiaWorld(const CarSimProp* p, const float* v, float* o) {
 		o[k] = p->rot[0][k] * t[0] + p->rot[1][k] * t[1] + p->rot[2][k] * t[2];
 }
 
-// Smokeable::ApplyImpulse, then ComputeAuxiliaries' velocities.
+// Applies an impulse at `r` from the CG to an awake prop and refreshes its velocities
+// (Smokeable::ApplyImpulse 0x801D6228).
 static void propImpulse(CarSimProp* p, const float* J, const float* r) {
 	if (!p->awake)
 		return;
@@ -5006,8 +4822,8 @@ static void propImpulse(CarSimProp* p, const float* J, const float* r) {
 	propInvInertiaWorld(p, p->L, p->w);
 }
 
-// Smokeable::ConsiderImpulse: the share of `J`, at `r` from the centre of
-// gravity, the prop takes this time round. Retail adds the CG, a body-space
+// Asks a prop how much of impulse `J`, at `r` from its CG, it takes this time round (0..1),
+// waking it or breaking its anchor if the hit is hard enough. Retail adds the CG, a body-space
 // vector, to the world-space arm as it is; so does this.
 static float propConsiderImpulse(CarSimProp* p, const float* J, const float* r) {
 	if (p->awake)
@@ -5071,10 +4887,9 @@ bool carsim_prop_contact(CarSim* a, CarSimProp* p, float dt) {
 		}
 	}
 
-	// FindContactTime, as for two cars: back along the closing speeds to the
-	// first axis that comes apart. Overlapping as the step began, the pair is
-	// eased apart along the shallowest axis by inverse mass, as two cars are:
-	// an anchored prop does not move at all.
+	// When they first touched: back along the closing speeds to the first axis that comes
+	// apart. A pair that overlapped as the step began is eased apart along the shallowest
+	// axis instead; an anchored prop does not move at all.
 	float tBack = 0.0f;
 	bool backed = false;
 	if (dt > 0.0f) {
@@ -5142,7 +4957,7 @@ bool carsim_prop_contact(CarSim* a, CarSimProp* p, float dt) {
 		: p->friction;
 	const float ima = a->invMass > RETAIL_WALL_INV_MASS ? RETAIL_WALL_INV_MASS : a->invMass;
 
-	// CollisionImpulse's loop: once, or twice when an anchored prop gave way.
+	// The impulse: once, or twice when an anchored prop gave way.
 	float vnHit = 0.0f;
 	for (int pass = 0; pass < 2; pass++) {
 		float vpa[3], vpb[3], wxr[3];
@@ -5181,12 +4996,9 @@ bool carsim_prop_contact(CarSim* a, CarSimProp* p, float dt) {
 		const float vtl = len3(vt);
 		float jf = jn * friction;
 		if (vtl < RETAIL_WALL_SCRAPE) jf *= vtl / RETAIL_WALL_SCRAPE;
-		// PORT (#329): no more friction than stops the slip. The plan-box
-		// contact's slip is mostly up or down the prop (its spin from the
-		// anchor's kick), and a 5 kg sign took the whole 0.5 jn of it: a
-		// 2 m/s slip turned into 17-26 m/s down, the sign slammed into the
-		// road and vaulted 10-18 m. A car's mass leaves the walls' and the
-		// cars' contacts nowhere near this, so they keep retail's term.
+		// PORT: no more friction than stops the slip. Retail's term, taken whole, turns a
+		// small slip on a 5 kg sign into tens of m/s and vaults it off the road; a car is too
+		// heavy for that to matter in the other contacts, so they keep it.
 		if (vtl > 1e-5f) {
 			float td[3], rt[3], tt[3], uta[3], utb[3] = { 0.0f, 0.0f, 0.0f };
 			for (int k = 0; k < 3; k++) td[k] = vt[k] / vtl;
@@ -5208,9 +5020,8 @@ bool carsim_prop_contact(CarSim* a, CarSimProp* p, float dt) {
 		for (int k = 0; k < 3; k++)
 			J[k] = n[k] * jn - (vtl > 1e-5f ? vt[k] / vtl * jf : 0.0f);
 		const float Ja[3] = { -J[0], -J[1], -J[2] };
-		// Collision::AddImpulse: the collision sounds play it as a
-		// stSmokableCollision, and the style points do not count it a wall
-		// (IsWallInvolved 0x801AC890 is the track's polygons only).
+		// Reported with the prop, so the sounds play it as one and the style points do not
+		// count it as a wall.
 		hookImpulse(a, NULL, p, false, rA, Ja, vtl);
 		dragTotal(a, Ja);
 		propImpulse(p, J, rB);
@@ -5251,10 +5062,8 @@ float carsim_tyre_grip(const CarSim* s) {
 	return (mu > 0.0f ? mu : 1.0f) * (s->controlMode == 0 ? NFS_ADJUST : 1.0f);
 }
 
-// CalculateMaxDeceleration (0x80017F9C): the car's own weight and half its
-// speed's worth of the front and rear downforce factors (+0x264, +0x268), on
-// the mean of the two tyres' static mu, over the mass. The speed is taken
-// unsigned.
+// The car's weight and half its speed's worth of downforce, on the mean of the two axles'
+// static grip, over the mass (CalculateMaxDeceleration 0x80017F9C).
 float carsim_max_decel(const CarSim* s, float speed) {
 	const float m = cf(s, CPI_MASS);
 	if (m <= 0.0f) return 0.0f;
@@ -5264,23 +5073,18 @@ float carsim_max_decel(const CarSim* s, float speed) {
 	return -(load * mu / m);
 }
 
-// Car::AverageAir's pull toward the ground (0x80223478): the car's speed
-// (Car +0x440) x 0.3 (0x8033A790) of the front and rear downforce factors
-// (+0x264, +0x268), over the mass, in m/s^2. Gravity is the caller's.
+// Speed x 0.3 of the front and rear downforce factors, over the mass (Car::AverageAir
+// 0x80223478). Gravity is the caller's to add.
 float carsim_air_downforce(const CarSim* s) {
 	const float m = cf(s, CPI_MASS);
 	if (m <= 0.0f) return 0.0f;
 	return s->speedAbs * 0.3f * (cf(s, CPI_AERO + 4) + cf(s, CPI_AERO + 8)) / m;
 }
 
-// MakeAccelerationTable (0x801C940C): up through the gears from rest in
-// 3 mph steps (0x80332CAC), each step's acceleration the engine's torque at
-// the step's revs through the ratio, over the wheel's radius and the mass --
-// no drag, no grip. The radius and final drive are the front's and rear's,
-// mixed by the drive split. A shift takes the next gear's ratio with the
-// revs the last gear reached (retail's order), the last step is set to 0,
-// and the steps are resampled onto the 64-sample table RidePhysicsInfo
-// keeps at +0x550 (count set in its constructor, 0x801C7DC4).
+// Runs up through the gears from rest in 3 mph steps, each step's acceleration being the
+// engine's torque through the ratio over wheel radius and mass (no drag, no grip), then
+// resamples the steps onto the output. A shift takes the next gear's ratio with the revs the
+// last gear reached: retail's order, kept (MakeAccelerationTable 0x801C940C).
 float carsim_accel_table(const CarSim* s, float out[CARSIM_ACCEL_N]) {
 	enum { STEPS = 92 };
 	const float step = 1.34108f, sp = cf(s, CPI_DTI + DTI_SPLIT);
@@ -5319,9 +5123,8 @@ bool carsim_front_wheel_down(const CarSim* s) {
 	return s->wheel[0].onGround || s->wheel[1].onGround;
 }
 
-// TerrainTypeInfoTable (0x8036FE2C, records of 0x98) +0x78 / +0x7C: the
-// summed penalty impulse at which a terrain starts to bottom out and where
-// it is at its loudest. SPEED2.EXE's table (file 0x400F58) is the same.
+// Per terrain, the summed penalty impulse at which the car starts to bottom out and where it
+// is loudest (TerrainTypeInfoTable 0x8036FE2C +0x78 / +0x7C, the same in SPEED2.EXE).
 static const float kBottomOutRange[29][2] = {
 	{ 50.0f, 100.0f },                                                     // 0 NONE
 	{ 1.0f, 2.0f }, { 1.0f, 2.0f }, { 1.0f, 2.0f }, { 1.0f, 2.0f },        // 1 ROAD, 2 ROAD_WET, 4 ROAD_SMOKE_1
@@ -5349,15 +5152,12 @@ float carsim_bottom_out(const CarSim* s, int terrain) {
 }
 
 bool carsim_backfire(CarSim* s, float level) {
-	// CarState +0x404 and +0x418 as UpdateCar leaves them: the box's gear, and
-	// its clutch in state 3 (PhysicsMover 0x801C1EBC). The MellowMover's
-	// (0x801BBA0C) is always engaged.
+	// The box's gear, and whether its clutch is engaged; the MellowMover's always is.
 	const int gear = s->dtGear;
 	const int engaged = s->mellow ? 1 : s->clutchState == 3;
 	bool fire = false;
-	// ChangeGear. The PhysicsMover (movement mode 1) fires on any change, and
-	// past first only on the clutch's bite; the MellowMover on a change at
-	// least half a second after the one before.
+	// Gear changes. The full mover fires on any change, and past first only on the clutch's
+	// bite; the MellowMover on a change at least half a second after the one before.
 	if (gear != s->bfGear) {
 		s->bfGear = gear;
 		fire = !s->mellow || s->clock - s->bfAt > 0.5f;
@@ -5366,8 +5166,8 @@ bool carsim_backfire(CarSim* s, float level) {
 	if (!s->mellow && gear > GEAR_FIRST) fire = !s->bfEngaged && engaged;
 	s->bfEngaged = engaged;
 	if (level < 2.0f) return false;
-	// TriggerCarTerrainEffects: the revs (CarState +0x410) against the span
-	// from EngineInfo's idle (+0x1F0) to its limiter (+0x1F8).
+	// A rev in neutral: falling under half the idle-to-limiter span arms it, climbing past
+	// three quarters fires it.
 	if (gear == GEAR_N) {
 		const float span = cf(s, CPI_EI + EI_LIMITER) - cf(s, CPI_EI + EI_IDLE);
 		if (!s->bfArmed) {
@@ -5380,8 +5180,7 @@ bool carsim_backfire(CarSim* s, float level) {
 	return fire;
 }
 
-// CarState::IsDriveWheel (0x801AB500): DriveTrainInfo's split under 0.2 is
-// the front pair, over 0.8 the rear, and between the two all four.
+// By the drive split: under 0.2 the front pair, over 0.8 the rear, between the two all four.
 bool carsim_is_drive_wheel(const CarSim* s, int i) {
 	float split = cf(s, CPI_DTI + DTI_SPLIT);
 	if (split < 0.2f) return i == 0 || i == 1;
@@ -5389,9 +5188,7 @@ bool carsim_is_drive_wheel(const CarSim* s, int i) {
 	return i == 2 || i == 3;
 }
 
-// The nearest two points of the plan rectangles can be told apart by
-// checking each corner of one against each edge of the other: for two convex
-// shapes that do not overlap, one of those pairs is the closest.
+// Squared distance from point `p` to the segment a-b, seen from above.
 static float segPointDist2(const float p[2], const float a[2], const float b[2]) {
 	float ab[2] = { b[0] - a[0], b[1] - a[1] }, ap[2] = { p[0] - a[0], p[1] - a[1] };
 	float l = ab[0] * ab[0] + ab[1] * ab[1];
@@ -5402,6 +5199,7 @@ static float segPointDist2(const float p[2], const float a[2], const float b[2])
 	return dx * dx + dy * dy;
 }
 
+// The four corners of a plan rectangle, in order round it.
 static void planCorners(const float c[2], const float ax[2][2], const float h[2], float out[4][2]) {
 	static const float sg[4][2] = { { 1, 1 }, { 1, -1 }, { -1, -1 }, { -1, 1 } };
 	for (int k = 0; k < 4; k++)
@@ -5409,6 +5207,8 @@ static void planCorners(const float c[2], const float ax[2][2], const float h[2]
 			out[k][j] = c[j] + ax[0][j] * h[0] * sg[k][0] + ax[1][j] * h[1] * sg[k][1];
 }
 
+// Checks each corner of one rectangle against each edge of the other: for two convex shapes
+// that do not overlap, one of those pairs is the closest.
 float carsim_plan_gap(const CarSim* a, const CarSim* b) {
 	float ca[2], cb[2], axa[2][2], axb[2][2], ha[2], hb[2], n[2], depth;
 	carPlanBox(a, ca, axa, ha);
@@ -5460,7 +5260,7 @@ void carsim_set_rolling(CarSim* s, float speed) {
 		return;
 	for (int k = 0; k < 3; k++) s->P[k] = s->mass * speed * s->rot[0][k];
 	rbVelocities(s);
-	// ResetCore: each wheel's spin is the reset speed over its own radius.
+	// Each wheel's spin is the speed over its own radius.
 	for (int i = 0; i < CARPHYS_WHEELS; i++) {
 		CarSimWheel* wh = &s->wheel[i];
 		wh->w = wh->radius > 0.0f ? speed / wh->radius : 0.0f;
@@ -5471,8 +5271,7 @@ void carsim_set_rolling(CarSim* s, float speed) {
 	publish(s);
 }
 
-// A debug launch (main.c's DbgJumpKick, #504, a test aid): the car rolling
-// at `speed` as carsim_set_rolling sends it, `up` m/s straight up on top.
+// For the DbgJumpKick test: sets the car rolling at `speed` and adds `up` m/s straight up.
 void carsim_dbg_launch(CarSim* s, float speed, float up) {
 	carsim_set_rolling(s, speed);
 	s->P[2] += s->mass * up;
@@ -5484,22 +5283,18 @@ void carsim_traffic_pose(CarSim* s, const CarSimWorld* w, float x, float y, floa
 		float heading, float speed, float dt) {
 	const float old[3] = { s->rbPos[0], s->rbPos[1], s->rbPos[2] };
 	const float oldYaw = s->yaw;
-	// Put down, not moved: no track polygons kept from before. Still a body
-	// that moved over the step (BeginMove), which a hit by another car backs
-	// up through (carsim_car_contact).
+	// Placed, not moved, so no track polygons are kept from before. It still counts as a move
+	// over the step, which a hit by another car backs up through (carsim_car_contact).
 	s->tpN = -1;
 	s->witN = 0;
 	s->aiDriven = true;
 	s->posed = true;
 	beginMove(s, dt);
 
-	// FindFlatOnTrackPosition (0x8022073C): the four wheels' WheelInfo
-	// positions turned to `heading` about the CG's point, each dropped onto
-	// the ground under it. With all four found the car takes the plane they
-	// make -- the two sides' front-to-back vectors summed for its nose, the
-	// two axles' left-to-right for its left -- and its CG stands hRest over
-	// their mean height along that plane's normal; with any missing it stays
-	// level at the height it had.
+	// Lay the car on the ground: its four wheel positions are turned to `heading` and dropped
+	// onto the surface. With all four found the car takes the plane they make, its CG hRest
+	// over their mean height; with any missing it stays level
+	// (Car::FindFlatOnTrackPosition 0x8022073C).
 	const float c = cosf(heading), sn = sinf(heading);
 	float xy[CARPHYS_WHEELS * 2];
 	for (int i = 0; i < CARPHYS_WHEELS; i++) {
@@ -5511,16 +5306,14 @@ void carsim_traffic_pose(CarSim* s, const CarSimWorld* w, float x, float y, floa
 	bool hit[CARPHYS_WHEELS] = { false, false, false, false };
 	bool all = false;
 	if (w && w->groundProbe) {
-		// PORT: retail's TopologyCoordinate keeps the surface the wheel was
-		// on; the port's probe takes the highest one under a ceiling, put
-		// as carsim_place puts it, 1.5 m over the road the car is on.
+		// PORT: retail follows the surface each wheel was on; the probe here takes the
+		// highest one under a ceiling 1.5 m over the road the car is on.
 		all = w->groundProbe(w->ctx, xy, CARPHYS_WHEELS, roadZ + 1.5f, z, hit, nn,
 			NULL) == CARPHYS_WHEELS;
 		for (int i = 0; i < CARPHYS_WHEELS && all; i++) all = hit[i];
 	}
-	// PORT: with a wheel off the loaded world retail keeps the height the
-	// car had; the port's world is only paged in round the player, so a car
-	// out of it would hold one height over every hill. It takes the road's.
+	// PORT: with a wheel off the loaded world retail keeps the car's height. The world here is
+	// only loaded round the player, so the car takes the route's road height instead.
 	float rz = roadZ + s->hRest;
 	if (all) {
 		float wp[CARPHYS_WHEELS][3];
@@ -5564,8 +5357,7 @@ void carsim_traffic_pose(CarSim* s, const CarSimWorld* w, float x, float y, floa
 	s->rbPos[1] = y;
 	s->rbPos[2] = rz;
 
-	// The velocity is the step's own displacement, at the mover's speed;
-	// none below 1e-5 m/s (0x80317D08).
+	// The velocity is the step's own displacement, at the mover's speed.
 	float v[3] = { s->rbPos[0] - old[0], s->rbPos[1] - old[1], s->rbPos[2] - old[2] };
 	const float vl = len3(v);
 	if (fabsf(speed) <= 1e-5f || vl < 1e-6f) {
@@ -5577,7 +5369,7 @@ void carsim_traffic_pose(CarSim* s, const CarSimWorld* w, float x, float y, floa
 		s->P[k] = s->mass * v[k];
 		s->F[k] = s->T[k] = 0.0f;
 	}
-	// +0x110, the yaw rate: the s16 heading's change over the step.
+	// The yaw rate: the heading's change over the step, as a wrapping 16-bit angle.
 	const s16 dh = (s16)((s16)(int)(heading * 10430.378f) - (s16)(int)(oldYaw * 10430.378f));
 	const float wz = dt > 0.0f ? (float)dh * (6.2831855f / 65536.0f) / dt : 0.0f;
 	const float wv[3] = { 0.0f, 0.0f, wz };
@@ -5588,8 +5380,7 @@ void carsim_traffic_pose(CarSim* s, const CarSimWorld* w, float x, float y, floa
 	toWorld(s->rot, wc, s->L);
 	rbVelocities(s);
 
-	// Each wheel turning at the speed over its radius, on the ground, on
-	// ROAD (SetWheelTouchingGround / SetWheelTerrain 1).
+	// Each wheel turning at the speed over its radius, on the ground, on ROAD (1).
 	for (int i = 0; i < CARPHYS_WHEELS; i++) {
 		CarSimWheel* wh = &s->wheel[i];
 		wh->w = wh->radius > 0.0f ? speed / wh->radius : 0.0f;

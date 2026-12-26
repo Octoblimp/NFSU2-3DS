@@ -1,21 +1,19 @@
-"""Rebuild 3DS Files/data/helvetica.bcfnt, the UI font (TASKS.md #425), from the
-user's Helvetica 67 Condensed Medium Oblique .ttf in the repo root.
+"""Rebuild 3DS Files/data/helvetica.bcfnt, the UI font, from the Helvetica 67
+Condensed Medium Oblique .ttf in the repo root.
 
 The .ttf stores its descender as +176 in both hhea and OS/2 (typo), where the
-OpenType spec wants it negative. mkbcfnt then takes ascender - descender =
-714 - 176 as the line height and writes a line feed of 20 px instead of 33,
-and every point-size text size in the port (g_fontUnitPx, the HUD, the bank
-strip, the chyron, the title screen) came out 1.7x too big. This fixes the
-sign in a temporary copy before converting; nothing else in the font changes.
+OpenType spec wants it negative. mkbcfnt would then write a line feed of 20 px
+instead of 33, and every point-size text size in the port (g_fontUnitPx) would
+come out 1.7x too big. The sign is fixed in a temporary copy before converting;
+nothing else in the font changes.
 
-Then (#529) the glyph sheet is laid out again, one line of glyphs to a
-1024x64 sheet and a 58 px cell stride, by relayout(). mkbcfnt packs the
-cells 1 px apart, and the port mipmaps the sheet (fontmip.c, levels 0..3):
-at the small sizes text is drawn at, a glyph's quad then picked up the
-glyph above it in the sheet as faint lines over its top (worst under '['),
-and the one beside it at its edges. The glyph indices, widths and CMAP stay
-as they are; only TGLP's cell width, row count, line count, sheet height,
-sheet size and sheet count change, which citro2d reads as it always does.
+Then relayout() spreads the glyph sheet out: one line of glyphs to a 1024x64
+sheet, cells 58 px apart. mkbcfnt packs the cells 1 px apart, and the port
+mipmaps the sheet (fontmip.c, levels 0..3), so at small text sizes a glyph
+would pick up its neighbours as faint lines along its edges. The glyph indices,
+widths and CMAP stay as they are; only TGLP's cell width, row count, line
+count, sheet height, sheet size and sheet count change, which citro2d reads as
+it always does.
 
 Usage (from the repo root, PowerShell):  python tools/make_ui_font.py
 """
@@ -33,16 +31,15 @@ OUT = os.path.join(ROOT, "3DS Files", "data", "helvetica.bcfnt")
 MKBCFNT = next((p for p in (
     os.path.join(os.environ.get("DEVKITPRO", ""), "tools", "bin", "mkbcfnt.exe"),
     r"C:\devkitPro\tools\bin\mkbcfnt.exe") if os.path.isfile(p)), "mkbcfnt")
-SIZE = "28"  # a 41x44 cell, the size conduit.bcfnt's was
+SIZE = "28"  # gives a 41x44 px cell
 
-# The Helvetica .ttf is Latin only, so a Russian English.bin (the localised
-# PC releases replace that file) drew every letter as '?'. Its Cyrillic comes
-# from Liberation Sans Italic (SIL Open Font License 1.1), the copy every
-# devkitPro install has in its custom-font example: only U+0400..U+045F and
+# The Helvetica .ttf is Latin only, but the Russian PC release's English.bin
+# needs Cyrillic. That comes from Liberation Sans Italic (SIL Open Font License
+# 1.1), the copy in devkitPro's custom-font example: only U+0400..U+045F and
 # '№', narrowed and scaled to Helvetica 67's cap height and capital widths
 # (measured on the Latin capitals both fonts share), with Helvetica's own
-# ascent and descent so the cell and line feed stay as they were. mkbcfnt
-# takes the second font only for codepoints the first lacks.
+# ascent and descent so the cell and line feed stay as they are. mkbcfnt takes
+# the second font only for codepoints the first lacks.
 CYR_TTF = next((p for p in (
     os.path.join(os.environ.get("DEVKITPRO", ""), "examples", "3ds", "graphics", "printing",
                  "custom-font", "gfx", "liberationitalic.ttf"),
@@ -53,6 +50,7 @@ MATCH = "ABCEHKMOPTX"   # Latin capitals drawn the same as Cyrillic ones
 
 
 def _cap_and_width(font):
+    """(height of H, mean advance of the MATCH capitals), both in ems."""
     gs, cm, upm = font.getGlyphSet(), font.getBestCmap(), font["head"].unitsPerEm
     from fontTools.pens.boundsPen import BoundsPen
     pen = BoundsPen(gs)
@@ -168,6 +166,7 @@ SHEET_H = 64      # one line of 45 px cells, 19 blank rows under it
 
 
 def _morton(x, y):
+    """Index of texel (x, y) within an 8x8 tile, in the PICA200's order."""
     m = 0
     for i in range(3):
         m |= ((x >> i) & 1) << (2 * i) | ((y >> i) & 1) << (2 * i + 1)
@@ -175,7 +174,7 @@ def _morton(x, y):
 
 
 def relayout(path):
-    """One line of glyphs to a sheet, cells STRIDE_X apart (#529).
+    """One line of glyphs to a sheet, cells STRIDE_X apart, in place.
 
     citro2d places glyph k of a sheet at x = (k % nRows) * (cellWidth + 1) + 1,
     y = (k // nRows) * (cellHeight + 1) + 1 and draws it cellHeight tall, so
@@ -186,8 +185,8 @@ def relayout(path):
     import struct
     b = bytearray(open(path, "rb").read())
     finf = struct.unpack_from("<H", b, 6)[0]
-    # FINF's default width (left, glyph width, char width), which this
-    # mkbcfnt leaves uninitialised; the font shipped through #528 had zeros.
+    # FINF's default width (left, glyph width, char width), which mkbcfnt
+    # leaves uninitialised.
     b[finf + 0xC:finf + 0xF] = bytes(3)
     tglp, cwdh, cmap = struct.unpack_from("<III", b, finf + 0x10)
     cw, ch = b[tglp], b[tglp + 1]
@@ -230,6 +229,8 @@ def relayout(path):
         p = nxt
     nsh = last // per + 1
     out = out[:nsh * nsize]
+    # Everything after the sheets moves by delta: fix the CWDH and CMAP chains
+    # and FINF's pointers to them.
     delta = len(out) - (end - data)
 
     def fix(off):

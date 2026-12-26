@@ -4,25 +4,25 @@
 
 #include "race.h"
 
-// Retail's AI roads: TrackRouteManager's TrackRoutes (TASKS.md #272).
+// The roads the AI drives: retail's TrackRoutes, and the lines, lanes and forks
+// the port builds from them.
 //
-// A racer in Speed.elf does not drive the race's TrackPath spline. The spline
-// is what the race measures progress along, and in places it runs where no car
-// can -- on Bayview route 4164 it cuts down the walled median between the two
-// carriageways from about 360 m to 405 m. What an AICarController drives is a
-// TrackRoute: a chain of TrackRoutePoints down the middle of a real road, each
-// carrying the road's two half-widths and an offset per driving line, loaded
-// per race from
+// A racer does not drive the race's TrackPath spline. The spline is what the
+// race measures progress along, and in places it runs where no car can, such
+// as down a walled median. What an AICarController drives is a TrackRoute: a
+// chain of TrackRoutePoints down the middle of a real road, each with the
+// road's two half-widths and an offset per driving line. They are loaded per
+// race from
 //
 //     TRACKS/ROUTESL4RA/Routes<track><F|B>.bin
 //
-// (the format string at 0x8032E3B4, built at 0x80196230: "F", or "B" when
-// TheRaceParameters+0x04 says the race runs reversed).
+// (Speed.elf 0x80196230: "F", or "B" when TheRaceParameters+0x04 says the race
+// runs reversed).
 //
 // The file is the flat {u32 type, u32 size} chunk list LoaderTrackRoutes
 // (0x801FF230) walks; chunk 0x34121 holds the routes back to back, each 0x8C
-// of header (s16 point count at +0x34) then that many 0x38-byte points. What
-// this reads of a point, with where each was read from:
+// of header (s16 point count at +0x34) then that many 0x38-byte points. The
+// main fields of a point:
 //
 //   +0x00 float x, +0x04 float y
 //   +0x0C u32 bits, GetBits (0x80302508): bit 11 posted for racers forward
@@ -40,38 +40,34 @@
 //         GetRacingLineNumberForCar (0x800189FC) answers 0 for every racer.
 //
 // PORT: retail's AI keeps a current route and point, walks FuturePoints along
-// it, and picks the next route at each signpost by its relevance to the track
-// path (DetermineRelevanceOfRoutesToTrackPath 0x801FE998). None of that
-// machinery is here. Instead the posted routes are matched to the race route
-// once, at race start: every AILINE_STEP metres along the race route the
-// posted route segment that road belongs to is found the way
-// FindClosestTrackRoute finds one (inside the road's half-widths if any is,
-// else the nearest), preferring one that runs the race's way, and its racing
-// line, centre line, edges and height are stored across the race route. The
-// AI then steers at that line instead of at the spline itself, and a reset
-// puts the car on the route point at the route's own height, which is what
-// ResetToRoutePoint does.
+// it, and picks the next route at each signpost. Here the posted routes are
+// matched to the race route once, at race start: for samples a couple of metres
+// apart along it, the road each belongs to is chosen by FindClosestTrackRoute's
+// tests, preferring one that runs the race's way, and that road's racing line,
+// centre, edges and height are stored across the race route. That table is the
+// AiLine. The AI steers at it, and a reset puts a car on its route point at the
+// route's own height, as ResetToRoutePoint does. (futurepoints.c has the
+// FuturePoint walk itself.)
 
-typedef struct TrackRouteSet TrackRouteSet;
-typedef struct AiLine AiLine;
+typedef struct TrackRouteSet TrackRouteSet;   // one Routes file, loaded
+typedef struct AiLine AiLine;                 // the racing line for one race
 
 // Reads a Routes file. NULL when it is absent or holds no routes; `log` may be
 // NULL.
 TrackRouteSet* trackroute_open(const char* path, void (*log)(const char* msg));
 void trackroute_close(TrackRouteSet* s);
 
-// ------------------------------------------ the player's reset (TASKS.md #279)
+// ------------------------------------------------------- the player's reset
 //
-// GetNearestRoutePoint (Speed.elf 0x80016F00): over every TrackRoute the
-// manager holds, TrackRoute::FindClosestPoint (0x801F86A8) picks the route's
-// nearest point under the best found so far, and GetNearestRoutePoint keeps it
-// if it passes the tests the flags ask for. Player::HandleReset (0x80219D38)
-// asks with 0x1420 when the route point the car was on is behind a wall.
+// Finds the route point to put a car back on [GetNearestRoutePoint, Speed.elf
+// 0x80016F00]: each route offers its nearest point under the best so far
+// (TrackRoute::FindClosestPoint, 0x801F86A8), and it is kept if it passes the
+// tests the flags ask for. Player::HandleReset (0x80219D38) asks with 0x1420
+// when the route point the car was on is behind a wall.
 //
-// The manager holds whichever file the mode loaded -- the race's
-// Routes<track><F|B>.bin, or RoutesFreeRoam.bin in free roam -- so the search
-// runs over either: a TrackRouteSet (trackroute_source) or the GPS's copy of
-// the free-roam file (gps_route_source).
+// Retail searches whichever file the mode loaded, so this works on either: a
+// race's TrackRouteSet (trackroute_source) or the GPS's copy of
+// RoutesFreeRoam.bin (gps_route_source).
 
 // One TrackRoutePoint as the search reads it.
 typedef struct {
@@ -82,9 +78,10 @@ typedef struct {
 	float raceDist;   // +0x08, metres along the race (0 in RoutesFreeRoam)
 	bool  posted;     // GetPostedForPlayersForward (0x80312BC0), bit 27
 	u8    speed;      // +0x2C, driving line 0's speed, m/s: Player::
-	                  // UpdateGameState's speed-ratio sample (TASKS.md #255)
+	                  // UpdateGameState's speed-ratio sample
 } TrackRoutePt;
 
+// Where the search reads its routes from.
 typedef struct {
 	const void* ctx;
 	int nRoutes;
@@ -104,6 +101,7 @@ typedef struct {
 #define TRN_WALLS     0x1000 // within 90 m: no wall between, none within 1.5 m
 #define TRN_LEVEL     0x2000 // within 4 m of the car's height
 
+// What to look for: the car, and which tests a point has to pass.
 typedef struct {
 	float pos[3];     // Car +0x58
 	int   flags;      // TRN_*
@@ -118,6 +116,7 @@ typedef struct {
 	void* ctx;
 } TrackRouteQuery;
 
+// The point it picked.
 typedef struct {
 	int route, point;  // the source's indices
 	u32 routeBits;     // the route's +0x70
@@ -131,9 +130,10 @@ bool trackroute_nearest(const TrackRouteSource* src, const TrackRouteQuery* q,
 // The set as a source; no routes when `s` is NULL.
 TrackRouteSource trackroute_source(const TrackRouteSet* s);
 
-// The solid walls near a point, for ailine_build's last pass (TASKS.md #280):
-// the same TopologyTree walls a car collides with, as XY segments, whose height
-// band overlaps [zLo, zHi]. Returns how many it wrote to `out`.
+// The race's collision, as ailine_build asks about it: the same TopologyTree
+// walls a car collides with, as XY segments. `near` writes the solid walls
+// within `radius` of a point whose height band overlaps [zLo, zHi], at most
+// `max`, and returns how many.
 typedef struct {
 	float x0, y0, x1, y1;
 } AiLineWall;
@@ -146,23 +146,22 @@ typedef struct {
 	bool (*ground)(void* ctx, float x, float y, float zMax, float* outZ);
 } AiLineWalls;
 
-// The posted routes matched along `route`. `startZ` is the height of the grid,
-// which picks the right deck where roads cross at the start. `gridXY` holds
-// `nGrid` (x, y) pairs, where the player and the field start: where they are
-// on a road the line's own cannot be reached from, the line follows theirs
-// until it rejoins (AILINE_GRID_*); NULL for none. `walls`, when not NULL, is
-// the race's collision: wherever the matched line would put a car into a wall
-// it is moved clear, and the move is ramped in ahead of the wall rather than
-// made at it. NULL when nothing on the race route matches a posted road.
+// Builds the line for one race along `route`; NULL when nothing on it matches a
+// posted road.
+//   startZ   the grid's height, which picks the right deck where roads cross
+//   gridXY   `nGrid` (x, y) pairs, where the player and the field start. Where
+//            they are on a road the line's own cannot be reached from, the line
+//            follows theirs until it rejoins. NULL for none.
+//   walls    the race's collision; the line is moved clear of walls, ramped in
+//            ahead of them. NULL to skip that.
 AiLine* ailine_build(const TrackRouteSet* s, const RaceRoute* route, float startZ,
 	const float* gridXY, int nGrid, const AiLineWalls* walls, void (*log)(const char* msg));
 void ailine_free(AiLine* t);
 
-// Where the race goes from one TrackRoute onto another (TASKS.md #549): the
-// last route point matched on one route and the first on the next, as a
-// FuturePoint stands on them (forwards: the point a segment starts at;
-// backwards, up the route: the one it ends at). `route` is an index into the
-// set's routes, `point` within it.
+// Where the race goes from one TrackRoute onto another: the last route point
+// matched on one route and the first on the next, as a FuturePoint stands on
+// them (forwards: the point a segment starts at; backwards, up the route: the
+// one it ends at). `route` is an index into the set's routes, `point` within it.
 typedef struct {
 	int fromRoute, fromPoint;
 	bool fromFwd;
@@ -177,8 +176,8 @@ int ailine_hops(const AiLine* t, const TrackRouteSet* s, TrackRouteHop* out, int
 	u8* onRace);
 
 // How far the line at `dist` runs from the driving line of the route it is
-// matched to (metres), 1e9 where it matches none: where it is far, the race
-// leaves the routes and a FuturePoints walk cannot follow it (#549).
+// matched to (metres), 1e9 where it matches none. Where that is large the race
+// leaves the routes and a FuturePoints walk cannot follow it.
 float ailine_route_off(const AiLine* t, const TrackRouteSet* s, float dist);
 // The route (index into the set) the line at `dist` is matched to, -1 for none.
 int ailine_route_at(const AiLine* t, const TrackRouteSet* s, float dist);
@@ -201,11 +200,10 @@ typedef struct {
 // `dist` wraps on a looped route and clamps on a sprint. False when `t` is NULL.
 bool ailine_at(const AiLine* t, float dist, AiLineSample* out);
 
-// The line as a car drives it (TASKS.md #280). A car finds itself on the line,
-// not on the race route: the race route's TrackPathCoordinate may stand on a
-// branch path running down the other carriageway, and a lateral measured from
-// that while the steer point is on the line had a car pull one way and steer
-// the other, along a median wall, for half a kilometre.
+// The line as a car drives it. A car has to find itself on the line, not on the
+// race route: the race route's TrackPathCoordinate may stand on a branch down
+// the other carriageway, and a lateral measured from that would pull the car
+// one way while the steer point pulls it the other.
 //
 // The world point `lateral` metres right of the line at `dist`, and the line's
 // own heading there. False when `t` is NULL.
@@ -219,11 +217,10 @@ bool ailine_pose(const AiLine* t, float dist, float lateral, float outPos[2],
 float ailine_track(const AiLine* t, float dist, float back, float ahead,
 	const float pos[2], float* outLateral, float outDir[2]);
 
-// The line's own length (TASKS.md #280). A distance is the race route's, and
-// where the line leaves the race route's road a metre of it is not a metre of
-// the line: 4002F's grid road turns across the route, 40 m of road in 8 m of
-// the route's. Anything retail measures along its own route -- a car's
-// look-ahead, the speed profile's corners and braking -- is measured in these.
+// The line's own length. A `dist` is always the race route's, and where the line
+// leaves that route's road a metre of one is not a metre of the other. Anything
+// retail measures along its own route (a car's look-ahead, the speed profile's
+// corners and braking) has to be measured with these.
 // ailine_arc: the line's world metres from its start to `dist`, a loop's laps
 // counting on and a sprint running straight on past either end.
 // ailine_along: the distance `metres` of the line on from `dist` (back for a
@@ -231,10 +228,10 @@ float ailine_track(const AiLine* t, float dist, float back, float ahead,
 float ailine_arc(const AiLine* t, float dist);
 float ailine_along(const AiLine* t, float dist, float metres);
 
-// A wall the race route goes through with no way round it (TASKS.md #280):
-// how far along the route, and the road's height just before and just after.
-// Walls a few metres apart are one crossing, from the first to the last
-// (`dist` to `end`), the heights before the first and after the last.
+// A wall the line goes through with no way round it: how far along the route,
+// and the road's height just before and just after. Walls a few metres apart
+// are one crossing, from the first to the last (`dist` to `end`), the heights
+// before the first and after the last.
 typedef struct {
 	float dist, end, zBefore, zAfter;
 } AiLineCrossing;
@@ -244,22 +241,19 @@ typedef struct {
 // not. False for none, or when `t` is NULL.
 bool ailine_face_ahead(const AiLine* t, float from, float within, AiLineCrossing* out);
 
-// The traffic lanes along the line (TASKS.md #268 D, a drag). Retail's drag
-// racers keep to the TrackRoutePoints' traffic lanes -- lines 2..5 the way a
-// route runs, 6..9 against it -- and move between them a lane at a time
-// (GetNearestTrafficLane 0x80018650, DragController, AIActionDriveTrafficLane).
-// Each sample of the line takes every lane off a road posted for racers the
-// race's way, as metres to the right of the line: the lateral ailine_pose
-// takes. Lanes are numbered 2..5 whichever way the road is driven, as retail's
-// GetNearestTrafficLane returns them. The table keeps `line`, which must
-// outlive it. NULL where no sample of the line is on a road with lanes.
+// The traffic lanes along the line, which a drag's racers drive. Retail's keep
+// to the TrackRoutePoints' traffic lanes (lines 2..5 the way a route runs, 6..9
+// against it) and move between them a lane at a time (GetNearestTrafficLane
+// 0x80018650, DragController, AIActionDriveTrafficLane). Lanes are numbered 2..5
+// whichever way the road is driven, as retail returns them. Each is held as
+// metres to the right of the line, the lateral ailine_pose takes, and only
+// roads posted for racers the race's way count. The table keeps `line`, which
+// must outlive it. NULL where no sample of the line is on a road with lanes.
 //
 // PORT: retail reads the lanes of the route a car is on, and a car moves from
-// route to route as each ends. Here each lane keeps to the road it is on,
-// along the line, until another that has it runs further -- so where a race
-// splits, each lane follows its own road: 4201F's lanes 2-3 take one road
-// past the post at 1265 m and 4-5 another, up to 24 m apart across and 9 m in
-// height, until both join r7 at 1839 m.
+// route to route as each ends. Here each lane keeps to the road it is on until
+// another that has it runs further, so where a race splits, each lane follows
+// its own road, which may be well apart from the others in width and height.
 #define TRACK_LANE_FIRST 2
 #define TRACK_LANE_LAST  5
 typedef struct TrackLanes TrackLanes;
@@ -279,23 +273,18 @@ bool trackroute_lane_at(const TrackLanes* t, int lane, float dist, float* outLat
 // (`cap` where it runs to a sprint's end); 0 where it is not there at `dist`.
 float trackroute_lane_run(const TrackLanes* t, int lane, float dist, float cap);
 
-// The race's forks (TASKS.md #409): where a racer may leave the line for a
-// branch road and rejoin it. A Signpost (chunk 0x34122) stands where one route
-// meets another; AIGoalWinRoadRace asks MustTakeSignpost -- IsAlways(0), no
-// sign in a shipped race -- and then WantToTakeSignpost, AIGoal::
-// DecideSignpostAsRacer (0x8000A914). For a sign of racer type 4 that is not
-// a drag's it takes the new route when bRandom(1) < 0.5 (DAT_8031601C), or
-// 0.333 (DAT_80316020) with the sign's bit 27, once the track allows it:
-// TrackInfo +0xE4 -1, after Race::GracePeriodIsActive; otherwise after that
-// many seconds of the race. The 60 race files carry 892 such signs, onto
-// racer-posted branches 100-200 m long 4-60 m off the course.
+// The race's forks: where a racer may leave the line for a branch road and
+// rejoin it later. A Signpost (chunk 0x34122) stands where one route meets
+// another. At a sign of racer type 4, except in a drag, AIGoal::
+// DecideSignpostAsRacer (0x8000A914) takes the new route with a chance of 0.5
+// (DAT_8031601C), or 0.333 (DAT_80316020) with the sign's bit 27, once the track
+// allows it (TrackRec::forkAfterSec).
 //
-// PORT: retail's racer leaves its route at the sign and follows the new one
-// to its end. The port's racers drive the line (ailine_build), so each sign
-// the race's way round is a fork: the branch's racing line, as metres right
-// of the line across the samples it runs beside, blended in and out over a
-// few samples either side. A branch the line already follows is no fork.
-// Built on `line`, which must outlive the table; NULL for none.
+// PORT: the port's racers drive the line, not routes, so each sign facing the
+// race's way becomes a fork: the branch's racing line as metres right of the
+// line across the samples it runs beside, blended in and out at either end. A
+// branch the line already follows is no fork. Built on `line`, which must
+// outlive the table; NULL for none.
 typedef struct TrackForks TrackForks;
 TrackForks* trackroute_forks(const TrackRouteSet* s, const AiLine* line,
 	void (*log)(const char* msg));

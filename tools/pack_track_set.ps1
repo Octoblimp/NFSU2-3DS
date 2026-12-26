@@ -35,6 +35,7 @@ $pc = if ($PcRoot) { $PcRoot } else { Join-Path $root "PC Files" }
 $out = Join-Path $GameDir "TRACKS\$Track"
 Set-Location $root
 $t0 = Get-Date
+# The world itself, then its street lights, event triggers, smokeables and flares.
 python tools/pack_world.py "$pc" --out "$out" --track $Track --topology
 if ($LASTEXITCODE -ne 0) { throw "pack_world.py failed on $Track" }
 python tools/lightdb_pack.py "$pc" "$GameDir" --track $Track

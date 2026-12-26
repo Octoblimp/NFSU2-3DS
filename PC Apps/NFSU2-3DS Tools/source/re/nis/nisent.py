@@ -1,7 +1,9 @@
-"""The End NIS scene's character entities, chunk 0x00037040 (CBasicCharacterAnimEntity, type 1).
+"""Dumps the End NIS scene's character entities, chunk 0x00037040
+(CBasicCharacterAnimEntity, type 1), with the known hashes named.
 After 8 bytes of 0x11 filler: +0 type, +4 entity hash, +8 ?, +0xC ?, +0x10 placement matrix
 (row-major, translation in row 3), +0x50 f32, +0x54..+0x5C three model hashes, +0x60..+0x6C 0,
-+0x70 anim hash, +0x74 skeleton hash, +0x78 f32, +0x84 start frame?. Scratch tool, TASKS #354."""
++0x70 anim hash, +0x74 skeleton hash, +0x78 f32, +0x84 start frame?.
+usage: nisent.py <file>"""
 import struct, sys, os
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from niself import chunks
@@ -9,6 +11,7 @@ import nisanim
 
 
 def h(s):
+    """The game's string hash (bStringHash): x = x * 33 + c from 0xFFFFFFFF."""
     x = 0xFFFFFFFF
     for c in s.encode():
         x = (x * 33 + c) & 0xFFFFFFFF
@@ -16,6 +19,7 @@ def h(s):
 
 
 def entities(b):
+    """Every entity chunk's payload, with the filler skipped."""
     out = []
     chunks(b, 0, len(b), 0, out)
     res = []

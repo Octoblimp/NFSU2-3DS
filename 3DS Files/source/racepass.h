@@ -5,8 +5,8 @@
 #include "race.h"
 #include "trackroute.h"
 
-// InitTrackRoutes' race branch (Speed.elf 0x801FFA18, TASKS.md #549) over a
-// race's own Routes<track><F|B>.bin.
+// Prepares a race's road network when it loads (retail InitTrackRoutes' race branch,
+// Speed.elf 0x801FFA18), working on the race's own Routes<track><F|B>.bin.
 //
 // Retail keeps its racers on the race at load, not as they drive: with the
 // race's TrackPath loaded and its barriers closed it rewrites the file's sign
@@ -28,20 +28,15 @@
 //   ResetPostedness 0x801FDE1C, DeterminePostedness 0x801FE304
 //   MakeUnpostedRoutesIrrelevant 0x801FE6EC, FindIrrelevantSignposts 0x801F708C
 //
-// A racer then needs only the types: IsAlways (2) is taken, Ignore (7, 8)
-// never, and the rest at DecideSignpostAsRacer's odds. The decodes are in
-// tools/re/wip549fp/racepass*_ps.c. gps.c runs the free-roam branch of the
-// same function on RoutesFreeRoam.bin (#358).
+// After it a racer needs only the sign types: always (2) is taken, ignored (7, 8) never,
+// and the rest at DecideSignpostAsRacer's odds. The decodes are in
+// tools/re/wip549fp/racepass*_ps.c; gps.c runs the free-roam branch on RoutesFreeRoam.bin.
 //
-// PORT: the results go to TRSign fpType / fpGone and TRPoint fpPostF /
-// fpPostB, which only FuturePoints reads; the file's own values are put back
-// for the port's AiLine, forks and race distances, which were tuned on them
-// (rewritten, they doubled the sim's wall time off FuturePoints). The racers
-// keep the port's hops (fp_set_race) as well: without them the sim's full
-// field hit the walls half as much again. Routes naming a TrackPath of their
-// own (+0x58) are measured against the race's path like the rest, and
-// SortByDistanceAroundTrack's order of the signs is not kept, only which of
-// them it drops past the end.
+// PORT: the results go to TRSign fpType / fpGone and TRPoint fpPostF / fpPostB, which only
+// FuturePoints reads. The file's own values are put back for the port's AiLine, forks and
+// race distances, which were tuned on them and drive badly on the rewritten ones. Two more
+// differences: routes that name a TrackPath of their own (+0x58) are measured against the
+// race's path like the rest, and the signs are not re-sorted along the track, only dropped.
 
 typedef struct {
 	int changes;      // sign types rewritten by the loop's three passes

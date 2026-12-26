@@ -20,8 +20,8 @@
 //     message came;
 //   - a send is refused exactly when the window or the unreliable queue
 //     is full, or the message is too long;
-//   - a peek (wl_link_peek, TASKS 37f) is the message the next read
-//     takes, and leaves it there;
+//   - a peek (wl_link_peek) is the message the next read takes, and leaves
+//     it there;
 //   - a damaged packet changes nothing but the malformed count: one made
 //     from a real packet with each framing rule broken in turn and its
 //     CRC made right again, one with a bit flipped, and noise.
@@ -36,11 +36,12 @@
 
 #include "wlproto.h"
 
-#define MAX_FLIGHT 8192
+#define MAX_FLIGHT 8192    // packets the channel holds at once
 #define KINDS      11      // the crafted packets' kinds
 
 static int g_faults;
 
+// Counts a fault, and prints the first 40. a and b are whatever values explain it.
 static void fault(const char *what, int sc, uint32_t now, long a, long b)
 {
     if (g_faults < 40)
@@ -66,6 +67,8 @@ static int chance(int per_mille)
     return (int)(rnd() % 1000) < per_mille;
 }
 
+// Message contents and lengths are hashes of (sender, number, position), so
+// the reader can rebuild what it should have got without a copy.
 static uint32_t hash3(uint32_t a, uint32_t b, uint32_t c)
 {
     uint32_t h = a * 0x9e3779b1u ^ b * 0x85ebca77u ^ c * 0xc2b2ae3du;
@@ -94,6 +97,7 @@ static uint16_t crc16(const uint8_t *p, size_t n, uint16_t c)
     return c;
 }
 
+// Rewrites a packet's CRC, which covers everything but its own two bytes.
 static void fix_crc(uint8_t *buf, size_t n)
 {
     uint16_t c = crc16(buf + WL_HEADER, n - WL_HEADER,
@@ -118,13 +122,15 @@ typedef struct Scenario {
     int      senders;               // 1 A, 2 B, 3 both, 0 neither
 } Scenario;
 
-#define DRAIN 4000u
+#define DRAIN 4000u                  // ms of clean channel at the end
 
 static const Scenario *g_sc;
 static int      g_scIndex;
 static uint32_t g_now;
 static int      g_clean;            // the drain: nothing lost or late
 
+// Nothing dropped, repeated, damaged, cut, stalled or reordered: the strictest
+// checks apply.
 static int clean_channel(const Scenario *s)
 {
     return s->drop == 0 && s->dup == 0 && s->garbage == 0 && s->cutTo == 0
@@ -142,6 +148,7 @@ static uint32_t hop_ms(const Scenario *s)
 
 // --------------------------------------------------------- the channel
 
+// One packet on its way.
 typedef struct Flight {
     uint32_t at;          // when it lands
     int      to;          // 0 for A, 1 for B
@@ -169,6 +176,7 @@ static void launch(int to, const uint8_t *buf, size_t n, uint32_t delay)
 
 // ----------------------------------------------------------- the sides
 
+// One end of the link and what it has sent and got.
 typedef struct Side {
     WlLink   link;
     int      id;
@@ -185,11 +193,13 @@ typedef struct Side {
     uint32_t lostAt, backAt;
     uint32_t ackTicks;                // ticks a reliable message came
     int      ackThisTick;
-    uint32_t crafted[KINDS];
+    uint32_t crafted[KINDS];          // damaged packets given to it, by kind
 } Side;
 
 static Side g_side[2];
 
+// Length and bytes of a side's reliable message i; unrel_* are the same for
+// unreliable message k, which starts with its own number.
 static int rel_len(int id, uint32_t i)
 {
     return (int)(hash3((uint32_t)id, i, 0x11u) % (uint32_t)(g_sc->maxLen + 1));
@@ -374,6 +384,7 @@ static int unacked(const WlLink *l)
     return (int)((uint32_t)(l->next - l->base) & WL_SEQ_MASK);
 }
 
+// One tick of a side's sends, checking each is taken or refused as it should be.
 static void side_send(Side *s, int sc, int traffic)
 {
     uint8_t buf[WL_MSG_MAX + 1];
@@ -433,7 +444,7 @@ static int same_msg(const WlMsg *a, const WlMsg *b)
         && memcmp(a->data, b->data, a->len) == 0;
 }
 
-// What `s` reads, from the other side `o`.
+// Reads everything `s` has waiting and checks it against what `o` sent.
 static void side_read(Side *s, Side *o, int sc)
 {
     WlMsg   m;
@@ -537,6 +548,7 @@ static int has_reliable(const uint8_t *buf)
     return 0;
 }
 
+// Hands over every packet whose time has come.
 static void deliver_due(void)
 {
     int i = 0;
@@ -562,6 +574,8 @@ static void deliver_due(void)
     }
 }
 
+// Random bytes, half the time behind a real magic or version, which must be
+// counted as malformed and change nothing else.
 static void noise(void)
 {
     uint8_t  junk[64];
@@ -584,6 +598,8 @@ static void noise(void)
         fault("noise was taken", g_scIndex, g_now, (long)n, 0);
 }
 
+// Plays one scenario through, then checks the totals and prints its R line
+// (tools/wlproto_check.py reads it).
 static void run(int sc, const Scenario *s)
 {
     uint32_t start = 1000, end, t, total;

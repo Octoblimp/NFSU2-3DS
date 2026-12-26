@@ -3,16 +3,16 @@
 #include <stdio.h>
 #include <string.h>
 
-// See rideinfo.h. The tables are Speed.elf's; SPEED2.EXE's RandomPartUpgrades
-// (file offset 0x402C50) is byte-identical, and the paint and vinyl colour
-// jobs are names both executables carry. tools/randomride_check.py holds the
-// same tables and checks every name against the PC parts database.
+// Dresses the AI cars; see rideinfo.h. The tables below are Speed.elf's, and SPEED2.EXE holds
+// the same RandomPartUpgrades (file offset 0x402C50). tools/randomride_check.py has its own
+// copy: change both together.
 
 // ------------------------------------------------------------------ tables
 
-// RandomPartUpgrades (0x80371694, 14 entries): a slot, whether a draw of 4
-// gives it the stock part (else nothing), and per upgrade level 0..3 the
-// chances, in percent, of a level-0..3 part.
+// The slots a random ride fills. Each is given a part of a random level, by the chances in
+// percent of getting level 0..3, one row per upgrade level of the car. When the chances don't
+// add up to 100 the draw can miss; `stock` says whether that means the stock part or none
+// (RandomPartUpgrades 0x80371694).
 typedef struct {
 	u8 slot;
 	u8 stock;
@@ -33,21 +33,22 @@ static const RandomPartUpgrade kRandomPartUpgrades[] = {
 	{ 0x9F, 1, CHANCE_STD },   // HEADLIGHT_BULB
 	{ 0x99, 0, CHANCE_STD },   // WINDOW_TINT
 	{ RIDE_SLOT_BASE_PAINT, 1, CHANCE_PAINT },
-	{ 0x49, 0, { { 70, 20, 10, 0 }, { 50, 30, 20, 0 }, { 20, 10, 60, 10 }, { 0, 10, 20, 70 } } },
+	{ 0x49, 0, { { 70, 20, 10, 0 }, { 50, 30, 20, 0 }, { 20, 10, 60, 10 }, { 0, 10, 20, 70 } } },   // rim paint
 	{ 0x4A, 0, CHANCE_PAINT }, // PAINT_SPINNER
 	{ 0x9A, 0, { { 90, 10, 0, 0 }, { 40, 50, 10, 0 }, { 30, 20, 50, 0 }, { 30, 10, 30, 30 } } },
 	{ RIDE_SLOT_FRONT_BUMPER, 0, CHANCE_STD },
 };
 #define NUM_RANDOM_PART_UPGRADES ((int)(sizeof(kRandomPartUpgrades) / sizeof(kRandomPartUpgrades[0])))
-// BuildRandomSkin's base paint is the BASE_PAINT entry (0x80371790).
+// The BASE_PAINT entry above, which rideinfo_build_random_skin() uses too.
 #define BASE_PAINT_ENTRY 9
 
-// BuildRandomRide's wheel chances (0x8033CBB9), by the tyre level.
+// The chances of a wheel of level 0..3, by the car's tyre level (0x8033CBB9).
 static const u8 kWheelLevels[4][4] = {
 	{ 70, 20, 10, 0 }, { 50, 40, 10, 0 }, { 10, 20, 50, 20 }, { 0, 10, 20, 70 },
 };
 
-// BuildRandomSkin's tables (0x8033CBDC..0x8033CC64), by the mean level.
+// The chances for vinyls, by the car's mean upgrade level: of one full-body vinyl in place of
+// layers, in percent, and then of each layer's vinyl being level 0..3 (0x8033CBDC..0x8033CC64).
 static const int kFullVinylChance[4] = { 0, 0, 5, 10 };
 static const u8 kVinylL0Levels[4][4] = {
 	{ 95, 0, 5, 0 }, { 90, 0, 10, 0 }, { 80, 0, 20, 0 }, { 65, 0, 35, 0 },
@@ -67,8 +68,9 @@ static const int kVinylL1Groups[] = {
 static const int kVinylL2Groups[] = { 0x19 };
 #define COUNT(a) ((int)(sizeof(a) / sizeof(a[0])))
 
-// RandomCarPaintJobs (0x8040B154) and RandomVinylPaintJobs (0x8040B21C), built
-// by the static initializer at 0x80254C6C out of these names.
+// Colours that go together. A base paint listed here picks the spoiler's and exhaust's from
+// its accents (RandomCarPaintJobs 0x8040B154); a vinyl layer takes its four colours from one
+// row of kRandomVinylPaintJobs (0x8040B21C).
 typedef struct {
 	const char* paint;
 	const char* accent[5];
@@ -95,13 +97,13 @@ static const char* const kRandomVinylPaintJobs[5][4] = {
 	{ "VINYL_L1_COLOR02", "VINYL_L3_COLOR18", "VINYL_L3_COLOR19", "VINYL_L3_COLOR20" },
 };
 
-// SetStockParts' vinyl colours, the same four on every layer.
+// The stock vinyl colours, the same four on every layer.
 static const char* const kStockVinylColours[4] = {
 	"VINYL_L1_COLOR09", "VINYL_L1_COLOR02", "VINYL_L2_COLOR11", "VINYL_L1_COLOR01",
 };
 
-// The widebody's door pieces, UpdatePartsEnabled's names after
-// "<CAR>_KITW0<n>_DOOR_", and its four decal layouts after "<CAR>_WIDE<n>_".
+// The ends of the widebody's part names: the doors' after "<CAR>_KITW0<n>_DOOR_" and the
+// decals' after "<CAR>_WIDE<n>_".
 static const char* const kWideDoors[6] = {
 	"LEFT", "RIGHT", "PANEL_LEFT", "PANEL_RIGHT", "SILL_LEFT", "SILL_RIGHT",
 };
@@ -110,23 +112,21 @@ static const char* const kWideDecals[4] = {
 	"DECAL_LEFT_QUARTER_RECT_MEDIUM", "DECAL_RIGHT_QUARTER_RECT_MEDIUM",
 };
 
+// Name hashes of the part attributes read below.
 #define KEY_HOODUNDER    0x0D4B85C7u
 #define KEY_OUTER_RADIUS 0xCE7D8DB5u
 #define KEY_INNER_RADIUS 0xEB0101E2u
 
-// MatchUpgradeLevel's tolerance (0x80332B24), and a bound on its search. The
-// search ends in retail once no part is left to try, unless a part's
-// requirement is missing, when GetNextAvailablePart hands the same part back
-// and it never would; the bound only matters there.
+// How close to the wanted level a match has to be (0x80332B24), and a limit on the search.
+// Retail has no limit: it stops when no part is left to try, but would loop for ever on a
+// part whose requirement is missing, which nextAvailablePart() keeps handing back.
 #define MATCH_TOLERANCE 0.05f
 #define MATCH_MAX_TRIES 256
 
 // ------------------------------------------------------------------ bRandom
 //
-// bRandom(int) (0x80059160) is bRandom(int, u32*) (0x800590C4) on the global
-// state at r13-0x7D38 (0x8046D0A8). The generator is a two-tap xorshift with a
-// fixed pre-whitening constant; the value it RETURNS is the state it came in
-// with, modulo n, and the state is advanced afterwards.
+// A two-tap xorshift with a fixed pre-whitening constant. The value returned comes from the
+// state as it was; the state is advanced afterwards.
 u32 rideinfo_random(u32* state, u32 n) {
 	const u32 s = *state;
 	u32 x = s ^ 0x1D872B41u;
@@ -137,7 +137,7 @@ u32 rideinfo_random(u32* state, u32 n) {
 	return n ? s % n : 0;
 }
 
-// GetRandomLevel (0x80247040): 0..3, or 4 when the chances run out.
+// Draws a level by `chance`: 0..3, or 4 when the chances run out (GetRandomLevel 0x80247040).
 static int randomLevel(u32* rng, const u8 chance[4]) {
 	const int r = (int)rideinfo_random(rng, 100);
 	int i = 0, acc = chance[0];
@@ -148,13 +148,15 @@ static int randomLevel(u32* rng, const u8 chance[4]) {
 
 // ------------------------------------------------------------------ parts
 
+// The next part after `prev` (the first if NULL) in the car's slot, by name hash if not 0 and
+// by level.
 static CarPart get(const RideInfo* r, int slot, u32 hash, CarPart prev, int level) {
 	return carpartdb_get(r->db, r->car->nameHash, slot, hash, prev, level);
 }
 
-// UpdatePartsEnabled (0x80244EE8), for the parts it sets: the doors after the
-// WIDE_BODY part, and the hood's underside after the hood. The enable flags
-// it also keeps are for the garage's menus.
+// Refits the parts that follow from others: the doors and decals from the WIDE_BODY part, the
+// hood's underside from the hood. Retail's also keeps the enable flags of the garage's menus,
+// left out here (UpdatePartsEnabled 0x80244EE8).
 static void updateDerived(RideInfo* r) {
 	CarPart wide = r->part[RIDE_SLOT_WIDE_BODY];
 	if (!wide || carpartdb_level(wide) == 0) {
@@ -195,7 +197,7 @@ void rideinfo_set_part(RideInfo* r, int slot, CarPart p) {
 	updateDerived(r);
 }
 
-// SetUpgradePart (0x80244728): only when the car has a part of that level.
+// Fits the car's part of `level`, if it has one (SetUpgradePart 0x80244728).
 static void setUpgradePart(RideInfo* r, int slot, int level) {
 	CarPart p = carpartdb_find_with_level(r->db, r->car->nameHash, slot, level);
 	if (p)
@@ -224,7 +226,8 @@ void rideinfo_set_stock_parts(RideInfo* r) {
 	}
 }
 
-// GetRandomPart (0x80244994).
+// One of the slot's parts of `level` at random, or NULL if there are none (GetRandomPart
+// 0x80244994).
 static CarPart randomPart(const RideInfo* r, int slot, int level, u32* rng) {
 	int n = 0;
 	for (CarPart p = get(r, slot, 0, NULL, level); p; p = get(r, slot, 0, p, level))
@@ -251,8 +254,8 @@ void rideinfo_set_random_part(RideInfo* r, int slot, int level, u32* rng) {
 	rideinfo_set_part(r, slot, randomPart(r, slot, level, rng));
 }
 
-// GetRandomWheel (0x80246D94): one of the first 128 rims of `level` that fit
-// the car's hubs.
+// A random rim of `level` that fits the car's hubs, out of the first 128 (GetRandomWheel
+// 0x80246D94).
 static CarPart randomWheel(const RideInfo* r, int level, u32* rng) {
 	static CarPart fits[0x80];
 	int n = 0;
@@ -267,8 +270,8 @@ static CarPart randomWheel(const RideInfo* r, int level, u32* rng) {
 	return n ? fits[rideinfo_random(rng, (u32)n)] : NULL;
 }
 
-// GetRandomVinyl (0x80246ED4): one of the first 512 vinyls of `level` whose
-// group (the kit field) is one of `groups`.
+// A random vinyl of `level` from the given groups, out of the first 512. A vinyl's group is
+// in its kit field (GetRandomVinyl 0x80246ED4).
 static CarPart randomVinyl(const RideInfo* r, int level, const int* groups, int numGroups,
 		u32* rng) {
 	static CarPart pool[0x200];
@@ -297,8 +300,8 @@ void rideinfo_compute_levels(RideSpec* s, const PerfDb* pdb) {
 		s->norm[p] = perfdb_upgrade_value(pdb, s->inst, p);
 }
 
-// ComputeUpgradeLevel (0x801C466C): stores the path's level in `s` and
-// returns it on the 0..1 scale.
+// Stores the path's level in `s` and returns it on the 0..1 scale (ComputeUpgradeLevel
+// 0x801C466C).
 static float computeLevel(RideSpec* s, const PerfDb* pdb, int path) {
 	float comp[PERFDB_UPGRADE_COMPONENTS];
 	const float avg = perfdb_upgrade_components(pdb, s->inst, path, comp);
@@ -310,8 +313,8 @@ static bool partInstalled(const RideSpec* s, const PerfPackagePart* p) {
 	return p->partId < PERFDB_NUM_PARTS && s->inst[p->partId];
 }
 
-// What GetNextAvailablePart ranks a part by: the mean of its upgrade values,
-// taken over as many leading entries as it has entries that are not -1.
+// What nextAvailablePart() ranks a part by: the mean of its upgrade values. Retail counts the
+// entries that are not -1 but sums that many from the start; kept.
 static float partMean(const PerfPackagePart* p) {
 	int n = 0;
 	for (int k = 0; k < PERFDB_MAX_PART_UPGRADES; k++)
@@ -323,9 +326,9 @@ static float partMean(const PerfPackagePart* p) {
 	return sum / (float)n;
 }
 
-// GetNextAvailablePart (0x801C3D38): of the parts not yet in, across the
-// packages of `path` at `level` (1..3 when 0), the one with the lowest mean
-// or the highest, the first on a tie.
+// The part to try next: of those not yet in, in the path's packages of `level` (all levels
+// when 0), the one with the lowest or the highest mean, the first on a tie
+// (GetNextAvailablePart 0x801C3D38).
 static const PerfPackagePart* nextAvailablePart(const RideSpec* s, const PerfDb* pdb,
 		int level, int path, bool preferLower) {
 	const PerfPackagePart* best = NULL;
@@ -347,8 +350,8 @@ static const PerfPackagePart* nextAvailablePart(const RideSpec* s, const PerfDb*
 	return best;
 }
 
-// InstallAllPerfParts (0x801C45B8): the path's parts out, then every part of
-// its level-1..`level` packages in.
+// Refits a path from stock with every part of its packages up to `level`
+// (InstallAllPerfParts 0x801C45B8).
 static void installAllPerfParts(RideSpec* s, const PerfDb* pdb, int level, int path) {
 	perfdb_reset_to_stock(pdb, s->inst, path);
 	for (int l = PERFDB_LEVEL_MIN; l <= level; l++) {
@@ -358,7 +361,8 @@ static void installAllPerfParts(RideSpec* s, const PerfDb* pdb, int level, int p
 	}
 }
 
-// IsPerfPackageInstalled (0x801C42B4): every part of it in, or no package.
+// True when every part of a package is in, or there is no such package
+// (IsPerfPackageInstalled 0x801C42B4).
 static bool packageInstalled(const RideSpec* s, const PerfDb* pdb, int type, int level) {
 	const PerformancePackage* pkg = perfdb_package(pdb, type, level);
 	for (u32 j = 0; pkg && j < pkg->numParts && j < PERFDB_MAX_PARTS; j++)
@@ -377,9 +381,9 @@ float rideinfo_match_upgrade_level(RideSpec* s, const PerfDb* pdb, float level,
 	for (int i = 0; i < numPaths; i++) {
 		const int path = paths ? paths[i] : i;
 		perfdb_reset_to_stock(pdb, s->inst, path);
-		// `work` is where parts are tried, `best` the closest so far. Both are
-		// copied before the stock level is stored, so a path that is already
-		// close enough keeps the level it had -- retail's order.
+		// Parts are tried on `work`; `best` is the closest so far. Both are copied before
+		// the stock level is stored, so a path that is close enough as it is keeps the level
+		// it had. That is retail's order.
 		RideSpec work = *s, best = *s;
 		float cur = computeLevel(s, pdb, path);
 		bool done = fabsf(cur - level) < MATCH_TOLERANCE;
@@ -409,6 +413,7 @@ float rideinfo_match_upgrade_level(RideSpec* s, const PerfDb* pdb, float level,
 				work = *s;
 			}
 			if (!done && l < maxLevel) {
+			// Not close enough with this level's parts: fit them all and try the next level's.
 				installAllPerfParts(s, pdb, l, path);
 				work = *s;
 			}
@@ -430,6 +435,7 @@ int rideinfo_fill_with_preset(RideInfo* r, const CarPartDb* db, const CarRec* ca
 			rideinfo_set_stock_parts(r);
 	}
 	for (int slot = 0; db && slot < CARPARTDB_SLOTS; slot++) {
+		// The preset's array starts with the car's name, so slot n is at n + 1.
 		const u32 h = p->parts[slot + 1];
 		if (h == 0) {
 			rideinfo_set_part(r, slot, NULL);
@@ -446,13 +452,12 @@ int rideinfo_fill_with_preset(RideInfo* r, const CarPartDb* db, const CarRec* ca
 		return missing;
 	RideSpec* s = &r->spec;
 	if (p->perfPackage == -1) {
-		// InstallPerfPart(part, byte != 0, false) for every byte but -1.
+		// Its own list of parts: 1 in, 0 out, -1 leave alone.
 		for (int i = 0; i < PRESETCAR_PERF_PARTS && i < PERFDB_NUM_PARTS; i++)
 			if (p->perfParts[i] != -1)
 				perfdb_install_part(pdb, s->inst, i, p->perfParts[i] != 0, false);
 	} else {
-		// InstallAllPerfParts(package, -1) (0x801C45B8): every path out, then
-		// each level 1..package, every path's package of that level in.
+		// Whole packages: every path back to stock, then all of its levels up to the preset's.
 		for (int path = 0; path < RIDEINFO_PATHS; path++)
 			perfdb_reset_to_stock(pdb, s->inst, path);
 		for (int l = PERFDB_LEVEL_MIN; l <= p->perfPackage && l <= PERFDB_LEVEL_MAX; l++)
@@ -471,6 +476,7 @@ int rideinfo_fill_with_preset(RideInfo* r, const CarPartDb* db, const CarRec* ca
 void rideinfo_build_random_ride(RideInfo* r, u32* rng) {
 	int lv[RIDEINFO_PATHS];
 	float sum = 0.0f;
+	// The upgrade levels, and their mean for the slots no single path decides.
 	for (int p = 0; p < RIDEINFO_PATHS; p++) {
 		lv[p] = rideinfo_upgrade_level(&r->spec, p);
 		sum += (float)lv[p];
@@ -494,9 +500,9 @@ void rideinfo_build_random_ride(RideInfo* r, u32* rng) {
 			rideinfo_set_part(r, e->slot, randomPart(r, e->slot, got, rng));
 	}
 
-	// The rear bumper and skirt follow the front's kit number: the kit field
-	// of the front part, so a front whose field is not its own kit's number
-	// brings another kit's rear -- retail's rule, the PC's too (0x637654).
+	// The rear bumper and skirt take the front bumper's kit number. A front part whose kit
+	// field isn't its own kit's number brings another kit's rear with it: that is retail's
+	// rule, on the PC too (0x637654).
 	CarPart front = r->part[RIDE_SLOT_FRONT_BUMPER];
 	if (!front) {
 		CarPart f = get(r, RIDE_SLOT_FRONT_BUMPER, 0, NULL, 0);
@@ -529,8 +535,7 @@ void rideinfo_build_random_ride(RideInfo* r, u32* rng) {
 	rideinfo_build_random_skin(r, rng);
 }
 
-// GetRandomPermutation (0x80246FC8): 0..3 with each place swapped with a
-// random one.
+// Shuffles 0..3 by swapping each place with a random one (GetRandomPermutation 0x80246FC8).
 static void randomPermutation(int perm[4], u32* rng) {
 	for (int i = 0; i < 4; i++)
 		perm[i] = i;
@@ -548,6 +553,7 @@ void rideinfo_build_random_skin(RideInfo* r, u32* rng) {
 		sum += (float)rideinfo_upgrade_level(&r->spec, p);
 	const int mean = (int)(sum / 10.0f);
 
+	// Vinyls: now and then a full-body one alone, otherwise three layers.
 	if ((int)rideinfo_random(rng, 100) < kFullVinylChance[mean]) {
 		CarPart v = randomVinyl(r, CARPARTDB_ANY_LEVEL, kFullVinylGroups,
 			COUNT(kFullVinylGroups), rng);
@@ -567,7 +573,7 @@ void rideinfo_build_random_skin(RideInfo* r, u32* rng) {
 		rideinfo_set_part(r, RIDE_SLOT_VINYL_LAYER0, v0);
 		rideinfo_set_part(r, RIDE_SLOT_VINYL_LAYER0 + 1, v1);
 		rideinfo_set_part(r, RIDE_SLOT_VINYL_LAYER0 + 2, v2);
-		// Three layers' colours; the fourth keeps SetStockParts'.
+		// Colours for the three layers; the fourth keeps its stock ones.
 		for (int layer = 0; layer < 3; layer++) {
 			int perm[4];
 			randomPermutation(perm, rng);
@@ -581,6 +587,7 @@ void rideinfo_build_random_skin(RideInfo* r, u32* rng) {
 		}
 	}
 
+	// The base paint, then spoiler and exhaust paint to go with it if it is a listed one.
 	const RandomPartUpgrade* bp = &kRandomPartUpgrades[BASE_PAINT_ENTRY];
 	const int got = randomLevel(rng, bp->chance[mean]);
 	if (got == 4)
@@ -606,6 +613,7 @@ void rideinfo_build_random_skin(RideInfo* r, u32* rng) {
 
 void rideinfo_sync_visual(RideInfo* r, const PerfDb* pdb, bool random, u32* rng) {
 	RideSpec* s = &r->spec;
+	// The aero path follows the mean of the tyres, weight and suspension.
 	float t = (rideinfo_normalized_level(s, 8) + rideinfo_normalized_level(s, 0) +
 		rideinfo_normalized_level(s, 5)) / 3.0f;
 	if (t < 0.0f) t = 0.0f;
@@ -615,8 +623,8 @@ void rideinfo_sync_visual(RideInfo* r, const PerfDb* pdb, bool random, u32* rng)
 	if (random)
 		rideinfo_build_random_ride(r, rng);
 
-	// The engine dress-up by the engine, ECU and turbo packages, the brakes by
-	// the brake parts (ePhysicsPerformanceParts 0x28, 0x29, 0x2B).
+	// The engine's looks follow the engine, ECU and turbo packages, the brakes' the brake
+	// parts fitted (0x28, 0x29 and 0x2B).
 	const bool l2 = packageInstalled(s, pdb, PERF_PKG_ENGINE, 2) &&
 		packageInstalled(s, pdb, PERF_PKG_ECU, 2) && packageInstalled(s, pdb, PERF_PKG_TURBO, 2);
 	const bool l3 = packageInstalled(s, pdb, PERF_PKG_ENGINE, 3) &&

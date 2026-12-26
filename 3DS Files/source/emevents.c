@@ -1,5 +1,5 @@
-// See emevents.h. The file layout is documented at the top of
-// tools/emevents_pack.py.
+// The world's event triggers; see emevents.h. The file layout is documented at
+// the top of tools/emevents_pack.py.
 #include "emevents.h"
 #include "vaabb.h"
 
@@ -9,11 +9,12 @@
 
 #define NFSE_MAGIC   0x4553464Eu  // 'NFSE' little-endian
 #define NFSE_VERSION 1
-#define NFSE_HDR     0x20
+#define NFSE_HDR     0x20              // record sizes in the file, bytes
 #define NFSE_PACK    16
 #define NFSE_EVENT   24
-#define NFSE_MAX     (2u * 1024 * 1024)
+#define NFSE_MAX     (2u * 1024 * 1024)  // largest file accepted
 
+// One section's triggers: ranges in the shared node and event tables.
 typedef struct {
 	u16 section;
 	u16 nodes;
@@ -64,6 +65,7 @@ EmEvents* emevents_open(const char* path, void (*log)(const char* msg)) {
 		say(log, path, "unreadable");
 		return NULL;
 	}
+	// Header: the three tables' counts, then their offsets.
 	const u32 packs = rd32(blob + 0x08), nodes = rd32(blob + 0x0c), events = rd32(blob + 0x10);
 	const u32 po = rd32(blob + 0x14), no = rd32(blob + 0x18), eo = rd32(blob + 0x1c);
 	bool ok = rd32(blob) == NFSE_MAGIC && rd32(blob + 4) == NFSE_VERSION &&
@@ -90,8 +92,8 @@ EmEvents* emevents_open(const char* path, void (*log)(const char* msg)) {
 		p->events = rd32(r + 12);
 		ok = p->nodes && (u64)p->firstNode + p->nodes <= nodes &&
 			(u64)p->firstEvent + p->events <= events;
-		// Every index a node holds stays inside its own pack, so the test
-		// never has to check one again.
+		// Check every index the nodes hold here, so the queries need not. A
+		// positive count (+0x0E) lists child nodes, a negative one triggers.
 		for (u32 k = 0; k < p->nodes && ok; k++) {
 			const u8* n = blob + no + (p->firstNode + k) * VAABB_NODE;
 			const s16 cnt = (s16)rd16(n + 0x0e);
@@ -139,8 +141,7 @@ int emevents_trigger(const EmEvents* db, const float p[3], int section,
 		bool (*loaded)(int section, void* ud), void* ud, const EmEvent** out, int max) {
 	if (!db || section <= 0)
 		return 0;
-	// The section's user info (TheVisibleSectionManager +0x50 [section]) holds
-	// its pack while the section is loaded.
+	// PORT: retail finds the pack through the section's user info.
 	const EventPack* pk = NULL;
 	for (int k = 0; k < db->packCount && !pk; k++)
 		if (db->packs[k].section == section)

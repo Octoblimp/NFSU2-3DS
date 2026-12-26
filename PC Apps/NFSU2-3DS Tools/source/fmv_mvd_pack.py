@@ -10,20 +10,20 @@ The New 3DS has a dedicated H.264 decode block behind the `mvd:STD` service
 (see 3DS Files/source/mvd_player.c). Feeding it means the ARM11 never touches
 a coefficient or a pixel: the block decodes AND colour-converts straight into
 a linear RGB565 buffer, and the GPU's transfer engine tiles that into a
-texture. The software VP6 path (source/vp6/) stays as the fallback for Old 3DS
-and for emulators that do not implement MVD, so the original .vp6 files are
-still required on the SD card -- this only ADDS video/*.mvd next to them.
-Audio is untouched: the stage still plays audio/X.wav exactly as before.
+texture. The software VP6 path (source/vp6/) stays as the fallback for
+emulators that do not implement MVD, so the original .vp6 files are still
+required on the SD card -- this only ADDS video/*.mvd next to them. Audio is
+untouched: the stage plays audio/X.wav either way.
 
 ENCODE PARAMETERS, AND WHY
 --------------------------
 * Picture: the real 768x512 (3:2) frame scaled with lanczos to the exact box
   the stage draws it in on the 400x240 top screen, so the 3DS shows it 1:1
   with no GPU filtering. That box is the clip's .fng Movie widget with the
-  640x480 canvas spread across the whole panel (TASKS.md #333): 400x240 for a
-  whole-canvas Movie (UG_LS_IntroFMV; LS_EAlogo and LS_THXMovie, which have
-  no package, take the same), 400x216 for a 640x432 one (LS_PSAMovie and
-  IG_PlayMovie, which plays every other movie). See main.c's movieH.
+  640x480 canvas spread across the whole panel: 400x240 for a whole-canvas
+  Movie (UG_LS_IntroFMV; LS_EAlogo and LS_THXMovie, which have no package,
+  take the same), 400x216 for a 640x432 one (LS_PSAMovie and IG_PlayMovie,
+  which plays every other movie). See main.c's movieH.
 * Coded frame: 512x256, picture at the top-left, black elsewhere. 512x256 is
   a legal power-of-two GPU texture, so the decoder's linear output and the
   tiled texture have IDENTICAL dimensions and the GX transfer is the plain
@@ -35,8 +35,9 @@ ENCODE PARAMETERS, AND WHY
   19800), one slice per picture, no B-frames: decode order == display order,
   so every access unit yields exactly one output frame. 3dbrew's MVD page lists
   levels 1-3.2 of Baseline/Main/High as working.
-* Frame count is preserved 1:1 (asserted below) because the runtime paces
-  video against the WAV with `frame = elapsed * fps`, same as the VP6 path.
+* Frame count is preserved 1:1 because the runtime paces video against the WAV
+  with `frame = elapsed * fps`, same as the VP6 path. A clip whose .vp6 header
+  disagrees with what ffmpeg decodes gets a warning and the decoded count.
 
 CONTAINER (.mvd, little-endian)
 -------------------------------
@@ -85,13 +86,14 @@ FULL_CANVAS = {"ealogo", "thx_logo", "fmvopening"}
 
 
 def pic_h(name):
+    """The picture's height on the top screen."""
     return 240 if name in FULL_CANVAS else 216
 
 
 def shown(path):
     """path for the log: relative to the repo when it can be, else as given.
     On Windows relpath raises when the game dir is on another drive than the
-    tools (GitHub #3: D:\\nfsu2 with the apps on C:)."""
+    tools."""
     try:
         return os.path.relpath(path, ROOT)
     except ValueError:
@@ -105,6 +107,8 @@ NAL_SLICE, NAL_IDR, NAL_SEI, NAL_SPS, NAL_PPS, NAL_AUD = 1, 5, 6, 7, 8, 9
 
 
 def run(cmd):
+    """Runs a command and returns its stdout; prints its stderr and exits if it
+    fails."""
     r = subprocess.run(cmd, capture_output=True)
     if r.returncode != 0:
         sys.stderr.write(r.stderr.decode("utf-8", "replace"))
@@ -113,11 +117,11 @@ def run(cmd):
 
 
 def probe(path):
-    """The movie's EA MVhd header: after the chunk's id and size, a 4-byte
-    codec tag, u16 width, u16 height, u32 frames, u32 largest chunk, then the
-    rate as two u32s (fps = first / second), as ffmpeg's electronicarts.c
-    reads it. Read here rather than through ffprobe, so the setup app ships
-    one ffmpeg.exe; it matched ffprobe on all 29 retail movies (2026-11-09)."""
+    """(codec, width, height, fps num, fps den, frames) from the movie's EA MVhd
+    header: after the chunk's id and size, a 4-byte codec tag, u16 width, u16
+    height, u32 frames, u32 largest chunk, then the rate as two u32s (fps =
+    first / second), as ffmpeg's electronicarts.c reads it. Read here rather than
+    through ffprobe, so the setup app only has to ship ffmpeg.exe."""
     with open(path, "rb") as f:
         d = f.read(65536)
     i = d.find(b"MVhd")
@@ -128,6 +132,7 @@ def probe(path):
 
 
 def encode(src, dst, crf, preset, ph):
+    """Encodes one movie to raw H.264 with the parameters explained at the top."""
     vf = ("scale=%d:%d:flags=lanczos+accurate_rnd,pad=%d:%d:0:0:black,format=yuv420p"
           % (PIC_W, ph, CODED_W, CODED_H))
     run(["ffmpeg", "-y", "-v", "error", "-i", src, "-map", "0:v:0", "-an",
@@ -164,9 +169,10 @@ def first_mb_in_slice_is_zero(nal):
 
 
 def build_container(h264, fps_num, fps_den, ph):
+    """Annex-B H.264 -> (the .mvd bytes, frame count, the SPS NAL)."""
     nals = split_nals(h264)
     sps = pps = None
-    aus = []
+    aus = []  # access units (one per frame), each a list of slice NALs
     for nal in nals:
         t = nal[0] & 0x1F
         if t == NAL_SPS:
@@ -190,7 +196,7 @@ def build_container(h264, fps_num, fps_den, ph):
     if sps is None or pps is None:
         raise SystemExit("no SPS/PPS in encoder output")
 
-    sc = b"\x00\x00\x01"
+    sc = b"\x00\x00\x01"  # Annex-B start code
     sps_b, pps_b = sc + sps, sc + pps
     au_blobs = [b"".join(sc + n for n in au) for au in aus]
 

@@ -4,28 +4,23 @@
 
 #include "display.h"
 
-// The profile's options and UI_Options.fng's rows -- TASKS.md #259 item 8.
-// (main.c is the layout half, exactly as for modeopts.h: this file says which
-// rows a page has, what they read and write and what they show.)
+// The profile's options and the rows of the options pages (UI_Options.fng): which rows a
+// page has, what each reads and writes, and what it shows. main.c does the drawing, as
+// for modeopts.h.
 //
-// Where the settings live
-// -----------------------
-// PC keeps them in the UserProfile at 0x83A9E0, as OptionsSettings at +0x24
-// (0x83AA04). That object's first word is the options page index the
-// OptionsMain items write, and the four blocks after it are the ones the save
-// stores whole (UserProfile::SaveToBuffer, docs/formats/savefile.md):
+// The structs below match the PC's UserProfile (0x83A9E0) byte for byte, because the
+// save stores each block whole (docs/formats/savefile.md):
 //
 //   UP+0x28  VideoSettings     0x10   payload 0xC597
 //   UP+0x38  GameplaySettings  0x10   payload 0xC537
 //   UP+0x48  AudioSettings     0x3C   payload 0xC4FB
 //   UP+0x84  PlayerSettings    2 x 0x28 (one per local player)  payload 0xC547
 //
-// The career difficulty is the CareerSettings word (UP+0x250, payload 0xC723)
-// and the Save row is the two autosave bytes (UP+0xA0F8 / +0xA0F9); those two
-// already have Profile fields of their own, so the rows read them there.
+// The career difficulty (UP+0x250) and the two autosave bytes (UP+0xA0F8 / +0xA0F9) are
+// not in these blocks; their rows go through OptTarget instead.
 //
-// Every field below is named after the row whose handler writes it; the ones
-// no ported row touches keep the shipped default and round-trip untouched.
+// Fields are named after the row that writes them. Those named by offset (f00, b0C,
+// u34...) have no row here; they keep their default and are saved back untouched.
 typedef struct {
 	float f00, f04, f08; // the Display page's PC calibration values, 0.5/0/0
 	u8 b0C;
@@ -38,23 +33,20 @@ typedef struct {
 	u8 speedoUnits;   // +0x2  0 = MPH, 1 = KM/H
 	u8 raceMap;       // +0x3  Race Map Mode, 0 Off / 1 Static / 2 Rotate
 	u8 exploreMap;    // +0x4  Explore Map Mode, the same three
-	// +0x5 PORT (#471, the user's own): the GPS colour -- the arrow over the
-	// road and the minimap's GPS rings -- an index into
-	// options_gps_colour_rgb()'s table, 0 retail's blue. It sits in the
-	// block's padding, which retail leaves 0 and the save copies whole, so a
-	// save from before keeps the blue and the choice is per profile.
+	// +0x5 PORT: the GPS colour (the arrow over the road and the minimap's rings), an
+	// index for options_gps_colour_rgb(), 0 = retail's blue. It uses the block's
+	// padding, which retail leaves 0, so an older save reads as blue.
 	u8 gpsColour;
-	// +0x6 PORT (#544, the user's own): Bottom Screen, 0 Classic (the port's
-	// layout until now) / 1 3DS (a full-screen map with zoom, panning, a
-	// compass and the GPS bar in free roam; the race panel with the stats on
-	// the left and the map on the right). In the padding as gpsColour is, so
-	// an older save reads Classic.
+	// +0x6 PORT: Bottom Screen, 0 Classic / 1 3DS (a full-screen map with zoom, panning,
+	// a compass and the GPS bar in free roam; in a race, stats on the left and the map
+	// on the right). Also in the padding, so an older save reads as Classic.
 	u8 bottom3ds;
 	u8 pad[1];
 	float jumpCam;    // +0x8  Jump Camera, 0 = Off
 	float f0C;
 } OptGameplay;
 
+// Volumes are 0..1.
 typedef struct {
 	float master;     // +0x00 Master Volume
 	float speech;     // +0x04 Speech & Movie Volume
@@ -70,6 +62,7 @@ typedef struct {
 	u32 u34, u38;
 } OptAudio;
 
+// One local player's settings. The u8 fields without a note are 0 off / 1 on.
 typedef struct {
 	u8 gauges;        // +0x00
 	u8 racePos;       // +0x01
@@ -86,11 +79,9 @@ typedef struct {
 	u8 splitTime;     // +0x14 0 Leader / 1 Lap Record / 2 Best Lap / 3 Last Lap / 4 Off
 	u8 transmission;  // +0x15 0 = Auto, 1 = Manual
 	u8 stability;     // +0x16 0 = On, 1 = Off
-	// +0x17 DragSteering (GC PlayerSettings +0x2B, 0x803BC2DB for player 0):
-	// RaceStarter::SetupDragRace (0x8011B8F0) copies player 0's into the
-	// global DragSteering, and Player::UpdateDragPilot (0x80217E44) puts the
-	// drag pilot on only while it is 0 -- 3 there means each player's own.
-	// The defaults leave it 0 (main.c's drag pilot).
+	// +0x17 Drag steering. The automatic drag pilot steers only while this is 0, the
+	// default (RaceStarter::SetupDragRace 0x8011B8F0, Player::UpdateDragPilot
+	// 0x80217E44). No row edits it.
 	u8 dragSteering;
 	u8 b18, b19;
 	u8 pad1A[2];
@@ -99,25 +90,22 @@ typedef struct {
 
 #define OPTIONS_PLAYERS 2
 
-// The EA Trax song table, UserProfile +0x2D8 (PC 0x83ACB8; GC the profile at
-// 0x803BC210 +0x3DC), saved whole at payload 0xC423 just before
-// AudioSettings. It is not part of OptionsSettings, but it is what the
-// options' EA Trax page edits, so it travels with the four blocks here. The
-// table's order is the playlist order the jukebox lists and the sequential
-// pick walks; `song` is the index into the exe's track table (VA 0x7ECD80) and
-// `play` the song's playability:
+// The EA Trax song table (UserProfile +0x2D8, payload 0xC423): the playlist and where
+// each song may play. Not part of retail's OptionsSettings, but the EA Trax options page
+// edits it, so it travels with the four blocks. Table order is playlist order.
 #define OPTIONS_TRAX_SONGS 27
-#define OPTIONS_TRAX_OFF    0 // Off,    0x9CCE9F86
+#define OPTIONS_TRAX_OFF    0 // Off,    0x9CCE9F86 (English.bin key)
 #define OPTIONS_TRAX_MENU   1 // Menu,   0x5278C50B -- the frontend rotation
 #define OPTIONS_TRAX_RACING 2 // Racing, 0x5C1B351C -- the in-game rotation
 #define OPTIONS_TRAX_ALL    3 // All,    0x9CCE64C4 -- both
 
 typedef struct {
-	u32 song;
-	u8 play;
+	u32 song;    // index into the exe's track table (VA 0x7ECD80)
+	u8 play;     // OPTIONS_TRAX_*
 	u8 pad[3];
 } OptTraxSong;
 
+// Everything above for one profile.
 typedef struct {
 	OptVideo video;
 	OptGameplay gameplay;
@@ -132,31 +120,26 @@ _Static_assert(sizeof(OptAudio) == 0x3C, "AudioSettings is 0x3C bytes");
 _Static_assert(sizeof(OptPlayer) == 0x28, "PlayerSettings is 0x28 bytes");
 _Static_assert(sizeof(OptTraxSong) * OPTIONS_TRAX_SONGS == 0xD8, "the EA Trax table is 0xD8 bytes");
 
-// PORT (#471): the GPS colours the Gameplay page's GPS Color row steps
-// through. 0 is retail's (the minimap rings' 0, 128, 255 and the arrow as
-// baked); an index out of range reads as 0.
+// PORT: the colours the GPS Color row steps through. 0 is retail's blue; an index out of
+// range reads as 0.
 #define OPTIONS_GPS_COLOURS 10
 u32 options_gps_colour_rgb(int index);        // 0xRRGGBB
 const char* options_gps_colour_name(int index);
 
-// SPEED2.EXE:0x5025B0, OptionsSettings' Default, all four blocks, plus the
-// EA Trax table (options_default_trax). `language` is the only input: the
-// speedometer starts on KM/H for every language but English (0).
+// Fills `o` with the defaults, the EA Trax table included (SPEED2.EXE:0x5025B0).
+// `language` 0 is English; every other language starts the speedometer on KM/H.
 void options_default(ProfileOptions* o, int language);
 
-// Default__11UserProfile's EA Trax loop (0x515AA0, at 0x515B46): song i at
-// position i, Menu for an FE song, Racing for IG, All for AL. The banks are
-// the exe's own (the table's +0xC strings): songs 0-5 are FE, 6-26 IG.
+// The default playlist: songs in table order, the first six in the menus and the rest in
+// races (0x515AA0).
 void options_default_trax(OptTraxSong trax[OPTIONS_TRAX_SONGS]);
 
-// PORT: a table that is not a permutation of 0..26 with playabilities 0..3.
-// Retail never writes one; this port's saves from before the table was
-// decoded carry zeros there.
+// PORT: true if the table holds each song once with a valid `play`. Early saves from this
+// port carry zeros here, which this catches.
 bool options_trax_valid(const OptTraxSong trax[OPTIONS_TRAX_SONGS]);
 
-// The pages the OptionsMain items write into OptionsSettings +0 (handlers
-// 0x49A620..0x49A700), which UI_Options' ctor 0x4CF750 and Setup 0x4B8470
-// switch on.
+// The options pages, by the index the options menu writes (handlers
+// 0x49A620..0x49A700).
 typedef enum {
 	OPTPAGE_AUDIO = 0,
 	OPTPAGE_DISPLAY = 1,
@@ -167,17 +150,16 @@ typedef enum {
 	OPTPAGE_TRAILERS = 6,
 	OPTPAGE_NETWORK = 7,
 	OPTPAGE_CREDITS = 8,
-	// PORT: UI_PC_Customize_Options.fng, which the Display page's Customize
-	// button reaches. Retail's screen is a class of its own (ctor 0x4CF660,
-	// Setup 0x4B6510) rather than a page of UI_Options; the index is how
-	// this port's row machinery, which keys on the page, gets its rows.
+	// PORT: Customize Display Settings, reached from the Display page. It is a screen
+	// of its own in retail (UI_PC_Customize_Options.fng, ctor 0x4CF660), but a page
+	// here so that the row code can serve it.
 	OPTPAGE_CUSTOMIZE_DISPLAY = 9,
-	// PORT (#448, the user's own): the hidden Debug Menu, a page of
-	// UI_Options whose rows main.c supplies (options_set_debug_rows).
+	// PORT: the hidden Debug Menu, whose rows main.c supplies.
 	OPTPAGE_DEBUG = 10,
 } OptPage;
 
-// One row class each, in builder order within a page.
+// Every kind of row, page by page in the order it shows them. The address is the page's
+// builder.
 typedef enum {
 	// Audio, 0x4B6E60
 	OPT_VOL_MASTER = 0,
@@ -209,9 +191,8 @@ typedef enum {
 	OPT_WHEEL_OPTIONS,
 	OPT_FEEDBACK,
 	OPT_ASK_TRANSMISSION,
-	// Controls, Speed.elf's Setup__19UIOptionsController 0x800EF2F0. Its two
-	// FEToggleWidgets are COConfig and COVibration (vtables 0x8038C860 and
-	// 0x8038D570); each one's Draw writes the row's own label and value.
+	// Speed.elf's Controls screen (0x800EF2F0). The port's page doesn't build these two;
+	// it has the OPT_BIND_* rows instead.
 	OPT_CONTROL_TYPE,
 	OPT_VIBRATION,
 	// Display, 0x4B7180
@@ -219,15 +200,14 @@ typedef enum {
 	OPT_LEVEL_OF_DETAIL,
 	OPT_CUSTOMIZE_DISPLAY,
 	OPT_DEFAULT_DISPLAY,
-	// PORT: stereoscopic 3D, on the Display page after the PC's four rows
+	// PORT: stereoscopic 3D, below the PC's four rows
 	OPT_STEREO,
-	OPT_STEREO_STYLE,  // #365: Into Screen / Pop Out
+	OPT_STEREO_STYLE,  // Into Screen / Pop Out
 	OPT_STEREO_DEPTH,
 	OPT_STEREO_FOCUS,
 	OPT_STEREO_HUD,
-	// Customize Display Settings, 0x4B6510. Each row reads and writes one
-	// value of the display block (display.h), and is built only when that
-	// value's cap is non-zero -- all but VSync, which has no cap.
+	// Customize Display Settings, 0x4B6510. Each edits one value of the display block
+	// (display.h) and is built only if that value's cap is non-zero. VSync has no cap.
 	OPT_CD_ENVMAP,
 	OPT_CD_ENV_UPDATE,
 	OPT_CD_SHADOW,
@@ -249,25 +229,21 @@ typedef enum {
 	OPT_CD_RAIN,
 	OPT_CD_TEX_FILTER,
 	OPT_CD_VSYNC,
-	// PORT (#324, the user's setting): Car Damage on the Gameplay page, after
-	// the PC's seven. English.bin still ships its label, OPT_GAMEPLAY_DAMAGE
-	// 0x1582ADFF "Car Damage", which neither SPEED2.EXE nor Speed.elf uses --
-	// a row cut from retail. Its value is the display block's own
-	// g_CarDamageEnable (display.h), which the PC reads nowhere but its clamp
-	// and its registry load and save (0x5BE690, 0x5BEA20, 0x5BEEA0).
+	// PORT: Car Damage, on the Gameplay page after the PC's seven. A row cut from
+	// retail: English.bin still has its label (0x1582ADFF), and its value is the display
+	// block's g_CarDamageEnable.
 	OPT_CAR_DAMAGE,
-	// PORT (#471, the user's own): GPS Color, after Car Damage.
+	// PORT: GPS Color, on the Gameplay page.
 	OPT_GPS_COLOUR,
-	// PORT (#544, the user's own): Bottom Screen, Classic / 3DS.
+	// PORT: Bottom Screen, Classic / 3DS, on the Gameplay page.
 	OPT_BOTTOM_SCREEN,
-	// PORT (#447): the Controls page's rows, one per rebindable action in
-	// controls.h's order (controls_action_hash), then Default Settings, then
-	// (#527, the user's) Delete All Controls.
+	// PORT: the Controls page: one row per rebindable action in controls.h's order, then
+	// Default Settings and Delete All Controls.
 	OPT_BIND_FIRST,
 	OPT_BIND_LAST = OPT_BIND_FIRST + 12,
 	OPT_BIND_DEFAULT,
 	OPT_BIND_CLEAR,
-	// PORT (#448): the Debug Menu's rows, main.c's in its order.
+	// PORT: the Debug Menu's rows, in main.c's order.
 	OPT_DBG_FIRST,
 	OPT_DBG_LAST = OPT_DBG_FIRST + 15,
 } OptKind;
@@ -275,39 +251,36 @@ typedef enum {
 #define OPT_IS_BIND(k) ((k) >= OPT_BIND_FIRST && (k) <= OPT_BIND_LAST)
 #define OPT_IS_DBG(k) ((k) >= OPT_DBG_FIRST && (k) <= OPT_DBG_LAST)
 
-// Customize Display Settings' 22 rows, when every cap is set.
+// The most rows any page can have.
 #define OPTIONS_MAX_ROWS 22
 _Static_assert(OPT_BIND_CLEAR - OPT_BIND_FIRST + 1 <= OPTIONS_MAX_ROWS,
 	"the Controls page's rows fit");
 
+// One row as built for a page.
 typedef struct {
 	OptKind kind;
-	u32 labelHash; // English.bin key the row's refresh puts in OPTION_NAME_n
+	u32 labelHash; // English.bin key of the row's label
 	bool slider;   // a slider row (AddRow 0x54F410) rather than a text row
 	bool button;   // a select-only row with no value (the Wheel Options button)
-	// PORT: the label of a row the PC does not have, whose name English.bin
-	// has no key for (labelHash 0).
+	// PORT: the label itself, for rows English.bin has no key for (labelHash is 0
+	// then). NULL otherwise.
 	const char* text;
 } OptRow;
 
-// What the rows read and write besides ProfileOptions. The difficulty word and
-// the autosave pair are Profile fields; `named` is UserProfile +0x20, which
-// the Save row's handler consults; `ctx` is the frontend context [0x850078].
-// `display` is the display settings the Display pages edit (g_display).
+// Everything the rows read and write. Owned by the caller.
 typedef struct {
 	ProfileOptions* opt;
-	unsigned int* careerSettings;
-	bool* autosave;
-	bool* autosaveNoPrompt;
-	bool named;
-	int ctx;
+	unsigned int* careerSettings; // the career difficulty, 0 Easy / 1 Medium / 2 Hard
+	bool* autosave;               // saving is on
+	bool* autosaveNoPrompt;       // ...and doesn't ask first
+	bool named; // the profile has a name; without one the Save row can't reach Autosave
+	int ctx;    // the frontend context [0x850078], see cardb.h's CARDB_CTX_*
 	int player; // [0x836364], the player the Player page edits
-	DisplaySettings* display;
+	DisplaySettings* display; // may be NULL, which leaves the display rows out
 } OptTarget;
 
-// PORT (#448): the Debug Menu's rows. main.c owns the values (its Config's
-// Dbg* fields and the globals they feed); options.c only lays them out as a
-// page. Each row is a text row: LEFT / RIGHT step it, A steps it as RIGHT.
+// PORT: the Debug Menu's rows. main.c owns the values; options.c only lays them out as a
+// page. LEFT / RIGHT step a row, and A steps it as RIGHT does.
 typedef struct {
 	int (*count)(void);                 // rows, at most OPT_DBG_LAST - OPT_DBG_FIRST + 1
 	const char* (*name)(int row);       // the row's label
@@ -316,32 +289,24 @@ typedef struct {
 } OptDebugRows;
 void options_set_debug_rows(const OptDebugRows* rows);
 
-// The page's builder (Setup's table 0x4B85FC). Returns the row count; pages
-// without a ported builder return 0.
+// Builds a page's rows and returns how many; 0 for pages without rows here (retail
+// Setup's table 0x4B85FC).
 int options_build_rows(OptPage page, const OptTarget* t, OptRow* rows, int maxRows);
 
-// The row's refresh (vtable slot 3): a slider's position, 0..1, or the
-// English.bin key of a text row's value (0 for a button). `number` is the one
-// row whose value is printed rather than looked up -- COConfig::Draw
-// (0x80308CBC) runs the scheme index through FEPrintf "%d" -- and is -1 on
-// every other row. `text` is a value printed as a literal, as the Resolution
-// row's refresh (0x49B690) prints "640x480" and the rest; NULL elsewhere.
+// What a row shows. Only the member that suits the row is set.
 typedef struct {
-	float fraction;
-	u32 valueHash;
-	int number;
-	const char* text;
+	float fraction;   // a slider's position, 0..1
+	u32 valueHash;    // English.bin key of the value, 0 for none
+	int number;       // a value printed as a number (Control Type only), else -1
+	const char* text; // a value printed as it is, else NULL
 } OptValue;
 void options_row_value(const OptTarget* t, OptKind kind, OptValue* out);
 
-// The row's LEFT/RIGHT handler (vtable slot 1). Returns true when what the row
-// changed is a volume, i.e. when retail's handler goes on to UpdateVolumes
-// (0x469050).
+// LEFT / RIGHT on a row. Returns true if it changed a volume, and the caller must then
+// apply the volumes (retail's UpdateVolumes 0x469050).
 bool options_adjust(const OptTarget* t, OptKind kind, bool right);
 
-// The row's accept (0x0C407210) through the same handler. Most rows ignore
-// it; the Customize page's toggles flip on it as on LEFT and RIGHT, and the
-// Display page's two buttons answer with what the screen does next.
+// A on a row: what happened, or what the screen has to do next. Most rows ignore it.
 typedef enum {
 	OPTACCEPT_NONE,      // the row takes no accept
 	OPTACCEPT_CHANGED,   // the row's value changed
@@ -350,15 +315,15 @@ typedef enum {
 } OptAccept;
 OptAccept options_accept(const OptTarget* t, OptKind kind);
 
-// A row the builder created disabled: Feedback, whose enable is the
-// force-feedback device byte [0x87078C] (0x5B8240) -- there is none on a 3DS.
+// Rows that show but can't be changed, as a 3DS has no hardware for them: Feedback,
+// Rumble and Vsync.
 bool options_row_disabled(OptKind kind);
 
-// UI_Options' title per page (the ctor's table 0x4CFA98, widget 0x42ADB44C),
-// 0 where the ctor writes none.
+// The page's title as an English.bin key, 0 for none.
 u32 options_page_title(OptPage page, int ctx);
 
-// Every English.bin key a row value can resolve to; see modeopts_value_hashes.
+// Every English.bin key a row value can be, so a caller can look the strings up once, and
+// the index of one in that list (-1 if not there).
 #define OPTIONS_VALUE_HASH_COUNT 27
 const u32* options_value_hashes(void);
 int options_value_index(u32 hash);
@@ -366,41 +331,21 @@ int options_value_index(u32 hash);
 // ---------------------------------------------------------------------------
 // The Controls screen's button list
 //
-// UI_OptionsController.fng draws fourteen labels around a controller picture,
-// CButton_1..CButton_14. Each label names a control on that picture, and the
-// control scheme says which action that control performs:
+// The control schemes: which action each of the Controls screen's fourteen button labels
+// (CButton_1..14 of UI_OptionsController.fng) performs. controls.c takes its default
+// binding from here.
 //
-//   SetupControllerButtons         0x800EF44C  walks CButton_1..14
-//   FindButtonNameHashForFEString  0x80152C8C  the action for one label
-//   PreFindButtonNameHashForFEString 0x80152BF8  the table lookup
-//   DetectControllers              0x800EF560  which schemes the hardware has
-//   COConfig::Act / ::Draw         0x80308B3C / 0x80308CBC  the Control Type row
-//   PrepToShowControllerConfig     0x800EF748  the picture behind the labels
+// The table is Speed.elf's 0x8035E2C8, fourteen slots by nine schemes
+// (PreFindButtonNameHashForFEString 0x80152BF8). Schemes 0-4 steer with the stick and 5-8
+// with the D-pad, for a pad without one. A 3DS always has a Circle Pad, so it only uses
+// 0-3, retail's Control Type 1-4. Retail's separate wheel tables are not carried.
 //
-// The lookup is one load: 0x8035E2C8[slot * 0x24 + scheme * 4], fourteen slots
-// by nine schemes. A wheel reads one of two tables of its own instead
-// (0x8035E4C0 without pedals, 0x8035E5D8 with, five schemes of 0x14 and only
-// two filled); this console has no wheel, so neither is carried here.
-//
-// The nine schemes are two sets. Schemes 0-4 steer with the analogue stick;
-// 5-8 steer with the D-pad, which is why Steer moves from slot 3 to slot 7
-// across them and carries a second English.bin key there. DetectControllers
-// picks the set from the pad: a pad with a stick stays in 0-4 (and COConfig's
-// Act then steps 0..3, Draw printing scheme + 1), a digital one is pushed into
-// 5-8 (Act steps 5..8, Draw printing scheme - 4). A 3DS always has a Circle
-// Pad, so this port is always the first case: schemes 0-3, Control Type 1-4.
-//
-// PORT: the picture is a PS2 DualShock, the wrong hardware for this console,
-// so main.c hides it and writes its own 3DS control into each label instead --
-// see kControlSlot there for which control sits at which slot and why. The
-// control belongs to the slot, as retail's picture does; the scheme only moves
-// actions between slots, which is exactly what makes Control Type work here.
+// PORT: retail shows the labels around a picture of its own pad. Which 3DS control stands
+// for each slot is kSlot in controls.c.
 #define OPTIONS_CONTROL_BUTTONS 14
 #define OPTIONS_CONTROL_SCHEMES 9
 
-// The actions the table names, by their English.bin key. ACT_STEER_DIGITAL is
-// the second "Steer" entry, the one schemes 5-8 use; ACT_PAUSE appears only in
-// the wheel tables.
+// The actions, as English.bin keys. STEER_DIGITAL is the "Steer" of schemes 5-8.
 #define OPT_ACT_CHANGE_CAMERA 0xD38DF194u // "Change Camera"
 #define OPT_ACT_ACCELERATE    0x619B23B0u // "Accelerate"
 #define OPT_ACT_BRAKE         0x6AB80AFAu // "Brake / Reverse"
@@ -418,31 +363,21 @@ int options_value_index(u32 hash);
 #define OPT_ACT_LOOK_BACK     0x13121940u // "Look Back"
 #define OPT_ACT_PAUSE         0x6369F4B8u // "Pause", the wheel tables only
 
-// Retail's own word for a slot with no action behind it, which 0x80152CF8
-// substitutes for the whole label. This port uses it for the second line of an
-// action it does not act on -- the same statement about the same screen, made
-// where the port's binding would otherwise go.
+// Shown for a slot that has no action in the current mode.
 #define OPTIONS_NOT_USED_HASH 0xF8B4303Bu // "Not Used"
 
-// CButton_N's own name hash, FEHashUpper("CButton_1") and so on, for slot 0..13.
+// Name hash of label CButton_<slot + 1>, for slot 0..13.
 u32 options_control_object(int slot);
 
-// 0x8035E2C8[slot][scheme], the action that slot performs. `freeRoam` is
-// SetupControllerButtons' fourth argument inverted for readability: retail
-// clears it when the game mode (FEDatabase+0x125F0) is online (8) or LAN
-// (0x200), and FindButtonNameHashForFEString then answers "Not Used" for the
-// four actions free roam owns -- Display SMS, World Map, Career Statistics and
-// Enter Shop. This port has neither mode, so main.c always passes true.
+// The action `slot` performs in `scheme`, 0 out of range. With `freeRoam` false the four
+// actions only free roam has (Display SMS, World Map, Career Statistics, Enter Shop)
+// answer "Not Used", as retail does online and on LAN.
 u32 options_control_action(int slot, int scheme, bool freeRoam);
 
-// The scheme the Controls screen edits. Retail keeps it in FEDatabase
-// (+0xBC, one word per player at a 0x40 stride) and not in any of the settings
-// blocks the save stores, so it lasts the session and starts at 0 -- which is
-// what this port does too.
+// The scheme a player has chosen. Not in the save, as in retail: it starts at 0 every run.
 int options_control_scheme(int player);
 void options_control_set_scheme(int player, int scheme);
 
-// COConfig::Act's range for a pad with an analogue stick, which is the only
-// kind this console has: 0 and 3. Draw prints scheme + 1.
+// The schemes a pad with an analogue stick can pick.
 #define OPTIONS_CONTROL_SCHEME_LO 0
 #define OPTIONS_CONTROL_SCHEME_HI 3

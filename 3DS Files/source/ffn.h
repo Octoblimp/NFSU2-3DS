@@ -4,11 +4,11 @@
 #include <stdbool.h>
 #include <stddef.h>
 
-// The game's own bitmap-font metrics: every `.ffn` a .fng String names is a
-// RealFontOld font, shipped as a 0x30201 chunk -- GLOBAL/GLOBALA.BUN carries
-// ConduitMdITC_TT21i, LANGUAGES/<language>.bin the language's set (TT14i,
-// TT38bi, Arial, Impact, the LCD digits). Chunk layout, read off FEngFont's
-// constructor (Speed.elf 0x8014bbfc) and RealFontOld (0x802c6d4c-0x802c6ea4):
+// The game's own bitmap-font metrics. Every `.ffn` a .fng String names is a
+// 0x30201 chunk: GLOBAL/GLOBALA.BUN carries ConduitMdITC_TT21i, and
+// LANGUAGES/<language>.bin the language's set (TT14i, TT38bi, Arial, Impact, the
+// LCD digits). Chunk layout, from FEngFont's constructor (Speed.elf 0x8014bbfc)
+// and RealFontOld (0x802c6d4c-0x802c6ea4):
 //
 //   +0x000  font name, NUL-padded to 0x100
 //   +0x100  atlas texture name, NUL-padded to 0x100
@@ -20,10 +20,10 @@
 //           +0xb u8 kern count  +0xc u16 first kern  +0xe s16 advance
 //   kern (at kern table +4): u16 previous character, s8 adjustment, pad
 //
-// The port draws text with citro2d and the Conduit .otf (conduit.bcfnt), not
-// with these atlases; what it takes from here is everything about *layout*:
-// how wide a line is, where it wraps, and how far apart lines sit, all in the
-// font's own units -- the units a String's Sw width and the canvas share.
+// The port draws text with citro2d and the Conduit font (conduit.bcfnt), not
+// with these atlases. What it takes from here is layout: how wide a line is,
+// where it wraps and how far apart lines sit, all in the font's own units, which
+// a String's Sw width and the canvas share.
 
 typedef struct FfnFont FfnFont;
 
@@ -40,16 +40,15 @@ const FfnFont* ffn_find(u32 nameHash);
 // The key ffn_find() takes: FEHashUpper over the name minus any ".ffn".
 u32 ffn_name_hash(const char* name);
 
-// RealFontOld::Font +0x24.
+// Distance from one line to the next, in font units.
 int ffn_line_height(const FfnFont* f);
 
-// One character's contribution to a line's width, FEngFont::GetLineWidth's
-// way (0x8014ca0c): its advance, plus the kern against the character before
-// it when there is one (prev < 0 at a line's start). Characters the font has
-// no glyph for add nothing.
+// One character's contribution to a line's width: its advance, plus the kern
+// against the character before it (prev < 0 at a line's start). Characters the
+// font has no glyph for add nothing (retail FEngFont::GetLineWidth, 0x8014ca0c).
 int ffn_char_width(const FfnFont* f, u32 code, int prev);
 
-// GetLineWidth over a whole UTF-8 run (no line breaks inside).
+// Width of a whole UTF-8 run with no line breaks in it.
 int ffn_text_width(const FfnFont* f, const char* utf8, size_t len);
 
 // Per-font calibration the caller owns: the citro2d scale at which

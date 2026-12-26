@@ -1,5 +1,9 @@
-﻿// See carkit.h. Both file layouts are documented at the top of
-// tools/kit_pack.py, and the constants here mirror them.
+﻿// Assembles a customised car from part kits into one in-memory .nfsc; see carkit.h.
+//
+// The order of work is in carkit_assemble(): pick textures and decals, place every
+// part as an Inst (assemble_parts()), collect the markers other modules need, then
+// write it all out (build_blob()). Both input formats, PARTMODELS.nfsm and .nfsk,
+// are documented at the top of tools/kit_pack.py; the constants here mirror them.
 #include "carkit.h"
 #include "cardamage.h"
 
@@ -43,10 +47,10 @@ _Static_assert(CARKIT_DAMAGE_ITEMS == CARDAMAGE_ITEMS, "carkit.h and cardamage.h
 #define KIT_MAT_RIM   1           // MAGSILVER, MAGCHROME, MAGGUNMETAL
 #define KIT_MAT_BRAKE 2           // CALIPER, CALLIPER
 
-// The light materials Render__13CarRenderInfo (Speed.elf 0x80239018) swaps for
-// the car's own with ReplaceLightMaterial before a section draws (TASKS.md
-// #166), by the name hash a kit batch carries (kit_pack.py). Every other name
-// is looked up as it is, and one the table lacks is DEFAULT.
+// Light materials, by the name hash a kit batch carries (kit_pack.py), that are
+// replaced by the car's own before a section draws (retail Render__13CarRenderInfo,
+// Speed.elf 0x80239018; batch_light_mat() here). Every other name is looked up as
+// it is, and one the table lacks is DEFAULT.
 #define LM_CARSKIN     0xd6d6080au  // "CARSKIN": the section's paint
 #define LM_WINDSHIELD  0x471a1dcau  // "WINDSHIELD": the window tint (+0x38c)
 #define LM_BODY        0xa7366ae6u  // carbon fibre on a carbon part (+0x3b8), else the body paint
@@ -60,6 +64,7 @@ _Static_assert(CARKIT_DAMAGE_ITEMS == CARDAMAGE_ITEMS, "carkit.h and cardamage.h
 #define NFSC_VERSION  3
 #define NFSC_HDR      0x40
 
+// Limits of one assembly, and the "none" values.
 #define NO_KIT     0xFF
 #define MAX_KITS   14
 #define MAX_INST   224        // LOD A's parts, and their B, C and D models
@@ -133,8 +138,8 @@ enum {
 // And on a wheel's model 0: how far in from the rim's outer face the brake sits.
 #define MARKER_BRAKE        0xea8dfb05u  // "MARKER_BRAKE"
 
-// The six markers CreateCarLightFlares (Speed.elf 0x80235e50) makes flares
-// of, with the type it files each under: 0 headlight, 1 brakelight.
+// The six markers that become light flares, and the kind of light each is
+// (retail CreateCarLightFlares, Speed.elf 0x80235e50).
 static const struct {
 	u32 hash;
 	u8 type, side;
@@ -147,8 +152,8 @@ static const struct {
 	{ 0xa2a2fc7cu, CARKIT_LIGHT_BRAKE, CARKIT_LIGHT_CENTRE },  // "CENTRE_BRAKELIGHT"
 };
 
-// RenderFlaresOnCar's car types 5, 11, 12, 24, 25 and 30, whose centre brake
-// light goes dark under an aftermarket spoiler.
+// The cars whose centre brake light goes dark under an aftermarket spoiler
+// (retail RenderFlaresOnCar's car types 5, 11, 12, 24, 25 and 30).
 static const char* const kCentreBrakeUnderSpoiler[] = {
 	"CIVIC", "TIBURON", "SENTRA", "3000GT", "GTO", "IMPREZAWRX",
 };
@@ -157,9 +162,9 @@ static const char* const kCentreBrakeUnderSpoiler[] = {
 // the barrel running inboard to +0.184, with the tyre baked in.
 #define RIM_AUTHORED_WIDTH  0.184f
 
-// The markers FUN_00638190 files into Render's exhaust list (+0x166) and
-// plate list (+0x188). Every car folder carries them on its REAR_BUMPER and
-// widebody BODY parts only.
+// The markers the exhaust tips and the plate hang on. Every car folder carries
+// them on its REAR_BUMPER and widebody BODY parts only (retail FUN_00638190 files
+// them into Render's lists +0x166 and +0x188).
 static const u32 kExhaustMarkers[] = {
 	0xdf066a41u,  // "CENTRE_EXHAUST"
 	0xf21be91eu,  // "EXHAUST_RIGHT"
@@ -185,19 +190,18 @@ static const u32 kPlateMarkers[] = {
 #define TEXSLOT_SPOILER_SKIN 0x5c6a5e31u  // "SPOILER_SKIN"
 #define TEXSLOT_ROOF_SKIN    0x9f8a1249u  // "ROOF_SKIN"
 
-// The decals (UpdateDecalTextures, SPEED2.EXE 0x61FF40; TASKS.md #296). A
-// layout's model carries up to eight positions, sub-meshes keyed by
-// DUMMY_DECAL1..8 (consecutive hashes: the names differ only in the last
-// character), and each of the seven layouts has a replacement table of its
-// own. The four widebody layouts share the door and quarter tables.
+// The decals (retail UpdateDecalTextures, SPEED2.EXE 0x61FF40). A layout's model
+// carries up to eight positions, sub-meshes keyed by DUMMY_DECAL1..8 (consecutive
+// hashes: the names differ only in the last character), and each of the seven
+// layouts has its own set of decals. The four widebody layouts share the door and
+// quarter sets.
 #define TEXSLOT_DUMMY_DECAL1 0x910e6654u  // "DUMMY_DECAL1"
 #define DECAL_LAYOUTS        7
 #define DECAL_POSITIONS      8
 #define DECAL_KIT            "DECALS"
-// The cracked panes, WINDOW_DAMAGE0..2 (kit_pack.py GLASS_KIT, #324).
+// The cracked panes, WINDOW_DAMAGE0..2 (kit_pack.py GLASS_KIT).
 #define GLASS_KIT            "GLASS"
-// The trunk audio components and their EMPTY placeholders (kit_pack.py
-// AUDIO_KIT, #314).
+// The trunk audio components and their EMPTY placeholders (kit_pack.py AUDIO_KIT).
 #define AUDIO_KIT            "AUDIO"
 static const u32 kGlassTex[3] = { 0x0A155545u, 0x0A155546u, 0x0A155547u };
 // The six window slots in UpdateCarReplacementTextures' order, and the rear
@@ -211,18 +215,19 @@ static const u32 kGlassSlot[7] = {
 	0x0AB88F5Du,   // WINDOW_RIGHT_REAR
 	0xD195BE56u,   // REAR_DEFROSTER
 };
-static bool s_glass = true;
+static bool s_glass = true;    // carkit_glass()
 
 void carkit_glass(bool on) {
 	s_glass = on;
 }
 
-static bool s_audio = true;
+static bool s_audio = true;    // carkit_audio()
 
 void carkit_audio(bool on) {
 	s_audio = on;
 }
 
+// Which window (0..5) a texture slot belongs to, or -1.
 static int glass_window(u32 slot) {
 	for (int w = 0; w < 7; w++)
 		if (kGlassSlot[w] == slot)
@@ -283,6 +288,8 @@ static u32 ext(u32 h, const char* s) {
 
 // ------------------------------------------------------------------ tables
 
+// PARTMODELS.nfsm in memory: every part's models, kits, level and light texture, sorted
+// by part hash so it can be binary searched. ents, kits and attrs point into buf.
 typedef struct {
 	u8* buf;
 	u32 n, nKits, nAttrs;
@@ -292,6 +299,7 @@ typedef struct {
 	const u8* attrs;
 } PartModels;
 
+// Reads and bounds-checks the table. On failure *pm is zeroed and nothing is held.
 static bool pm_load(const char* path, PartModels* pm) {
 	memset(pm, 0, sizeof(*pm));
 	FILE* f = fopen(path, "rb");
@@ -330,6 +338,7 @@ static bool pm_load(const char* path, PartModels* pm) {
 	return true;
 }
 
+// The entry for part `hash`, or NULL. Read its fields with the pe_* helpers below.
 static const u8* pm_find(const PartModels* pm, u32 hash) {
 	u32 lo = 0, hi = pm->n;
 	while (lo < hi) {
@@ -361,7 +370,7 @@ static bool pm_attr(const PartModels* pm, u32 hash, u32* value) {
 	return false;
 }
 
-// Entry fields.
+// Entry fields. `mi` is the model index, 0 or 1: a part can have two.
 static u32 pe_model(const u8* e, int mi)  { return rd32(e + 4 + mi * 4); }
 static u32 pe_light(const u8* e)          { return rd32(e + 12); }
 static u8  pe_kit(const u8* e, int mi)    { return e[16 + mi]; }
@@ -373,6 +382,8 @@ static u32 pe_lod(const PartModels* pm, const u8* e, int mi, int l) {
 
 // --------------------------------------------------------------------- kits
 
+// One opened .nfsk: its header and tables. Vertices, indices and textures stay on
+// the card and are read by offset when the blob is built.
 typedef struct {
 	char name[NFSM_KITNAME];
 	bool tried;
@@ -388,11 +399,10 @@ typedef struct {
 	bool cached;         // a copy of s_kc's: its table is the cache's
 } Kit;
 
-// The kits' files. A tuned car takes parts from a dozen kits, and each one's
-// file used to stay open until the load ended: with two such opponents every
-// fopen() after them failed on hardware (their skins, the traffic, and once
-// the career save, #567). A few are open at a time now, and none once a car
-// is assembled.
+// The kits' open files. A tuned car takes parts from a dozen kits, and the 3DS
+// refuses fopen() past a small number of open files (every later open fails, career
+// save included). So only a few stay open at a time, the least recently used one
+// making room, and none once a car is assembled.
 #define KIT_FILES 6
 
 static struct {
@@ -401,6 +411,7 @@ static struct {
 	u32 clock;
 } s_kf;
 
+// `k`'s file, opened if it isn't already. NULL when it is not on the card.
 static FILE* kit_file(const Kit* k) {
 	int at = 0;
 	for (int i = 0; i < KIT_FILES; i++) {
@@ -436,12 +447,13 @@ static void kit_close(Kit* k) {
 }
 
 // ------------------------------------------------------------------- cache
-// #402. The tables and kits an assembly opened, and every run it read out of
-// a kit, kept between builds while held (carkit_cache_hold). A body shop
-// preview changes one part, so the next build asks for nearly the same runs.
+// What an assembly opened and read, kept between builds while held (see
+// carkit_cache_hold() and carkit_cache_hold_load() in carkit.h). A shop preview
+// changes one part, so the next build asks for nearly the same runs.
 
 #define KC_BUDGET (4u << 20)   // bytes of kit runs kept, past which reads go to the card
 
+// One run of bytes read out of a kit, by its file offset.
 typedef struct {
 	char kit[NFSM_KITNAME];
 	u32 off, size;
@@ -462,6 +474,7 @@ static struct {
 	u32 hits, misses;       // reads served from RAM / off the card, per build
 } s_kc;
 
+// Empties the cache but leaves the hold flags as they are.
 static void kc_free(void) {
 	for (int i = 0; i < s_kc.nKits; i++)
 		kit_close(&s_kc.kits[i]);
@@ -496,8 +509,7 @@ bool carkit_cache_held(void) {
 	return s_kc.shop;
 }
 
-// Drops whatever was kept for another data root (never seen: the root is the
-// card's one folder).
+// Drops whatever was kept for another data root. In practice there is only one.
 static void kc_root(const char* root) {
 	if (strcmp(s_kc.root, root) != 0) {
 		kc_free();
@@ -519,7 +531,7 @@ static bool kc_take(Kit* k, const char* name) {
 	return false;
 }
 
-// A kit an assembly opened, handed to the cache instead of closed.
+// Hands a kit an assembly opened to the cache. False when the caller must close it.
 static bool kc_put(Kit* k) {
 	if (!s_kc.hold || k->cached || s_kc.nKits >= MAX_KITS)
 		return false;
@@ -544,7 +556,7 @@ static bool kc_lookup(const Kit* k, u32 off, void* dst, u32 size) {
 	return false;
 }
 
-// A run just read off the card, kept while the cache is held.
+// Keeps a copy of a run just read off the card, while the shop hold is on.
 static void kc_store(const Kit* k, u32 off, const void* src, u32 size) {
 	if (!s_kc.shop || s_kc.bytes + size > KC_BUDGET)
 		return;
@@ -581,19 +593,18 @@ static bool kit_read(const Kit* k, u32 off, void* dst, u32 size) {
 	return true;
 }
 
-// Many kit runs read as a batch: the ones the cache holds come from RAM, the
-// rest are sorted by file and offset and neighbours (gap <= KR_GAP, span <=
-// KR_SPAN) share one seek+read. A car's blob asks for ~200 small runs (each
-// part instance's vertices and indices, then every texture), mostly close
-// together in the kit, and on the SD card each separate seek+read costs far
-// more than the bytes between them.
+// One wanted run of a batch read. A car's blob asks for ~200 small runs (each part
+// instance's vertices and indices, then every texture), mostly close together in the
+// kit, and on the SD card a separate seek+read costs far more than the bytes between
+// them. So runs in the cache come from RAM, and the rest are sorted by file and
+// offset, neighbours (gap <= KR_GAP, span <= KR_SPAN) sharing one seek+read.
 typedef struct {
 	const Kit* k;
 	u32 off, size;
 	u8* dst;
 } KRead;
 
-// The last build_blob()'s batch: ms reading and KB asked for (#348).
+// The last build_blob()'s batch, for the timing log: ms reading and KB asked for.
 static u32 s_blobReadMs, s_blobReadKB;
 
 #define KR_GAP  (16u * 1024u)
@@ -607,6 +618,7 @@ static int kread_cmp(const void* a, const void* b) {
 	return x->off < y->off ? -1 : x->off > y->off ? 1 : 0;
 }
 
+// Reads all `n` runs (see KRead). Reorders `rs`. False on any short read.
 static bool kit_read_batch(KRead* rs, int n) {
 	int m = 0; // misses compacted to the front
 	for (int i = 0; i < n; i++) {
@@ -673,6 +685,8 @@ static bool kit_read_batch(KRead* rs, int n) {
 	return ok;
 }
 
+// Opens k->name's file, checks the header and loads its tables. False, with the reason
+// logged, when it is missing or malformed.
 static bool kit_open(Kit* k, void (*log)(const char*)) {
 	k->tried = true;
 	FILE* f = kit_file(k);
@@ -694,8 +708,8 @@ static bool kit_open(Kit* k, void (*log)(const char*)) {
 	ok = ok && k->version >= 1 && k->version <= NFSK_VERSION;
 	k->batchSize = k->version >= 3 ? NFSK_BATCH : NFSK_BATCH_V2;
 	k->partSize = k->version >= 4 ? NFSK_PART : NFSK_PART_V3;
-	// A v1 kit (packed before #204 slice 3) still assembles; it just has no
-	// wheel lines, so its car keeps the old wheel stand-in (place_wheels_v1).
+	// A v1 kit still assembles; it just has no wheel lines, so its car gets the
+	// simpler wheel placement of place_wheels_v1().
 	const u32 hdr = k->version >= 2 ? NFSK_HDR : NFSK_HDR_V1;
 	if (ok && hdr > NFSK_HDR_V1)
 		ok = size >= (long)hdr &&
@@ -738,6 +752,7 @@ static bool kit_open(Kit* k, void (*log)(const char*)) {
 	return true;
 }
 
+// The kit's entry for model `hash`, or NULL.
 static const u8* kit_part(const Kit* k, u32 hash) {
 	u32 lo = 0, hi = k->nParts;
 	while (lo < hi) {
@@ -751,6 +766,7 @@ static const u8* kit_part(const Kit* k, u32 hash) {
 	return NULL;
 }
 
+// The index of texture `hash` in the kit, or -1.
 static int kit_tex(const Kit* k, u32 hash) {
 	u32 lo = 0, hi = k->nTex;
 	while (lo < hi) {
@@ -777,6 +793,8 @@ static u32 kit_slot(const Kit* k, u32 slot) {
 	return 0;
 }
 
+// Copies the matrix of a model's position marker into `m`. False, leaving `m` alone,
+// when the model has no such marker.
 static bool kit_marker(const Kit* k, u32 partHash, u32 markerHash, float m[16]) {
 	for (u32 i = 0; i < k->nMarker; i++) {
 		const u8* r = k->tab + k->oMarker + i * NFSK_MARKER;
@@ -788,8 +806,8 @@ static bool kit_marker(const Kit* k, u32 partHash, u32 markerHash, float m[16]) 
 	return false;
 }
 
-// A texture's run in the blob. Entries and their data are both written in
-// hash order (kit_pack.py), so a run ends where the next one starts.
+// Bytes of texture `i`'s data. Entries and data are both written in hash order
+// (kit_pack.py), so a run ends where the next one starts.
 static u32 kit_tex_size(const Kit* k, int i) {
 	const u32 off = rd32(k->tab + i * NFSK_TEX + 12);
 	const u32 end = (u32)(i + 1) < k->nTex ? rd32(k->tab + (i + 1) * NFSK_TEX + 12)
@@ -799,6 +817,7 @@ static u32 kit_tex_size(const Kit* k, int i) {
 
 // ---------------------------------------------------------------- assembly
 
+// One placed copy of a kit part: which model, where, and how it is painted and drawn.
 typedef struct {
 	Kit* kit;
 	const u8* part;
@@ -816,6 +835,7 @@ typedef struct {
 	u32 partFl;
 } Inst;
 
+// Everything one assembly works with, from asm_begin() to asm_end().
 typedef struct {
 	const char* root;
 	const char* car;
@@ -835,16 +855,16 @@ typedef struct {
 	int nDecals;
 	Kit* decalKit;
 	bool staleLods;   // a kit without the LOD models the table names, logged once
-	// The light materials (TASKS.md #166): each paint slot's, [0] the body's,
-	// and the window tint's, as choose_light_mats() found them; then one
-	// lightmat_index() per batch build_blob() wrote, for model3d. batchMat is
-	// NULL without GLOBAL/LIGHTMATS.nfsl.
+	// The light materials: each paint slot's, [0] the body's, and the window
+	// tint's, as choose_light_mats() found them; then one lightmat_index() per
+	// batch build_blob() wrote, for model3d. batchMat is NULL without
+	// GLOBAL/LIGHTMATS.nfsl.
 	const LightMat* paintMat[CARKIT_PAINT_SLOTS];
 	const LightMat* tintMat;
 	u8* batchMat;
 	u32 nBatchMat;
-	// The glass (#324): each window batch build_blob() wrote, which window it
-	// is, and the blob's three cracked panes. nGlass 0 for a car without them.
+	// The glass: each window batch build_blob() wrote, which window it is, and
+	// the blob's three cracked panes. nGlass is 0 for a car without them.
 	int* glassBatch;
 	u8* glassWin;
 	int nGlass;
@@ -869,6 +889,8 @@ static void alog(const Asm* a, const char* fmt, ...) {
 	a->log(b);
 }
 
+// The kit called `name`, opened on first use. NULL when it is not usable; a missing
+// one is remembered, so it is tried and logged once.
 static Kit* get_kit_named(Asm* a, const char* name) {
 	for (int i = 0; i < a->nKits; i++)
 		if (strcmp(a->kits[i].name, name) == 0)
@@ -883,6 +905,7 @@ static Kit* get_kit_named(Asm* a, const char* name) {
 	return kit_open(k, a->log) ? k : NULL;
 }
 
+// The same, by its index in PARTMODELS' kit name list.
 static Kit* get_kit(Asm* a, u8 index) {
 	if (index == NO_KIT || index >= a->pm->nKits)
 		return NULL;
@@ -892,12 +915,14 @@ static Kit* get_kit(Asm* a, u8 index) {
 	return get_kit_named(a, name);
 }
 
+// The PARTMODELS entry of the part fitted in slot `s`, or NULL.
 static const u8* slot_entry(const Asm* a, int s) {
 	if (s < 0 || s >= a->numSlots || !a->slots[s])
 		return NULL;
 	return pm_find(a->pm, a->slots[s]);
 }
 
+// The fitted part's upgrade level: 0 for stock or empty, above 0 for aftermarket.
 static int slot_level(const Asm* a, int s) {
 	const u8* e = slot_entry(a, s);
 	return e ? pe_level(e) : 0;
@@ -926,6 +951,7 @@ static void ident(float m[16]) {
 	m[0] = m[5] = m[10] = m[15] = 1.0f;
 }
 
+// Appends an instance. NULL when the car is full.
 static Inst* push_inst(Asm* a, Kit* k, const u8* p, const float m[16], bool mirrorY,
 		u8 paint, int slot, u8 tint, u8 lods) {
 	if (a->nInst >= MAX_INST)
@@ -944,12 +970,10 @@ static Inst* push_inst(Asm* a, Kit* k, const u8* p, const float m[16], bool mirr
 	return in;
 }
 
-// The car LODs (CarRenderInfo::Render, Speed.elf 0x80239018). Render picks one
-// level for the car (world_car_lod) and draws each part's model out of its
-// row of LOD models (+0x179c, part * 32) at that level, skipping the part
-// when the row has none -- the A model's row too, so a part with no A model
-// is never drawn. The wheels are the exception: their section (0x8023cd00)
-// takes the level clamped to C, and the brakes are drawn in the same section.
+// Whether a slot is drawn by Render's wheel section (Speed.elf 0x8023cd00). Retail
+// picks one LOD for the whole car and draws each part's model for that level,
+// skipping the part when it has none, LOD A included. The wheels and brakes are the
+// exception: their section clamps the level to C.
 static bool wheel_section(int slot) {
 	return slot >= SLOT_FRONT_BRAKE && slot <= SLOT_REAR_WHEEL;
 }
@@ -995,6 +1019,7 @@ static void add_lods(Asm* a, Inst* in, u32 hash) {
 			push_inst(a, A.kit, lp[v], A.m, A.mirrorY, A.paint, A.slot, A.tint, lods[v]);
 }
 
+// Places model `hash` of kit `k`, LOD models included. False when the kit lacks it.
 static bool add_inst(Asm* a, Kit* k, u32 hash, const float m[16], bool mirrorY,
 		u8 paint, int slot, u8 tint) {
 	const u8* p = k ? kit_part(k, hash) : NULL;
@@ -1015,8 +1040,8 @@ static bool inst_is_a(const Inst* in) {
 	return !in->lods || (in->lods & 1u);
 }
 
-// A car whose levels together pass u16 indexing keeps LOD A alone, drawn at
-// every distance, rather than not being built at all.
+// Drops the LOD B-D models of a car that would pass u16 vertex indexing with them:
+// it is drawn at LOD A at every distance rather than not built at all.
 static void fit_lods(Asm* a) {
 	u32 nVert = 0;
 	for (int i = 0; i < a->nInst; i++)
@@ -1035,6 +1060,7 @@ static void fit_lods(Asm* a) {
 	a->nInst = n;
 }
 
+// Points texture slot `slot` at `tex`, if the car's kit has that texture.
 static void add_override(Asm* a, u32 slot, u32 tex) {
 	if (a->nOver < MAX_OVER && kit_tex(a->carKit, tex) >= 0) {
 		a->overSlot[a->nOver] = slot;
@@ -1043,8 +1069,9 @@ static void add_override(Asm* a, u32 slot, u32 tex) {
 	}
 }
 
-// What Render__13CarRenderInfo draws, and where. Decoded from the PC build
-// (FUN_006219xx) and Speed.elf; TASKS.md #204 carries the evidence.
+// Whether slot `s` is drawn by the main loop, in car space. What gets drawn and
+// where follows Render__13CarRenderInfo, decoded from the PC build (FUN_006219xx)
+// and Speed.elf:
 //
 //   * The main loop draws models 0 and 1 of every loaded slot in car space,
 //     except the ones with placement code of their own: the side mirrors, the
@@ -1079,9 +1106,9 @@ static bool main_loop_draws(int s) {
 	return s < SLOT_DAMAGE_FRONT || s >= SLOT_DECAL_HOOD;
 }
 
-// RideInfo's part-enable pass (FUN_0061BCD0, run after every slot install;
-// TASKS.md #206). It starts every slot enabled, and Render's main loop and
-// FUN_00638190's marker walk both skip a disabled one (the byte array at
+// Decides which slots are switched off (RideInfo's part-enable pass, FUN_0061BCD0,
+// run after every slot install). Every slot starts enabled, and Render's main loop
+// and FUN_00638190's marker walk both skip a disabled one (the byte array at
 // RideInfo+0x838, read at 0x6230e2). What it switches:
 //
 //   * An aftermarket widebody (WIDE_BODY level > 0) is the whole shell: it
@@ -1114,8 +1141,8 @@ static bool draws(const Asm* a, int s) {
 	return main_loop_draws(s) && a->enabled[s];
 }
 
-// ShowTrunkUnderInFE (Speed.elf 0x802313ec): the car types whose trunk
-// underside the frontend shows with the trunk shut, by name.
+// The car types whose trunk underside the frontend shows with the trunk shut
+// (retail ShowTrunkUnderInFE, Speed.elf 0x802313ec).
 static bool trunk_under_in_fe(const char* car) {
 	static const char* const kCars[] = {
 		"PEUGOT", "FOCUS", "COROLLA", "240SX", "PEUGOT106", "CORSA", "HUMMER",
@@ -1167,6 +1194,8 @@ static u32 part_tag(const Asm* a, int s, int mi) {
 	return MODEL3D_BATCH_PART | fl | ((u32)loc << MODEL3D_BATCH_CORNER_SHIFT);
 }
 
+// Places both models of slot `s` on the base part's `marker`, or in car space when
+// there is no base or no such marker.
 static void place_on_marker(Asm* a, int s, u32 marker, u8 paint, const u8* base) {
 	float m[16];
 	ident(m);
@@ -1204,18 +1233,15 @@ static void quarter_turn_y(float m[16]) {
 	memcpy(m + 8, r2, sizeof(r2));
 }
 
-// The exhaust tips and the plate. FUN_00638190 walks the position markers of
-// model 0 of every enabled slot and files each exhaust marker into Render's
-// list +0x166 and each plate marker into +0x188. Render then draws the EXHAUST
-// slot's models 0 and 1 once per exhaust marker, with the exhaust material,
-// and the LICENSE_PLATE slot's once per plate marker, each at R * marker.
-// Only rear bumpers and widebody bodies carry these markers, so walking the
-// slots the main loop draws finds the same set -- and only one of the two is
-// ever enabled.
+// Places the exhaust tips and the plate. The exhaust and plate markers are gathered
+// off model 0 of every enabled slot, then the EXHAUST slot's models are placed once
+// per exhaust marker and the LICENSE_PLATE slot's once per plate marker, each at
+// R * marker (quarter_turn_y()). Only rear bumpers and widebody bodies carry these
+// markers, and only one of the two is ever enabled. Retail: FUN_00638190 fills the
+// lists, Render draws them.
 //
-// On ten car types (the hatches) Render puts the plate on the trunk lid's
-// matrix rather than the car's, so it swings up with an opened trunk. This
-// port never opens the trunk, and closed the two are the same.
+// On ten car types (the hatches) retail hangs the plate on the trunk lid's matrix, so
+// it swings up with an opened trunk. Here it always stays with the body.
 static void place_rear(Asm* a) {
 	float mk[2][MAX_REAR_MARKERS][16];
 	int n[2] = { 0, 0 };
@@ -1257,15 +1283,13 @@ static void place_rear(Asm* a) {
 	}
 }
 
-// The underglow's tubes (TASKS.md #257). UpdateCarParts (Speed.elf 0x80233fcc)
-// takes the models of three slots -- FRONT_BUMPER, SKIRT and REAR_BUMPER, or
-// the WIDE_BODY for all three when an aftermarket widebody is fitted, since
-// that one part carries every neon marker -- and asks each for
-// FRONT_NEON_<i>_START/_END, SIDE_NEON_<i>_... and REAR_NEON_<i>_... in turn,
-// i = 0..2. A pair goes in only when both markers are there, and a marker's
-// translation is the tube end in car space. RenderNeon's first call draws
-// these; the engine and trunk tubes are collected below, the cabin's never
-// lights (see carneon.h).
+// Collects the neon tubes and their colours. The underglow markers
+// (FRONT_NEON_<i>_START/_END, SIDE_NEON_<i>_..., REAR_NEON_<i>_..., i = 0..2) are
+// looked for on the FRONT_BUMPER, SKIRT and REAR_BUMPER models, or on the WIDE_BODY
+// for all three when an aftermarket widebody is fitted, since that one part carries
+// them all. A tube needs both its markers; their translations are its ends in car
+// space (retail UpdateCarParts, Speed.elf 0x80233fcc). The cabin's neon never lights
+// (see carneon.h).
 static void collect_neon(Asm* a, CarKitInfo* info) {
 	static const char* const prefix[3] = { "FRONT_NEON_", "SIDE_NEON_", "REAR_NEON_" };
 	const bool wide = slot_level(a, SLOT_WIDE_BODY) > 0;
@@ -1290,11 +1314,9 @@ static void collect_neon(Asm* a, CarKitInfo* info) {
 			memcpy(sg->b, me + 12, sizeof(sg->b));
 		}
 	}
-	// The engine bay's and the trunk's (TASKS.md #506): the CarRenderInfo
-	// constructor's ENGINE_NEON_START_%d / _END_%d (n < 5) on the ENGINE
-	// slot's model 0 and MARKER_TRUNK_NEON_START_%d / _END_%d (n < 4) on the
-	// TRUNK_AUDIO layout's model 0 (the strings are SPEED2.EXE's). Both
-	// models are authored in car space, as place_bay() draws them.
+	// The engine bay's and the trunk's tubes, off the ENGINE slot's and the
+	// TRUNK_AUDIO layout's model 0. Both models are authored in car space, as
+	// place_bay() draws them.
 	static const struct {
 		u8 slot, max;
 		const char* start;
@@ -1329,14 +1351,11 @@ static void collect_neon(Asm* a, CarKitInfo* info) {
 	info->bayLit[1] = slot_level(a, SLOT_TRUNK_AUDIO) == 3;
 }
 
-// The light flares (TASKS.md #296). CreateCarLightFlares (Speed.elf
-// 0x80235e50, SPEED2.EXE 0x6204d0) walks model 0 of every model slot, enabled
-// or not, and makes a flare of each of the six light markers it finds there:
-// at the marker's translation, facing along its third row, less the BODY
-// model's pivot: CarRenderInfo+0x30, which its constructor (0x802314c0) sets
-// from eModel::GetPivotPosition of slot BODY's model 0 just before. A v3 kit
-// has no pivots and reads as zero, which every shipped BODY_A but
-// COROLLA_KITW02's (1 cm each way) is.
+// Collects the light flares: every light marker on model 0 of every model slot,
+// enabled or not, at the marker's translation, facing along its third row (retail
+// CreateCarLightFlares, Speed.elf 0x80235e50, SPEED2.EXE 0x6204d0). Positions are
+// less the BODY model's pivot, as CarRenderInfo+0x30 is. A v3 kit has no pivots and
+// reads as zero, which every shipped BODY_A but COROLLA_KITW02's (1 cm each way) is.
 static void collect_lights(Asm* a, CarKitInfo* info) {
 	info->bulbPart = SLOT_HEADLIGHT_BULB < a->numSlots ? a->slots[SLOT_HEADLIGHT_BULB] : 0;
 	float pivot[3] = { 0.0f, 0.0f, 0.0f };
@@ -1379,8 +1398,8 @@ static void collect_lights(Asm* a, CarKitInfo* info) {
 	}
 }
 
-// UpdateCarParts' hood nozzle positions (Speed.elf 0x802334D0): the two
-// markers on the BASE slot's model 0, render slot 0 there.
+// Finds the Nitrous Purge's two hood nozzles, on the BASE slot's model 0
+// (retail UpdateCarParts, Speed.elf 0x802334D0).
 static void collect_purge(Asm* a, CarKitInfo* info) {
 	static const u32 kHood[2] = { 0xE3DE69DBu, 0x601A6CCEu };
 	Kit* k;
@@ -1393,9 +1412,9 @@ static void collect_purge(Asm* a, CarKitInfo* info) {
 	}
 }
 
-// CarRenderInfo::CarRenderInfo's InitSectorPositions (Speed.elf 0x8024C4E4)
-// for #324: each breakable item's marker, wherever on the car's drawn models
-// it is, as the marker's own translation (x, y), the last found winning.
+// Finds each breakable item's marker, wherever on the car's drawn models it is, and
+// keeps its own translation (x, y), the last found winning (retail InitSectorPositions,
+// Speed.elf 0x8024C4E4).
 static void collect_damage(Asm* a, CarKitInfo* info) {
 	info->damageItems = 0;
 	for (int i = 0; i < a->nInst; i++) {
@@ -1414,11 +1433,9 @@ static void collect_damage(Asm* a, CarKitInfo* info) {
 	}
 }
 
-// CarRenderInfo's exhaust list (#317): the constructor (Speed.elf 0x802314C0)
-// walks the position markers of model 0 of every enabled part and files each
-// of the six exhaust markers into list 10 (CarRenderInfo+0x58C), at the
-// marker's translation with no flips -- the same markers place_rear() hangs
-// the tips on. TriggerEffect puts the nitrous flame (CARFX_NITRO) there.
+// Collects the exhaust tips the nitrous flame (CARFX_NITRO) comes out of: the same
+// markers place_rear() hangs the tips on, at the marker's translation with no flips
+// (CarRenderInfo's list 10 at +0x58C, constructor Speed.elf 0x802314C0).
 static void collect_exhaust(Asm* a, CarKitInfo* info) {
 	info->exhausts = 0;
 	for (int s = SLOT_BASE; s <= SLOT_LAST_MODEL; s++) {
@@ -1439,11 +1456,10 @@ static void collect_exhaust(Asm* a, CarKitInfo* info) {
 	}
 }
 
-// CarRenderInfo's glass position lists (#513): the constructor (Speed.elf
-// 0x802314C0, its marker switch at 0x80232DC0..) files these markers of model
-// 0 of every enabled part, at the marker's translation with no flips, into
-// lists 12..17 (the windows) and 18..23 (both headlights, both brakelights,
-// then each one). The XECD_*_Glass emitters burst at 12..17 and 20..23.
+// The markers broken glass bursts from, and the list each goes in. Retail's
+// constructor (Speed.elf 0x802314C0, marker switch at 0x80232DC0) files them into
+// position lists 12..17 (the windows) and 18..23 (both headlights, both brakelights,
+// then each one); the XECD_*_Glass emitters use 12..17 and 20..23.
 static const struct {
 	u32 marker;
 	u8  list;   // CARKIT_GLASS_LISTS' index: posType 12..17 -> 0..5, 20..23 -> 6..9
@@ -1460,6 +1476,7 @@ static const struct {
 	{ 0xBF700A79u, 9 }, { 0x02B52399u, 9 },   // 23 brakelight right
 };
 
+// Fills info->glassPos from model 0 of every enabled part, markers as authored.
 static void collect_glass(Asm* a, CarKitInfo* info) {
 	memset(info->glassPosN, 0, sizeof(info->glassPosN));
 	for (int s = SLOT_BASE; s <= SLOT_LAST_MODEL; s++) {
@@ -1500,10 +1517,9 @@ static bool slot_filled(const Asm* a, int s) {
 	return s < a->numSlots && a->slots[s] != 0;
 }
 
-// What RenderTireMask (Speed.elf 0x80236918, SPEED2.EXE 0x620600) reads: the
-// matrices the rims are drawn with, and the front wheel part's
-// KEY_INNER_RADIUS (GetPart(0x1d)), its rim size in inches. Retail takes 17
-// when the RideInfo has no front wheel part.
+// Hands out the rim matrices and the front wheel part's size in inches
+// (KEY_INNER_RADIUS), which the tyre mask needs (retail RenderTireMask, Speed.elf
+// 0x80236918, SPEED2.EXE 0x620600). Retail takes 17 without a front wheel part.
 // PORT: and so does a PARTMODELS.nfsm packed before the rim sizes were carried.
 static void collect_rims(const Asm* a, CarKitInfo* info) {
 	memcpy(info->rim, a->rim, sizeof(info->rim));
@@ -1514,52 +1530,42 @@ static void collect_rims(const Asm* a, CarKitInfo* info) {
 	info->rimInches = have ? (float)(s8)v : CARKIT_RIM_INCHES;
 }
 
-// Rims, spinners and brakes, put on the four CarTypeInfo corners (FL, FR,
-// RR, RL) the way Render__13CarRenderInfo puts them there. Decoded from the PC
-// build: Render (FUN_00620ae0), the per-corner offsets it reads (FUN_0061fe10)
-// and the marker pass (FUN_00638190); TASKS.md #204 slice 3 has the evidence.
-//
-//   * A rim, the wheel part's model 0, is scaled across its width to the
-//     corner's tyre width when that axle's wheel is aftermarket (s = w / 0.184)
-//     and drawn as authored when it is stock. Its outer face lands on the
-//     fender line, or on the widebody line under an aftermarket WIDE_BODY, and
-//     the barrel runs inboard from there.
-//   * The mesh is the right-hand corner's (#126). The left corners get it
-//     turned half a turn about z -- a rotation, not a mirror, so a directional
-//     spoke pattern keeps its handedness.
-//   * The spinner, model 1, sits exactly where the rim does, pushed outward
-//     by the front wheel part's SPINNEROFFSET attribute. Only the 31 STOCK
-//     RIMS parts carry that attribute and none of them has a model 1, so the
-//     push is 0 for every spinner the game ships and is not carried.
-//   * The brakes sit p inboard of the same line and are mirrored, not turned,
-//     for the left corners: p is the wheel model's MARKER_BRAKE depth times s,
-//     or half the tyre width for a wheel without the marker. Render takes both
-//     axles' brakes from the FRONT_BRAKE part: model 0 at the front, and at the
-//     rear model 1 (its REAR_BRAKE_A caliper) when it is stock, else model 0.
-//   * Model 0 of each wheel takes the rim paint on its MAGSILVER, MAGCHROME
-//     and MAGGUNMETAL sub-meshes only when the front wheel is aftermarket and
-//     the save filled the rim paint slot; otherwise it keeps its own material.
-//     The PC build never applies the spinner paint ([0xeb] is always 0). The
-//     brakes take the brake paint on CALIPER/CALLIPER under the same kind of
-//     gate.
-//
-// That is the car parked. Every part placed here carries its corner and kind
-// (model3d.h MODEL3D_BATCH_CORNER_*), and model3d turns it about the corner's
-// pivot as the wheel moves (model3d_set_car_wheels): the record's x and z,
-// and y where Render's frame has the wheel matrix -- half the tyre width
-// inboard of the line under an aftermarket rim, on it under a stock one
-// (SPEED2.EXE: the width times 0.5, 0x8026c0, is 0 at stock). The front
-// corners' steering z offset is left out: 0.03 times the camber tweak
-// (0x7a6758 x 0x7a6750), which nothing sets.
-//
-// A part whose kit is not on the card falls back to the car's own stock wheel
-// or brake, placed as if the slot were stock and with no paint of its own --
-// it is not the part the save's paint was chosen for.
+// Marks every instance from `first` on as part `kind` (MODEL3D_WHEEL_*) of `corner`,
+// so model3d can turn it with the wheel.
 static void tag_wheel(Asm* a, int first, int corner, int kind) {
 	for (int i = first; i < a->nInst; i++)
 		a->inst[i].wheel = (u8)(kind << 2 | corner);
 }
 
+// Puts rims, spinners and brakes on the four CarTypeInfo corners (FL, FR, RR, RL),
+// as Render does (PC FUN_00620ae0, its offsets FUN_0061fe10, markers FUN_00638190).
+//
+//   * A rim, the wheel part's model 0, is scaled across its width to the corner's
+//     tyre width when that axle's wheel is aftermarket, and drawn as authored when
+//     it is stock. Its outer face lands on the fender line, or on the widebody line
+//     under an aftermarket WIDE_BODY, and the barrel runs inboard from there.
+//   * The mesh is the right-hand corner's. The left corners get it turned half a
+//     turn about z -- a rotation, not a mirror, so a directional spoke pattern
+//     keeps its handedness.
+//   * The spinner, model 1, sits exactly where the rim does. Retail's
+//     SPINNEROFFSET push is 0 for every spinner the game ships, so it is left out.
+//   * The brakes sit p inboard of the same line and are mirrored, not turned, for
+//     the left corners: p is the wheel model's MARKER_BRAKE depth times the rim's
+//     scale, or half the tyre width for a wheel without the marker. Both axles'
+//     brakes come from the FRONT_BRAKE part: model 0 at the front, and at the rear
+//     model 1 (its REAR_BRAKE_A caliper) when it is stock, else model 0.
+//   * The rim paint goes only on the MAGSILVER, MAGCHROME and MAGGUNMETAL
+//     sub-meshes, and only when the front wheel is aftermarket and the save filled
+//     the rim paint slot. The brake paint goes on CALIPER/CALLIPER under the same
+//     kind of gate. The PC build never applies the spinner paint.
+//
+// That is the car parked. model3d turns each part about its corner's pivot as the
+// wheel moves (model3d_set_car_wheels): the corner's x and z, with y half the tyre
+// width inboard of the line under an aftermarket rim and on it under a stock one.
+//
+// A part whose kit is not on the card falls back to the car's own stock wheel or
+// brake, placed as if the slot were stock and without the save's paint, which was
+// chosen for another part.
 static void place_wheels(Asm* a) {
 	const Kit* ck = a->carKit;
 	const bool wide = slot_level(a, SLOT_WIDE_BODY) > 0;
@@ -1647,10 +1653,9 @@ static void place_wheels(Asm* a) {
 	}
 }
 
-// A v1 car kit has no wheel lines to seat a rim on, so it keeps what this file
-// drew before slice 3: the car's own stock wheel and brakes, centred on each
-// corner's centre plane and mirrored for the left corners, as car_pack.py's
-// stock bake still has them.
+// Wheels for a v1 car kit, which has no wheel lines to seat a rim on: the car's own
+// stock wheel and brakes, centred on each corner's centre plane and mirrored for the
+// left corners, as in car_pack.py's stock bake.
 static void place_wheels_v1(Asm* a) {
 	static const struct {
 		u8 slot, c0, c1;
@@ -1679,23 +1684,8 @@ static void place_wheels_v1(Asm* a) {
 	}
 }
 
-// The engine bay and the trunk audio install (TASKS.md #314): Render's two
-// blocks after the main loop (Speed.elf 0x8023df44 .. 0x8023e660,
-// tools/re/wip314/trunkaudio_spec.md). Each at LOD A whatever the car's
-// level, in car space, tagged for model3d.c (MODEL3D_BATCH_PART_LIT /
-// _AUDIO):
-//   * the ENGINE slot's models 0 and 1, only with the hood not closed;
-//     model 0 under the light scaled by the hood's swing x0.6;
-//   * on the frontend car or the player's (s_audio) the TRUNK_AUDIO layout's
-//     models 0 and 1, open trunk or not, model 0 under the trunk's x0.9;
-//   * and component i on the layout's MARKER_AUDIO_COMP_i (none without the
-//     marker), under the trunk's light, in the component paint: in the
-//     frontend the installed part's model (its _PAINT_A model 1 above trunk
-//     level 1), in the world the AUDIO_COMP_EMPTY_<size> placeholder of the
-//     same paint choice, size by sizeTable (0x8033c11c).
-// With a level-3 ENGINE / TRUNK_AUDIO part, Render adds that bay's neon
-// colour ([0xd9] / [0xdf]) to the scaled light: CarKitInfo bayLit, applied
-// by model3d.c from Model3DPartPose neonAdd (#506).
+// Places one engine bay or trunk part with the given MODEL3D_BATCH_PART* bits, at
+// LOD A whatever the car's level. Skips quietly a model the kit lacks.
 static void push_bay(Asm* a, Kit* k, u32 hash, const float m[16], u8 paint, int slot,
 		u32 partFl) {
 	const u8* p = k ? kit_part(k, hash) : NULL;
@@ -1707,6 +1697,17 @@ static void push_bay(Asm* a, Kit* k, u32 hash, const float m[16], u8 paint, int 
 	a->partTag = 0;
 }
 
+// Places the engine bay and the trunk audio install, Render's two blocks after the
+// main loop (Speed.elf 0x8023df44 .. 0x8023e660). All in car space, tagged so that
+// model3d.c decides when each is drawn and how it is lit:
+//   * the ENGINE slot's models 0 and 1, only with the hood not closed; model 0 is
+//     lit by how far the hood is open;
+//   * on the frontend car or the player's (s_audio) the TRUNK_AUDIO layout's
+//     models 0 and 1, open trunk or not, model 0 lit by the trunk's opening;
+//   * and component i on the layout's MARKER_AUDIO_COMP_i (none without the marker),
+//     in the audio paint: the installed part's model for the frontend (its _PAINT_A
+//     model 1 above trunk level 1), and for the world the AUDIO_COMP_EMPTY_<size>
+//     placeholder of the same paint choice.
 static void place_bay(Asm* a) {
 	float id[16];
 	ident(id);
@@ -1732,6 +1733,7 @@ static void place_bay(Asm* a) {
 	}
 	if (!box || !bk)
 		return;
+	// Each component position's size (retail sizeTable, 0x8033c11c).
 	static const u8 kSize[12] = { 0, 0, 1, 1, 2, 2, 0, 0, 0, 0, 1, 1 };
 	static const char* const kSizeName[3] = { "SMALL", "MEDIUM", "LARGE" };
 	const int paintSel = slot_level(a, SLOT_TRUNK_AUDIO) > 1;
@@ -1761,6 +1763,8 @@ static void place_bay(Asm* a) {
 			SLOT_TRUNK_AUDIO), n, ak ? "" : " -- no CARS/" AUDIO_KIT ".nfsk, no placeholders");
 }
 
+// Places every part of the car: the main loop's slots, then those with rules of
+// their own.
 static void assemble_parts(Asm* a) {
 	float id[16];
 	ident(id);
@@ -1843,12 +1847,11 @@ static void choose_textures(Asm* a, const char** doorline) {
 	}
 }
 
-// UpdateDecalTextures (SPEED2.EXE 0x61FF40, Speed.elf 0x80234fd0). Every
-// layout position starts at DEFAULTALPHA. Then each of the seven layouts the
-// save fitted -- the hood's only on a car with a HOOD part -- that has both a
-// SIZE and a SHAPE points position k at the decal in CarSlotId
-// 0x62 + layout * 8 + k: its NAME hash carried on with "_SQUARE", "_RECT" or
-// "_WIDE", by the layout's SHAPE. An empty position keeps DEFAULTALPHA.
+// Picks the decal textures (retail UpdateDecalTextures, SPEED2.EXE 0x61FF40,
+// Speed.elf 0x80234fd0). Each of the seven layouts the save fitted that has a SHAPE
+// -- the hood's only on a car with a HOOD part -- points position k at the decal in
+// CarSlotId 0x62 + layout * 8 + k: its NAME hash carried on with "_SQUARE", "_RECT"
+// or "_WIDE", by the layout's SHAPE. An empty position stays hidden.
 static void choose_decals(Asm* a) {
 	static const char* const shapeName[3] = { "SQUARE", "RECT", "WIDE" };
 	static const char* const suffix[3] = { "_SQUARE", "_RECT", "_WIDE" };
@@ -1882,12 +1885,15 @@ static void choose_decals(Asm* a) {
 		a->decalKit = get_kit_named(a, DECAL_KIT);
 }
 
+// A texture the blob will carry: which kit it is in, and its index there.
 typedef struct {
 	Kit* kit;
 	int entry;
 	u32 hash;
 } TexRef;
 
+// The blob index of texture `hash`, adding it to `refs` on first use. -1 when the kit
+// lacks it or the list is full.
 static int tex_ref(TexRef* refs, int* n, Kit* k, u32 hash) {
 	for (int i = 0; i < *n; i++)
 		if (refs[i].hash == hash)
@@ -1901,12 +1907,15 @@ static int tex_ref(TexRef* refs, int* n, Kit* k, u32 hash) {
 	return (*n)++;
 }
 
+// Whether a texture slot shows the car's composited skin.
 static bool skin_slot(const Asm* a, u32 slot) {
 	return slot == TEXSLOT_BODY_OUTER || slot == TEXSLOT_BODY_TRIM ||
 	       slot == TEXSLOT_GLOBAL_SKIN1 || slot == TEXSLOT_SPOILER_SKIN ||
 	       slot == TEXSLOT_ROOF_SKIN || slot == a->skinTex;
 }
 
+// The blob texture a batch of `in` draws with for texture slot `slot`: -1 for flat
+// paint, TEX_HIDDEN for a decal position with nothing on it.
 static s32 batch_tex(Asm* a, const Inst* in, u32 slot, TexRef* refs, int* nRefs) {
 	if (in->slot >= SLOT_DECAL_HOOD && in->slot <= SLOT_LAST_MODEL &&
 	    slot - TEXSLOT_DUMMY_DECAL1 < DECAL_POSITIONS) {
@@ -1957,10 +1966,8 @@ static void normal_matrix(const float m[16], float n[9]) {
 static void wr32(u8* p, u32 v) { memcpy(p, &v, 4); }
 static void wrf(u8* p, float v) { memcpy(p, &v, 4); }
 
-// Writes the instances out as one .nfsc in memory.
-// UpdateCarParts (Speed.elf 0x802334d0) takes the render box over GC model
-// slots 0..7 and 0x2f..0x33 -- BASE..ROOF and the five damage slots here,
-// one higher -- then pushes it out by 0.1 m (0x8033bdb4) on every side.
+// The drop shadow's box covers slots BASE..ROOF and the five damage slots, pushed out
+// by this many metres (retail UpdateCarParts, Speed.elf 0x802334d0; pad 0x8033bdb4).
 #define SHADOW_BOX_PAD 0.1f
 
 static bool shadow_box_slot(int s) {
@@ -1968,10 +1975,7 @@ static bool shadow_box_slot(int s) {
 	       (s >= SLOT_DAMAGE_FRONT && s < SLOT_DECAL_HOOD);
 }
 
-// The materials CarRenderInfo's constructor (Speed.elf 0x802314c0) looks up
-// with elGetLightMaterial: the body paint part's LIGHT_MATERIAL (+0x384), each
-// component paint's (+0x390..+0x3ac) under the same gate as its colour and
-// else the body's, and the window tint's (+0x38c), WINDSHIELD without one.
+// A paint part's LIGHT_MATERIAL hash, 0 for none.
 static u32 part_light(const Asm* a, u32 part) {
 	u32 v = 0;
 	if (part)
@@ -1979,6 +1983,9 @@ static u32 part_light(const Asm* a, u32 part) {
 	return v;
 }
 
+// Picks the car's own light materials: the body paint's, each component paint's (else
+// the body's), and the window tint's (else WINDSHIELD). Retail looks these up in
+// CarRenderInfo's constructor (Speed.elf 0x802314c0).
 static void choose_light_mats(Asm* a, const CarKitInfo* info) {
 	const u32 base = SLOT_BASE_PAINT < a->numSlots ? a->slots[SLOT_BASE_PAINT] : 0;
 	a->paintMat[CARKIT_PAINT_BODY] = lightmat_get(part_light(a, base));
@@ -2017,6 +2024,10 @@ static const LightMat* batch_light_mat(const Asm* a, const CarKitInfo* info,
 	return lightmat_get(mh);
 }
 
+// Writes the placed instances out as one .nfsc in memory: reads their geometry and
+// textures off the kits and transforms the vertices into car space. Also fills
+// a->batchMat, the glass batches, and info's shadow box and part counts. The caller
+// frees the result; NULL on failure.
 static u8* build_blob(Asm* a, size_t* outSize, CarKitInfo* info) {
 	u32 nVert = 0, nIdx = 0, nBatch = 0;
 	for (int i = 0; i < a->nInst; i++) {
@@ -2030,6 +2041,7 @@ static u8* build_blob(Asm* a, size_t* outSize, CarKitInfo* info) {
 		return NULL;
 	}
 
+	// Pick every batch's texture, and note which batches are windows.
 	TexRef* refs = (TexRef*)malloc(MAX_TEX * sizeof(TexRef));
 	s32* bTex = (s32*)malloc((nBatch ? nBatch : 1) * sizeof(s32));
 	if (!refs || !bTex) {
@@ -2073,6 +2085,7 @@ static u8* build_blob(Asm* a, size_t* outSize, CarKitInfo* info) {
 	for (int t = 0; t < nRefs; t++)
 		texBytes += kit_tex_size(refs[t].kit, refs[t].entry);
 
+	// Lay the file out: header, textures, batches, vertices, indices, texture data.
 	const u32 oTex = NFSC_HDR;
 	const u32 oBatch = oTex + (u32)nRefs * 16;
 	const u32 oVert = oBatch + nBatch * 16;
@@ -2127,6 +2140,7 @@ static u8* build_blob(Asm* a, size_t* outSize, CarKitInfo* info) {
 		free(rs);
 	}
 
+	// Move each instance into car space, rebase its indices and write its batches.
 	float bbmin[3] = { 1e30f, 1e30f, 1e30f }, bbmax[3] = { -1e30f, -1e30f, -1e30f };
 	float shmin[3] = { 1e30f, 1e30f, 1e30f }, shmax[3] = { -1e30f, -1e30f, -1e30f };
 	u32 vBase = 0, iBase = 0;
@@ -2146,8 +2160,9 @@ static u8* build_blob(Asm* a, size_t* outSize, CarKitInfo* info) {
 		const float* M = in->m;
 		float N[9];
 		normal_matrix(M, N);
-		// LOD A is the car the bounds and the render box are of.
-		// A conditional part (door panels, undersides) is not the car's shape.
+		// The bounds and the shadow box are of the LOD A car, without the parts
+		// that aren't its shape: conditional ones (door panels, undersides), the
+		// engine and the trunk audio.
 		const bool isA = inst_is_a(in) && !(in->partFl & MODEL3D_BATCH_PART_COND) &&
 			in->slot != SLOT_ENGINE &&
 			!(in->slot >= SLOT_TRUNK_AUDIO && in->slot <= SLOT_LAST_AUDIO);
@@ -2208,6 +2223,7 @@ static u8* build_blob(Asm* a, size_t* outSize, CarKitInfo* info) {
 		iBase += ni;
 	}
 
+	// The texture table and the header.
 	u32 tOff = 0;
 	for (int t = 0; t < nRefs && ok; t++) {
 		const Kit* k = refs[t].kit;
@@ -2261,8 +2277,9 @@ static u8* build_blob(Asm* a, size_t* outSize, CarKitInfo* info) {
 	return blob;
 }
 
-// CompositeSkin's reads off the save (SPEED2.EXE 0x61D790): the base, the
-// seven region colours, the four vinyl layers and their remap colours.
+// Fills in what the skin compositor needs from the save: the base paint, the seven
+// region colours, the four vinyl layers and their remap colours (retail
+// CompositeSkin, SPEED2.EXE 0x61D790).
 static void fill_skin(const Asm* a, const char* doorline, CarSkinDesc* d) {
 	memset(d, 0, sizeof(*d));
 	const unsigned int* slots = a->slots;
@@ -2286,8 +2303,8 @@ static void fill_skin(const Asm* a, const char* doorline, CarSkinDesc* d) {
 		}
 	}
 	snprintf(d->doorline, sizeof(d->doorline), "%s", doorline);
-	// CompositeRim / CompositeSpinner's: the front wheel part and the paints
-	// at RideInfo +0x590 + 0x49 * 4 and + 0x4A * 4.
+	// For the rim and spinner skins: the front wheel part and its two paints
+	// (retail CompositeRim / CompositeSpinner).
 	if (SLOT_FRONT_WHEEL < n)
 		d->frontWheel = slots[SLOT_FRONT_WHEEL];
 	if (SLOT_PAINT_RIM < n)
@@ -2296,9 +2313,9 @@ static void fill_skin(const Asm* a, const char* doorline, CarSkinDesc* d) {
 		d->spinnerPaint = slots[SLOT_PAINT_SPINNER];
 }
 
-// PARTMODELS.nfsm and an assembler for `car` wearing `slots`, with the car's
-// own kit opened when it is on the card. NULL (and nothing to free) when the
-// table is missing.
+// Loads PARTMODELS.nfsm (or takes the cached one) and starts an assembly for `car`
+// wearing `slots`. The car's own kit is opened too; a->carKit is NULL when it isn't
+// on the card. Returns NULL, with nothing to free, when the table is missing.
 static Asm* asm_begin(const char* dataRoot, const char* car, const unsigned int* slots,
 		int numSlots, PartModels* pm, void (*log)(const char* msg)) {
 	if (!dataRoot || !car || !slots || numSlots <= SLOT_BASE)
@@ -2338,6 +2355,7 @@ static Asm* asm_begin(const char* dataRoot, const char* car, const unsigned int*
 	return a;
 }
 
+// Closes or caches the kits, closes their files and frees the assembly and the table.
 static void asm_end(Asm* a, PartModels* pm) {
 	for (int i = 0; i < a->nKits; i++) {
 		Kit* k = &a->kits[i];
@@ -2379,7 +2397,7 @@ Model3D* carkit_assemble(const char* dataRoot, const char* car,
 		info = &dummy;
 	memset(info, 0, sizeof(*info));
 	PartModels pm;
-	// #402: where a rebuild's time goes, one line per assembly.
+	// Stage times, logged as one line per assembly.
 	u64 tm[9];
 	tm[0] = osGetTime();
 	Asm* a = asm_begin(dataRoot, car, slots, numSlots, &pm, log);
@@ -2424,8 +2442,8 @@ Model3D* carkit_assemble(const char* dataRoot, const char* car,
 		u8* blob = a->nInst ? build_blob(a, &size, info) : NULL;
 		tm[5] = osGetTime();
 		if (blob) {
-			// #436: the same art up for another live car is borrowed, not
-			// uploaded again (the same car twice, the shared kits).
+			// Textures already up for another live car (the same car twice,
+			// the shared kits) are borrowed, not uploaded again.
 			u32 h0, kb0, h1, kb1, nLive, kbLive;
 			model3d_share_stats(&h0, &kb0, NULL, NULL);
 			model3d_share_textures(true);
@@ -2464,7 +2482,7 @@ Model3D* carkit_assemble(const char* dataRoot, const char* car,
 		} else if (model) {
 			alog(a, "carkit: no GLOBAL/LIGHTMATS.nfsl -- %s keeps the plain lighting", car);
 		}
-		// The glass, also per batch as built, before the merge (#324).
+		// The glass goes by batch as built too, so it is set before the merge.
 		if (model && a->nGlass) {
 			if (model3d_set_glass(model, a->glassBatch, a->glassWin, a->nGlass, a->glassTex))
 				alog(a, "carkit: %s's glass: %d batches can crack", car, a->nGlass);
@@ -2473,7 +2491,8 @@ Model3D* carkit_assemble(const char* dataRoot, const char* car,
 					a->nGlass);
 		}
 		collect_damage(a, info);
-		// After the light materials, which are per batch as built (#345).
+		// Merging comes last: the light materials and glass above are indexed by
+		// batch as built.
 		if (model) {
 			const int before = model3d_batch_count(model);
 			const int gone = model3d_merge_batches(model);

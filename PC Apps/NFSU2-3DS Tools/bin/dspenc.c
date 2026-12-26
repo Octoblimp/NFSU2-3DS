@@ -47,6 +47,12 @@ typedef uint8_t  u8;
 static double dmax(double a, double b) { return a > b ? a : b; }
 
 /* ---------------------------------------------------------------- coef search */
+/* The routines below work on one frame at a time, order 2: vectors and matrices are
+ * indexed 1..2 (entry 0 is the zero-lag term), and pcmBuf points past two samples of
+ * history, so pcmBuf[-1] and pcmBuf[-2] are valid. The names are those of the
+ * published reverse-engineered DSPCorrelateCoefs. */
+
+/* Negated autocorrelation of the frame at lags 0, 1 and 2. */
 
 static void InnerProductMerge(double vecOut[3], const s16 pcmBuf[14])
 {
@@ -57,6 +63,7 @@ static void InnerProductMerge(double vecOut[3], const s16 pcmBuf[14])
     }
 }
 
+/* The 2x2 covariance matrix of the frame's two delayed copies. */
 static void OuterProductMerge(double mtxOut[3][3], const s16 pcmBuf[14])
 {
     for (int x = 1; x <= 2; x++)
@@ -67,6 +74,7 @@ static void OuterProductMerge(double mtxOut[3][3], const s16 pcmBuf[14])
         }
 }
 
+/* LU-decomposes mtx in place with row pivoting. Returns 1 if it is singular or nearly so. */
 static int AnalyzeRanges(double mtx[3][3], int vecIdxsOut[3])
 {
     double recips[3];
@@ -128,6 +136,7 @@ static int AnalyzeRanges(double mtx[3][3], int vecIdxsOut[3])
     return (min / max < 1.0e-10) ? 1 : 0;
 }
 
+/* Solves the decomposed system for vecOut: the frame's two predictor coefficients. */
 static void BidirectionalFilter(double mtx[3][3], const int vecIdxs[3], double vecOut[3])
 {
     double tmp;
@@ -154,6 +163,7 @@ static void BidirectionalFilter(double mtx[3][3], const int vecIdxs[3], double v
     vecOut[0] = 1.0;
 }
 
+/* Converts the coefficients to reflection form. Returns 1 if the filter is unstable. */
 static int QuadraticMerge(double inOutVec[3])
 {
     double v0, v1, v2 = inOutVec[2];
@@ -170,6 +180,7 @@ static int QuadraticMerge(double inOutVec[3])
     return fabs(v1) > 1.0;
 }
 
+/* Clamps the reflection coefficients just inside +-1 and converts them back to a predictor. */
 static void FinishRecord(double in[3], double out[3])
 {
     for (int z = 1; z <= 2; z++) {
@@ -181,6 +192,7 @@ static void FinishRecord(double in[3], double out[3])
     out[2] = in[2];
 }
 
+/* Turns a predictor into the autocorrelation it implies, so records can be averaged. */
 static void MatrixFilter(const double src[3], double dst[3])
 {
     double mtx[3][3];
@@ -203,6 +215,7 @@ static void MatrixFilter(const double src[3], double dst[3])
     }
 }
 
+/* The inverse of MatrixFilter: a stable predictor from an (averaged) autocorrelation. */
 static void MergeFinishRecord(const double src[3], double dst[3])
 {
     double tmp[3];
@@ -225,6 +238,7 @@ static void MergeFinishRecord(const double src[3], double dst[3])
     FinishRecord(tmp, dst);
 }
 
+/* How badly predictor source1 would do on frames shaped like record source2. */
 static double ContrastVectors(const double source1[3], const double source2[3])
 {
     double val  = (source2[2] * source2[1] + -source2[1]) / (1.0 - source2[2] * source2[2]);
@@ -234,6 +248,8 @@ static double ContrastVectors(const double source1[3], const double source2[3])
     return val1 + (2.0 * val * val2) + (2.0 * (-source2[1] * val + -source2[2]) * val3);
 }
 
+/* Two k-means passes: gives each record to its nearest of `exp` predictors, then
+ * replaces each predictor by the mean of its records. */
 static void FilterRecords(double vecBest[8][3], int exp, double (*records)[3], int recordCount)
 {
     double bufferList[8][3];
@@ -269,6 +285,8 @@ static void FilterRecords(double vecBest[8][3], int exp, double (*records)[3], i
     }
 }
 
+/* Picks the channel's 8 coefficient pairs (1.11 fixed point): one predictor per frame,
+ * then clusters split 1 -> 2 -> 4 -> 8. */
 static void DSPCorrelateCoefs(const s16* source, int samples, s16* coefsOut)
 {
     int numFrames = (samples + FRAME_SAMPLES - 1) / FRAME_SAMPLES;
@@ -288,6 +306,7 @@ static void DSPCorrelateCoefs(const s16* source, int samples, s16* coefsOut)
     int recordCount = 0;
     double vecBest[8][3];
 
+    /* one predictor record per frame that isn't silent or degenerate */
     const s16* srcPos = source;
     for (int x = samples; x > 0;) {
         if (x > 0x3800) { frameSamples = 0x3800; x -= 0x3800; }
@@ -322,6 +341,7 @@ static void DSPCorrelateCoefs(const s16* source, int samples, s16* coefsOut)
         }
     }
 
+    /* the first cluster is the mean of them all */
     vec1[0] = 1.0; vec1[1] = 0.0; vec1[2] = 0.0;
 
     for (int z = 0; z < recordCount; z++) {
@@ -334,6 +354,7 @@ static void DSPCorrelateCoefs(const s16* source, int samples, s16* coefsOut)
 
     MergeFinishRecord(vec1, vecBest[0]);
 
+    /* double the clusters three times, each split nudged slightly apart */
     int exp = 1;
     for (int w = 0; w < 3;) {
         vec2[0] = 0.0; vec2[1] = -1.0; vec2[2] = 0.0;
@@ -368,7 +389,8 @@ static s16 clamp16(int v)
 
 /* pcmInOut[0..1] = history (yn2, yn1), [2..] = sampleCount input samples.
  * On return [0..1] hold the new history taken from the *decoded* output, so the
- * encoder stays in lockstep with what the DSP will actually produce. */
+ * encoder stays in lockstep with what the DSP will actually produce.
+ * All 8 coefficient pairs are tried and the one with the least squared error wins. */
 static void DSPEncodeFrame(s16 pcmInOut[16], int sampleCount, u8 adpcmOut[8], const s16 coefsIn[8][2])
 {
     int inSamples[8][16];
@@ -384,6 +406,7 @@ static void DSPEncodeFrame(s16 pcmInOut[16], int sampleCount, u8 adpcmOut[8], co
         inSamples[i][0] = pcmInOut[0];
         inSamples[i][1] = pcmInOut[1];
 
+        /* the largest prediction error gives the first guess at the scale */
         distance = 0;
         for (int s = 0; s < sampleCount; s++) {
             v1 = ((pcmInOut[s] * coefsIn[i][1]) + (pcmInOut[s + 1] * coefsIn[i][0])) / 2048;
@@ -397,6 +420,7 @@ static void DSPEncodeFrame(s16 pcmInOut[16], int sampleCount, u8 adpcmOut[8], co
             ;
         scale[i] = (scale[i] <= 1) ? -1 : scale[i] - 2;
 
+        /* encode at this scale, going up one while samples still get clamped */
         do {
             scale[i]++;
             distAccum[i] = 0;
@@ -473,6 +497,8 @@ static void dspDecode(const u8* adpcm, int frames, const s16 coefs[16], s16 yn1,
 
 /* ---------------------------------------------------------------- WAV loading */
 
+/* Loads a 16-bit PCM WAV, samples interleaved. outFrames is samples per channel.
+ * Returns 0 after printing the reason; the caller frees *outPcm. */
 static int readWav(const char* path, s16** outPcm, int* outCh, int* outRate, int* outFrames)
 {
     FILE* f = fopen(path, "rb");
@@ -578,6 +604,7 @@ int main(int argc, char** argv)
     s16* bH0  = calloc((size_t)blockCount * ch, sizeof(s16));
     s16* bH1  = calloc((size_t)blockCount * ch, sizeof(s16));
 
+    /* encode each channel, noting the decoder state at every block's start */
     for (int c = 0; c < ch; c++) {
         enc[c] = calloc((size_t)blockCount * framesPerBlock, FRAME_BYTES);
         s16 conv[16];
@@ -595,7 +622,7 @@ int main(int argc, char** argv)
                                (const s16 (*)[2])coefs[c]);
             }
             /* predictor/scale entering this block: its first frame's header byte
-             * (this was 0 until NFSU2-3DS #310 -- the 3DS's DSP popped on it) */
+             * (leaving this 0 makes the 3DS's DSP pop) */
             bIdx[(size_t)b * ch + c] = enc[c][(size_t)b * framesPerBlock * FRAME_BYTES];
         }
     }

@@ -75,12 +75,12 @@ VGMSTREAM_CANDIDATES = [
 # The streams the port asks for: (file stem, group, p0, p1). A stem ending in
 # '#' takes every alternate, numbered from 0.
 #
-# The scenes' streams (#497) are named for their parameters instead -- see
-# scene_records(): nisend_<p0>_<p1>, nisstart_<p0>_<p1>_<p2>.
+# The scenes' streams are named for their parameters instead, see scene_records():
+# nisend_<p0>_<p1>, nisstart_<p0>_<p1>_<p2>.
 STREAMS = [
     ("colstream#", 3, 1, 3),   # CollisionStream, SoundFX_Select {2, 8}
-    ("thunder#", 3, 2, 0),     # THUNDERSTRM variant 1, SoundFX_Select {4, 1} (#315)
-    ("blownengine#", 3, 3, 4), # BLOWNENGINE, SoundFX_Select {8, 0x10} (#513)
+    ("thunder#", 3, 2, 0),     # THUNDERSTRM variant 1, SoundFX_Select {4, 1}
+    ("blownengine#", 3, 3, 4), # BLOWNENGINE, SoundFX_Select {8, 0x10}
 ]
 
 
@@ -112,7 +112,7 @@ def load_index():
 
 
 def scene_records(groups):
-    """The NIS scenes' own streams (#497), as (file stem, record).
+    """The NIS scenes' own streams, as (file stem, record).
 
     NIS_AudioParser::QueStream (0x8008B0A0) answers CAnimPlayer::Load
     (0x8004A828: QueStream(2, scene hash, camera track)) with one Csis call,
@@ -166,6 +166,7 @@ def run(cmd, env=None):
 
 
 def carve(start, length, dst):
+    """Copies one stream out of nisaudio.big."""
     with open(BIG, "rb") as f, open(dst, "wb") as out:
         f.seek(start)
         out.write(f.read(length))
@@ -181,6 +182,7 @@ def cmd_list(groups):
 
 
 def cmd_build(groups, args):
+    """Decodes and re-encodes every stream the port plays into args.out."""
     os.makedirs(args.out, exist_ok=True)
     if not os.path.isfile(DSPENC):
         sys.exit("missing %s -- see tools/speech_build.py" % DSPENC)

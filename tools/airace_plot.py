@@ -1,5 +1,5 @@
-# Draws one spot of an AI race from above (TASKS.md #280): the topology walls
-# there, the race route, the AI line and its edges, and each car's path.
+# Draws one spot of an AI race from above: the topology walls there, the race
+# route, the AI line and its edges, and each car's path.
 #
 # Usage:
 #   python tools/airace_plot.py trace.csv walls.txt out.png FROM TO [--lap M] [driver ...]
@@ -32,6 +32,8 @@ def inSpot(d):
         d %= lap
     return d0 <= d <= d1
 
+# Route, AI line and the line's left / right edges, as (x, y, metres); C is each
+# car's path, (x, y, seconds).
 R, L, EL, ER = [], [], [], []
 C = collections.defaultdict(list)
 for l in open(tr):
@@ -44,6 +46,7 @@ for l in open(tr):
         # C,name,sec,x,y,z,dist,lateral,speed,wall,unstuck
         C[p[1]].append((float(p[3]), float(p[4]), float(p[2])))
 
+# Walls black, route dotted, AI line blue, edges dashed green, cars in cols.
 fig, ax = plt.subplots(figsize=(14, 14))
 for l in open(wf):
     m = re.search(r"\(([-\d.]+),([-\d.]+)\)-\(([-\d.]+),([-\d.]+)\)", l)

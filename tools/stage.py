@@ -67,6 +67,7 @@ if FROZEN:
 
 
 def default_gamedir():
+    """Azahar's virtual SD card, so a plain run stages for the emulator."""
     if os.name == "nt" and os.environ.get("APPDATA"):
         return os.path.join(os.environ["APPDATA"], "Azahar", "sdmc", "nfsu2data")
     return os.path.join(os.path.expanduser("~"), ".local", "share", "azahar-emu", "sdmc", "nfsu2data")
@@ -92,21 +93,24 @@ TRAFFIC_CARS = ["4DR_SEDAN", "4DR_SEDAN02", "COUPE", "HATCHBACK", "HATCHBACK02",
 # The frontend rooms (MegaloShop01 is never entered).
 ROOMS = ["Showroom", "Crib01", "CarLot01", "PerfShop01", "PartsShop01", "PaintShop01", "AudioShop01"]
 # The NIS crowds: a number is EndingNis0N. These 20 IntroNis are the ones the
-# career plays (TASKS.md #244).
+# career plays.
 CROWDS = ["01", "02", "03", "04", "ShopEnter1", "ShopExit1", "DynoEnter",
           "IntroNis01", "IntroNis02", "IntroNis03", "IntroNis05", "IntroNis06", "IntroNis07",
           "IntroNis08", "IntroNis10", "IntroNis12", "IntroNis13", "IntroNis14", "IntroNis15",
           "IntroNis19", "IntroNis20", "IntroNis21", "IntroNis22", "IntroNis24", "IntroNis25",
           "IntroNis26", "IntroNis27"]
 ALL_TRACKS = ["L4RA", "L4RB", "L4RC", "L4RD", "L4RF", "L4RG"]
+# The packers behind a track set: editing any of them makes the set stale.
 TRACK_SCRIPTS = ["pack_world.py", "track_pack.py", "sky_pack.py", "shadow_pack.py", "afx_pack.py",
                  "topo_pack.py", "world_archive.py", "lightdb_pack.py", "emevents_pack.py",
                  "smokeable_pack.py", "flare_pack.py"]
+# Step groups, as --only takes them
 GROUPS = ["cars", "kits", "carextras", "frontend", "global", "text", "movies", "video",
           "audio", "music", "speech", "nis", "tracks"]
 
 
 def movie_name(base):
+    """A movie's name in nfsu2data, from its PC file name."""
     # main.c opens psa / thx_logo in lower case, the rest as retail names them.
     return {"PSA": "psa", "THX_logo": "thx_logo"}.get(base, base)
 
@@ -132,6 +136,7 @@ def pcp(pc, *parts):
 
 
 def list_ci(d, pattern):
+    """The files in `d` whose names match the pattern, case-free; [] if there is no such folder."""
     try:
         return sorted(os.path.join(d, e) for e in os.listdir(d)
                       if fnmatch.fnmatch(e.upper(), pattern.upper()) and os.path.isfile(os.path.join(d, e)))
@@ -141,6 +146,14 @@ def list_ci(d, pattern):
 
 # ---------------------------------------------------------------- the steps
 class Step:
+    """One output (or set of outputs) of the plan: a copy when `src` is given, else
+    the commands in `run`.
+
+    scripts          packers in tools/ whose edits make the step stale
+    inputs           PC files or whole folders it reads
+    outputs          files it writes, globs allowed
+    expect           how many files `outputs` must match in all
+    optional_inputs  not used by any step at present"""
     def __init__(self, group, name, src=None, dst=None, scripts=(), inputs=(), outputs=(),
                  expect=1, run=None, optional_inputs=False, reads=None, narrow=None):
         self.group, self.name = group, name
@@ -162,6 +175,7 @@ class Step:
 
 
 def py(*args):
+    """The command line that runs one of our packers."""
     # -u: unbuffered, so each packer's lines reach the log as they are printed.
     return [PYTHON, "-u", os.path.join(TOOLS, args[0])] + [str(a) for a in args[1:]]
 
@@ -205,6 +219,7 @@ def sdata_root(pc):
     return pc
 
 
+# The files each audio step cannot do without
 AUDIO_SOURCES = {"music": [("pfdata", "MusicSFx.mus")],
                  "speech": [("speech", "UG2_Speech.big"), ("speech", "UG2_Speech.idx")],
                  "nisaudio": [("speech", "nisaudio.big")]}
@@ -228,6 +243,7 @@ AUDIO_BANKS = {"music": ("pfdata", "MusicSFx", (".mus", ".mpf")),
                "speech": ("speech", "UG2_Speech", (".big", ".idx", ".evt", ".csi")),
                "nisaudio": ("speech", "nisaudio", (".big", ".idx", ".evt", ".csi"))}
 ENGLISH_TOKENS = {"en", "eng", "english", "us", "usa", "uk"}
+# Words in a file's path that mark it as the English version (adopt_audio)
 
 
 def _is_audio_entry(name):
@@ -236,11 +252,11 @@ def _is_audio_entry(name):
 
 
 def adopt_audio(sr, log=print):
-    """Give each bank its canonical name under sr. A US archive holds
-    speech/UG2_Speech.big and the like as is; others (issue #9, an EU copy)
-    may name them per language, e.g. a suffix or a folder, or in other case.
-    The first match of the bank's stem and extension wins, English first; its
-    sibling files (same name, other extensions) are copied beside it."""
+    """Give each bank its canonical name under sr. A US archive already holds
+    speech/UG2_Speech.big and the like; other releases may name them per
+    language (a suffix or a folder) or in another case. The first match of the
+    bank's stem and extension wins, English first; its sibling files (same
+    name, other extensions) are copied beside it."""
     import re
     import shutil
     files = []
@@ -306,6 +322,7 @@ def sdata_listing(pc):
 
 
 def build_plan(pc, gd, tracks=ALL_TRACKS):
+    """Every Step that fills the nfsu2data folder `gd` from the PC install `pc`."""
     steps = []
     J = os.path.join
     # Each regional car is one .nfsc, .nfsk, .nfsa, .nfss and .nfsv.
@@ -386,8 +403,8 @@ def build_plan(pc, gd, tracks=ALL_TRACKS):
     for f in ["GLOBALA.BUN", "GLOBALB.BUN", "InGameCommon.bun", "InGameDrag.bun", "InGameDrift.bun",
               "InGameFreeRoam.bun", "InGamePerformanceTuning.bun", "InGameRace.bun"]:
         copy("global", pcp(pc, "GLOBAL", f), J(gd, "GLOBAL", f))
-    # None of these opens a file under CARS (2026-11-09: they had `cars` too,
-    # so a car mod reran all nine for nothing).
+    # None of these reads anything under CARS, so `cars` stays out of their
+    # inputs: with it a car mod would rerun them all for nothing.
     gin = [glob_, exe]
     gout = J(gd, "GLOBAL")
     for name, out, cmd in [
@@ -478,7 +495,7 @@ def build_plan(pc, gd, tracks=ALL_TRACKS):
          len(CROWDS), [py("crowd_pack.py", pc, J(gd, "NIS"), *CROWDS)])
     for f in ["Scene_CareerNis1_BundleB.bun", "Scene_ShopEnter1_EvtTrk.txt", "Scene_ShopExit1_EvtTrk.txt"]:
         copy("nis", pcp(pc, "NIS", f), J(gd, "NIS", f))
-    # Each played scene's EvtTrk (#497 / #520: its CAR_AUDIO_PATTERN engine
+    # Each played scene's EvtTrk (its CAR_AUDIO_PATTERN drives the engine
     # revs); EndingNis04 has none on the disc.
     for c in CROWDS:
         f = "Scene_%s_EvtTrk.txt" % ("EndingNis%s" % c if c.isdigit() else c)
@@ -486,8 +503,7 @@ def build_plan(pc, gd, tracks=ALL_TRACKS):
             copy("nis", pcp(pc, "NIS", f), J(gd, "NIS", f))
 
     # A track set: pack_world.py's archive, collision and index, the per-set
-    # packs, then the set's .BUN and ROUTES copied (what pack_track_set.ps1
-    # did; its packers are the step's scripts, so editing one repacks).
+    # packs, then the set's .BUN and ROUTES copied.
     tdir = pcp(pc, "TRACKS")
     for t in tracks:
         tin = sorted(os.path.join(tdir, e) for e in os.listdir(tdir) if t.upper() in e.upper()) \
@@ -541,10 +557,12 @@ def script_deps(name):
     return _dep_cache[name]
 
 
+# path -> modification time; pack_mod clears it when it changes the install root
 _mtime_cache = {}
 
 
 def newest(paths):
+    """The latest modification time among files and (recursively) folders."""
     t = 0.0
     for p in paths:
         if p not in _mtime_cache:
@@ -594,6 +612,7 @@ def state(s):
 
 # ---------------------------------------------------------------- running
 class Stopped(Exception):
+    """The user pressed Stop in the setup or mods window."""
     pass
 
 
@@ -639,6 +658,8 @@ def run_cmd(cmd, log, stop):
 
 
 def run_step(s, log, stop=None):
+    """Do one step: the copy, or its commands in order. Raises when a command
+    fails or the outputs are still not up to date afterwards."""
     if s.is_copy:
         os.makedirs(os.path.dirname(s.dst), exist_ok=True)
         shutil.copyfile(s.src, s.dst)
@@ -670,6 +691,7 @@ def run_step(s, log, stop=None):
         raise RuntimeError("%s ran but its outputs are still stale: %s" % (s.name, after))
 
 
+# The packers that encode textures with tex3ds
 TEX3DS_SCRIPTS = ("track_pack.py", "pack_world.py")
 
 
@@ -692,6 +714,9 @@ def check_install(pc):
 
 def stage(pc, gd, only=(), tracks=ALL_TRACKS, force=False, list_only=False, log=print, stop=None,
           progress=None):
+    """Bring the nfsu2data folder up to date (the default job of this tool).
+    `log` takes each line, `stop` is polled for a cancel, `progress` gets
+    (done, total, name). Returns the full plan."""
     missing = check_install(pc)
     if missing:
         raise SystemExit("not an NFSU2 PC install (%s missing): %s" % (", ".join(missing), pc))
@@ -733,8 +758,8 @@ def stage(pc, gd, only=(), tracks=ALL_TRACKS, force=False, list_only=False, log=
             raise SystemExit("unknown group '%s' (groups: %s)" % (g, ", ".join(GROUPS)))
     sel = [s for s in steps if not only or s.group in only]
     states = [state(s) for s in sel]
-    # Said before any work, not as a failed pack_world.py an hour in: the
-    # tracks' textures need tex3ds (the apps offer to install it).
+    # Checked before any work rather than an hour in: the tracks' textures
+    # need tex3ds (the apps offer to install it).
     if not list_only:
         require_tex3ds(s for s, st in zip(sel, states) if force or st != "ok")
     t0, ran, fresh = time.time(), 0, 0
@@ -764,7 +789,7 @@ def stage(pc, gd, only=(), tracks=ALL_TRACKS, force=False, list_only=False, log=
 
 
 def report_extra(steps, gd, tracks, log=print):
-    """Files under GameDir that no step makes (the deprecated-file rule)."""
+    """List files under GameDir that no step makes: leftovers the port no longer reads."""
     made = set()
     owned = [os.path.join(gd, d) + os.sep for d in ("SAVE", "profiles", "speech", "eatrax", "mods")]
     for t in tracks:
@@ -789,10 +814,12 @@ def report_extra(steps, gd, tracks, log=print):
 
 # ---------------------------------------------------------------- mods
 def car_folders_of(rels):
+    """The <car> of each CARS/<car>/... path in `rels`, for the log."""
     return sorted(set(r.split("/")[1] for r in rels if r.count("/") >= 2))
 
 
 def _touches(path, mod_files):
+    """The mod's files that are `path` or lie under it."""
     p = os.path.normcase(os.path.normpath(path))
     return [m for m in mod_files if m == p or m.startswith(p + os.sep)]
 

@@ -46,21 +46,13 @@ from geometry_transcode import skip_alignment_padding  # noqa: E402
 
 SCENE_VERTEX_STRIDE = 24
 
-# SHD_SHADOWTILE_A, the soft shadow on the floor around each turntable disc
-# (TASKS.md #105). It is a fan under every disc: the centre, a ring at r 2.48
-# and the rim at r 3.11. Its TPK record says blended (alphaBlendType 1, real
-# alpha, no depth write), the texture is black at alpha 102 (column 0 is 0),
-# and its vertex colour is black too. Here the D3DCOLOR alpha *is* opacity:
-# Showroom and PartsShop01 set it to 155 inside and 0 at the rim, which fades
-# the shadow out across the last 0.63 m, and the other six rooms leave all of
-# it at 0, so in them retail draws nothing (texture alpha x 0). Every other
-# blended room texture has vertex alpha 255, so the rule costs nothing there.
-#
-# So the tile is packed only where some vertex alpha is non-zero, its vertices
-# carry that alpha (0..1) in the colour slot in place of the black RGB, and
-# its batches are tagged BATCH_FE_VALPHA: model3d.c's room draw then lets the
-# scene shader put the slot's first channel out as the vertex alpha, and the
-# TEV's modulate gives texture alpha x vertex alpha, as the PC draws it.
+# SHD_SHADOWTILE_A, the soft shadow on the floor around each turntable disc: a fan
+# of a centre, an inner ring and the rim. Here the D3DCOLOR alpha *is* opacity:
+# Showroom and PartsShop01 fade it to 0 at the rim, and the other rooms leave it
+# all 0, so retail draws nothing there. The tile is packed only where some vertex
+# alpha is non-zero. Its vertices carry that alpha (0..1) in the colour slot in
+# place of the black RGB, and its batches are tagged BATCH_FE_VALPHA so that
+# model3d.c's room draw outputs it as vertex alpha for the TEV to modulate.
 SHADOW_TILE_HASH = 0xb323bfb1
 
 # The turntable the player's car stands on. Retail turns DISC01 with the car,
@@ -74,13 +66,9 @@ BATCH_TURNTABLE = 0x40000000
 BATCH_FE_VALPHA = 0x04000000
 
 # Every room texture carries its own TPK render state in the .nfsc
-# (car_pack.texture_material(), as world sections do; #105). Before, a room
-# had no material data and model3d.c drew every textured batch alpha-blended
-# *and* cut at 0x40, so an opaque texture whose alpha is a grunge mask --
-# the Showroom's asphalt, SHRM_ROAD, opaque with real alpha -- was punched
-# full of black holes and washed over the clear colour. Its record says
-# opaque, so it is drawn opaque, alpha ignored; punchthrough art is cut,
-# blended art (the fence, the skyline, the neon, the disc shadow) blends.
+# (car_pack.texture_material(), as world sections do). It is needed: SHRM_ROAD, the
+# Showroom's asphalt, is opaque but its alpha is a grunge mask, so blending or
+# alpha-testing it would punch holes in the ground.
 
 
 def read_scene_mesh(data, part):
@@ -171,6 +159,7 @@ def force_opaque(rgba, always=False):
 
 
 def build(bin_path, maxdim, verbose):
+    """One platform file -> (the .nfsc bytes, a dict of stats)."""
     data = open(bin_path, "rb").read()
     parts = car_pack.parse_geometry(data)
     records = {}

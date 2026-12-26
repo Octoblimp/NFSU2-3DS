@@ -1,38 +1,26 @@
 #pragma once
 #include <3ds.h>
 
-// Runtime decoder for EA Blackbox's "JDLZ" compression format. C port of
-// tools/jdlz.py (see that file's docstring for the header layout and the
-// reference implementations this was ported from) -- used at boot-menu load
-// time to decompress PC Files/FRONTEND/FrontB.lzc (one big outer JDLZ block
-// containing every real .fng screen as its own individually JDLZ-compressed
-// sub-block, back to back -- see tools/fng_extract.py / docs/formats/
-// frontend-menu-re.md).
+// Decoder for EA Black Box's "JDLZ" compression, a C port of tools/jdlz.py (its docstring
+// has the header layout and the reference implementations). The game packs its .fng
+// screens with it, among other things; FrontB.lzc is one big block holding a block for
+// each screen, back to back (docs/formats/frontend-menu-re.md).
 
-// Reads/validates the 16-byte JDLZ header at data[offset]. *compressedLen
-// includes the header itself (matches the on-disk field); *uncompressedLen
-// is the decompressed payload size. Returns false if there isn't room for a
-// header at offset, or the magic/version byte don't match.
+// Reads and checks the 16-byte header at data[offset]. *compressedLen includes the header,
+// as on disk; *uncompressedLen is the payload's size. False if there is no room for a
+// header or the magic or version don't match.
 bool jdlz_read_header(const u8* data, size_t dataLen, size_t offset,
                        u32* uncompressedLen, u32* compressedLen);
 
-// Decompresses one JDLZ block at data[offset]. On success, *outBuf is a
-// malloc'd buffer of *outLen bytes (caller owns it, must free()), and
-// *consumed is the block's compressed length -- so a caller walking a
-// concatenated stream of blocks can advance to the next one. Returns false
-// on a bad header or if the declared compressed length runs past dataLen.
+// Decompresses the block at data[offset] into a malloc'd *outBuf of *outLen bytes, which
+// the caller frees. *consumed is the block's compressed length, to step to the next block
+// of a stream. False on a bad header, a block that runs past dataLen or bad data.
 bool jdlz_decompress(const u8* data, size_t dataLen, size_t offset,
                       u8** outBuf, u32* outLen, u32* consumed);
 
-// Decompresses only the FRONT of the JDLZ block at data[offset] -- at most
-// `outCap` bytes into the caller's buffer -- and returns how many it produced.
-//
-// This exists so a container scan can identify a compressed sub-block without
-// paying for it. Every .fng package in a .bun carries its on-disk Name string
-// at payload offset 40, so 128 bytes of output is enough to read both the
-// FEn magic and the name; deciding "is this the screen I want?" that way costs
-// a few hundred bytes of decode per candidate instead of the whole package
-// (UI_PC_Customize_Options.fng alone is 377,952 bytes, and InGameCommon.bun
-// holds 24 of these back to back). Returns 0 on a bad header.
+// Decompresses only the front of the block, at most `outCap` bytes into the caller's
+// buffer, and returns how many it produced (0 on a bad header). A bundle scan uses it to
+// read a .fng's magic and name, which sit in the first bytes, without unpacking every
+// screen it passes.
 u32 jdlz_decompress_prefix(const u8* data, size_t dataLen, size_t offset,
                             u8* out, u32 outCap);

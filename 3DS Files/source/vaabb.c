@@ -1,4 +1,4 @@
-// See vaabb.h.
+// Point lookups in retail's bounding-box trees. Node layout in vaabb.h.
 #include "vaabb.h"
 
 #include <math.h>

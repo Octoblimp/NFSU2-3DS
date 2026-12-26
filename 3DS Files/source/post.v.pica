@@ -1,14 +1,13 @@
-; The frontend's post passes (fe_post.c, TASKS.md #312): SPEED2.EXE's screen
-; filters, each a quad over the whole of its target. 16-byte vertices:
+; The frontend's post passes (fe_post.c): SPEED2.EXE's screen filters, each a
+; quad over the whole of its target. 16-byte vertices:
 ;
 ;   v0  the corner, float2, already in clip space (x, y)
 ;   v1  float2: the same corner as 0..1 across the target
 ;
 ; CPU side precomputes, one per texture unit:
 ;   map0..2 - where the corners sample that unit's source, its filter tap
-;             included: uv = v1 * map.xy + map.zw. One map each, not one
-;             shared, since #319: the scene and the glow need not fill the
-;             same part of their buffers.
+;             included: uv = v1 * map.xy + map.zw. Separate maps because the
+;             scene and the glow need not fill the same part of their buffers.
 
 .fvec map0
 .fvec map1
@@ -58,6 +57,6 @@
 	end
 .end
 
-; #352: one of the shared worldsh blob's programs (shaders.h); its
-; main has the file's name so the blob can hold them all.
+; One of the programs in the shared worldsh blob (shaders.h); main has the
+; file's name so the blob can hold them all.
 .entry main_post

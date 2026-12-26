@@ -5,29 +5,8 @@
 #include <stdlib.h>
 #include <string.h>
 
-// See perfdb.h for where the three tables live and what every field is. This
-// file is the reader and the unlock rules; nothing here is guessed.
-//
-// How the layouts were pinned down, in case the next person wants to redo it:
-//
-//   * The package stride is GetPerformancePackage's own (Speed.elf 0x80122970
-//     adds 0x17C a record) and its two match fields are the +0x00 and +0x04 it
-//     compares. The part stride is the 0x5C every walker uses
-//     (GetPackagePriceOfNotOwned 0x801229D0, BuyPerfPackage 0x80170FC4).
-//   * The brand count at part +0x0C is NumBrands__18PerformancePackage reading
-//     package+0x18 -- part0 + 0x0C -- and is_brand_in_any_perf_package walking
-//     part+0x10 for exactly that many entries.
-//   * The unlock record is 0x28 because FindUnlockablePartData (0x8012DF30)
-//     indexes by that stride, and its three levels sit at +0x04/+0x10/+0x1C
-//     because UnlockablePartData::GetLevel (0x8012DED8) returns those three.
-//
-// And then checked against the data the game ships: 30 packages covering
-// ePhysicsPerformanceParts 0..67 with no id used twice, 35 brands whose hashes
-// are the bStringHash of their own name field, and 86 unlock records whose
-// +0x00 equals their index + 1 throughout. The prices were checked a second
-// way, against the user's retail save: career slot 2 owns twelve parts and its
-// OwnedPartInventory's running spend is $7000, which is their prices summed
-// exactly.
+// Performance package database: the reader and the unlock, price and install rules. See
+// perfdb.h for the tables.
 
 static u32 rd32le(const u8* p) {
 	return (u32)p[0] | ((u32)p[1] << 8) | ((u32)p[2] << 16) | ((u32)p[3] << 24);
@@ -41,7 +20,7 @@ static float rdf32le(const u8* p) {
 	return v.f;
 }
 
-// Record field offsets.
+// Record field offsets: PP package, PT part, BR brand, UN unlock record.
 #define PP_OFF_TYPE      0x00
 #define PP_OFF_LEVEL     0x04
 #define PP_OFF_NUMPARTS  0x08
@@ -63,6 +42,7 @@ static float rdf32le(const u8* p) {
 #define UN_OFF_ENTITY 0x00
 #define UN_OFF_LEVEL0 0x04
 
+// Copies a fixed-size string field, always terminated.
 static void copyField(char* out, size_t outSize, const u8* src, size_t n) {
 	if (n > outSize - 1)
 		n = outSize - 1;
@@ -91,10 +71,8 @@ static void decodePart(PerfPackagePart* p, const u8* rec) {
 bool perfdb_load(const char* bunPath, PerfDb* out) {
 	memset(out, 0, sizeof(*out));
 
-	// The same container eventdb_load reads, found the same way and for the
-	// same reason -- 0x512C00's one-shot guard means the first one in the file
-	// is the live one, so the walk stops there rather than letting the stripped
-	// second copy win.
+	// Take the first container in the file. There is a stripped second copy, which the
+	// engine ignores too.
 	long hdrOff = 0;
 	u32 size = 0;
 	if (!bunidx_find(bunPath, PERFDB_CONTAINER_TYPE, &hdrOff, &size) || size < 8)
@@ -118,6 +96,7 @@ bool perfdb_load(const char* bunPath, PerfDb* out) {
 	u32 pkgSize = 0;
 	const u8* unl = NULL;
 	u32 unlSize = 0;
+	// Find the three tables among the container's sub-chunks.
 	for (u32 sub = 0; sub + 8 <= size; ) {
 		const u32 st = rd32le(body + sub);
 		const u32 ss = rd32le(body + sub + 4);
@@ -228,7 +207,6 @@ const PerfBrand* perfdb_brand(const PerfDb* db, u32 hash) {
 	return NULL;
 }
 
-// MapPerfPackageToUnlockable (Speed.elf 0x8012ED7C), arm for arm.
 int perfdb_type_to_entity(int type) {
 	switch (type) {
 	case PERF_PKG_WEIGHT_REDUCTION: return 6;
@@ -248,10 +226,7 @@ int perfdb_type_to_entity(int type) {
 const PerfUnlockRec* perfdb_unlock(const PerfDb* db, int entity) {
 	if (!db || entity < 1 || entity > PERFDB_NUM_UNLOCK_ENTITIES)
 		return NULL;
-	// FindUnlockablePartData is `&table[entity - 1]`, and the shipped table
-	// agrees with its own +0x00 everywhere. The scan is the fallback for a file
-	// that does not, so a reordered table reads right instead of silently
-	// returning the wrong row.
+	// Normally record entity - 1. Search if a file has them in another order.
 	if (entity - 1 < db->numUnlocks && (int)db->unlocks[entity - 1].entity == entity)
 		return &db->unlocks[entity - 1];
 	for (int i = 0; i < db->numUnlocks; i++)
@@ -260,8 +235,6 @@ const PerfUnlockRec* perfdb_unlock(const PerfDb* db, int entity) {
 	return NULL;
 }
 
-// GetEndPerfPackageEnum (Speed.elf 0x80171D8C): 4, unless the shop the player
-// is in is CC_MEGALOW, in which case it stops at level 2.
 int perfdb_end_package_level(u32 currentShopHandle) {
 	return (currentShopHandle == PERFDB_CC_MEGALOW_HASH) ? 3 : 4;
 }
@@ -278,16 +251,15 @@ bool perfdb_part_installed(const PerfUnlockCtx* ctx, int partId) {
 	return ctx->installed[partId] != 0;
 }
 
+// A stage's race count, 0 for a stage out of range.
 static int stageRaces(const int* table, int stage) {
 	if (stage < 0 || stage >= PERFDB_NUM_STAGES)
 		return 0;
 	return table[stage];
 }
 
-// CalculateIfUnlocked (Speed.elf 0x8012DFB0). Its two early returns come
-// first: level 4 is never unlocked and level 0 -- stock -- always is. Then
-// the contest vinyls' easter egg (#446): entity 0x44 with the regmebaby code
-// entered (EasterEggs::AreContestVinylsUnlocked, PC 0x579D60).
+// Level 4 is never unlocked and level 0, stock, always is. Entity 0x44 is the contest
+// vinyls, which the "regmebaby" cheat opens.
 bool perfdb_entity_unlocked(const PerfDb* db, const PerfUnlockCtx* ctx,
 		int entity, int level) {
 	if (level >= 4)
@@ -298,7 +270,7 @@ bool perfdb_entity_unlocked(const PerfDb* db, const PerfUnlockCtx* ctx,
 		return true;
 	const PerfUnlockRec* rec = perfdb_unlock(db, entity);
 	if (!rec)
-		return true; // no record: CalculateIfUnlocked returns 1
+		return true; // no record means unlocked, as in retail
 	const PerfUnlockLevel* lv = &rec->level[level - 1];
 	switch (lv->kind) {
 	case PERFDB_UNLOCK_SHOP:
@@ -316,16 +288,12 @@ bool perfdb_entity_unlocked(const PerfDb* db, const PerfUnlockCtx* ctx,
 			PERFDB_UNLOCK_COUNT(lv->arg);
 	case PERFDB_UNLOCK_ALWAYS:
 	default:
-		// 0, 5, 6 and anything higher all fall through to "unlocked" in the
-		// shipped switch.
+		// Unknown kinds count as unlocked, as in retail.
 		return true;
 	}
 }
 
-// CareerUnlocker::IsPerfPackageUnlocked (0x8012F724) under UnlockSystem's
-// dispatch (0x8012FE14). The CAREER bit asks whether any part of the package is
-// already owned; the ONLINE bit -- which CarCustomizeManager adds for every
-// entry point but the crib's -- adds the unlock table. They are OR'd.
+// Any one filter bit accepting the package is enough (CareerUnlocker 0x8012F724).
 bool perfdb_package_available(const PerfDb* db, const PerfUnlockCtx* ctx,
 		int type, int level) {
 	if (!ctx)
@@ -344,14 +312,13 @@ bool perfdb_package_available(const PerfDb* db, const PerfUnlockCtx* ctx,
 	}
 	if (ctx->filter & PERF_FILTER_ONLINE)
 		ok = ok || perfdb_entity_unlocked(db, ctx, perfdb_type_to_entity(type), level);
-	// QuickRaceUnlocker::IsPerfPackageUnlocked (0x8012F238; PC 0x52A110's
-	// first arm): the performance code of this level (#446).
+	// The performance cheat code for this level (QuickRaceUnlocker 0x8012F238).
 	if (ctx->filter & PERF_FILTER_QUICKRACE)
 		ok = ok || cheats_perf_level(level);
 	return ok;
 }
 
-// CareerUnlocker::IsPerfPartUnlocked (0x8012F650), the same two bits.
+// Same rules for one part (CareerUnlocker 0x8012F650).
 bool perfdb_part_available(const PerfDb* db, const PerfUnlockCtx* ctx, int partId) {
 	if (!ctx)
 		return false;
@@ -364,8 +331,7 @@ bool perfdb_part_available(const PerfDb* db, const PerfUnlockCtx* ctx, int partI
 			ok = ok || perfdb_entity_unlocked(db, ctx,
 				perfdb_type_to_entity((int)p->type), (int)p->level);
 	}
-	// QuickRaceUnlocker::IsPerfPartUnlocked (0x8012F1B8; PC 0x529E30): the
-	// performance code of its package's level (#446).
+	// The cheat code for its package's level (QuickRaceUnlocker 0x8012F1B8).
 	if (ctx->filter & PERF_FILTER_QUICKRACE) {
 		const PerformancePackage* p = perfdb_package_for_part(db, partId);
 		if (p)
@@ -374,8 +340,6 @@ bool perfdb_part_available(const PerfDb* db, const PerfUnlockCtx* ctx, int partI
 	return ok;
 }
 
-// ChoosePerfCategory::AddCategory (0x80171DEC): the row is drawn locked unless
-// some level in 1..GetEndPerfPackageEnum()-1 is available.
 bool perfdb_category_locked(const PerfDb* db, const PerfUnlockCtx* ctx, int type) {
 	const int end = perfdb_end_package_level(ctx ? ctx->currentShopHandle : 0);
 	for (int level = PERFDB_LEVEL_MIN; level < end; level++)
@@ -384,17 +348,14 @@ bool perfdb_category_locked(const PerfDb* db, const PerfUnlockCtx* ctx, int type
 	return true;
 }
 
-// IsPartNotInstalledOrPurchased (Speed.elf 0x80171478). "Purchased" there is
-// IsPerfPartUnlocked under the career filter alone, which is ownership --
-// CarCustomizeManager::IsPerfPartPurchased (0x801714FC) passes filter 2 and
-// nothing else, whatever filter the rest of the session is running under.
+// True if the part is neither on the car nor bought (retail IsPartNotInstalledOrPurchased,
+// Speed.elf 0x80171478). Looks at ownership only, whatever filter is set.
 static bool partNotInstalledOrPurchased(const PerfUnlockCtx* ctx, int partId) {
 	if (perfdb_part_installed(ctx, partId))
 		return false;
 	return !perfdb_owns_part(ctx, partId);
 }
 
-// PlayerCareerState::GetPerfPackageCost (Speed.elf 0x80129648).
 void perfdb_package_cost(const PerfDb* db, const PerfUnlockCtx* ctx,
 		int type, int level, PerfPackageCost* out) {
 	memset(out, 0, sizeof(*out));
@@ -420,7 +381,6 @@ void perfdb_package_cost(const PerfDb* db, const PerfUnlockCtx* ctx,
 	}
 }
 
-// ChoosePerformancePackages::GetLangHashForPackageType (0x801736C0).
 u32 perfdb_type_name_hash(int type) {
 	switch (type) {
 	case PERF_PKG_WEIGHT_REDUCTION: return 0x758D5E3Cu;
@@ -446,7 +406,6 @@ const PerfPackagePart* perfdb_part(const PerfDb* db, int partId) {
 	return NULL;
 }
 
-// PhysicsUpgradeSpecification::InstallPerfPart (Speed.elf 0x801C4338).
 int perfdb_install_part(const PerfDb* db, u8* installed, int partId,
 		bool install, bool autoRequires) {
 	const PerfPackagePart* p = perfdb_part(db, partId);
@@ -461,6 +420,7 @@ int perfdb_install_part(const PerfDb* db, u8* installed, int partId,
 	if (!install)
 		return 0;
 	int n = 1;
+	// Parts it needs first.
 	for (int k = 0; k < PERFDB_MAX_PART_REQUIRES; k++) {
 		const int req = (int)p->requires[k];
 		if (req < 0 || req >= PERFDB_NUM_PARTS || installed[req])
@@ -469,6 +429,7 @@ int perfdb_install_part(const PerfDb* db, u8* installed, int partId,
 			return 0;
 		n += perfdb_install_part(db, installed, req, true, true);
 	}
+	// Parts it takes the place of.
 	for (int k = 0; k < PERFDB_MAX_PART_REPLACES; k++) {
 		const int rep = (int)p->replaces[k];
 		if (rep >= 0 && rep < PERFDB_NUM_PARTS)
@@ -478,8 +439,7 @@ int perfdb_install_part(const PerfDb* db, u8* installed, int partId,
 	return n;
 }
 
-// CarCustomizeManager::ResetToStockPerf (0x80170E70). The RebuildPhysicsInfo
-// and car-viewer refresh after it are the caller's.
+// Only clears the bytes; rebuilding the physics and the car view is up to the caller.
 void perfdb_reset_to_stock(const PerfDb* db, u8* installed, int type) {
 	if (!db || !installed)
 		return;
@@ -492,8 +452,7 @@ void perfdb_reset_to_stock(const PerfDb* db, u8* installed, int type) {
 	}
 }
 
-// PhysicsUpgradeSpecification::ComputeUpgradeLevel (0x801C466C). An upgrade
-// value of -1.0 is "no effect" and is skipped, as the shipped loop skips it.
+// An upgrade value of -1.0 means "no effect" and is skipped.
 float perfdb_upgrade_components(const PerfDb* db, const u8* installed, int type,
 		float comp[PERFDB_UPGRADE_COMPONENTS]) {
 	for (int c = 0; c < PERFDB_UPGRADE_COMPONENTS; c++)
@@ -524,8 +483,8 @@ float perfdb_upgrade_components(const PerfDb* db, const u8* installed, int type,
 		sum += comp[c];
 	float avg = sum / (float)ncomp;
 	if (avg < 0.0f || avg > 1.0f) {
-		// Out of range, each component is clamped where it lies -- the
-		// package builders read them back -- and the average taken again.
+		// Out of range: clamp each component in place, since the callers read them, and
+		// average again.
 		sum = 0.0f;
 		for (int c = 0; c < ncomp; c++) {
 			float v = comp[c];
@@ -539,8 +498,6 @@ float perfdb_upgrade_components(const PerfDb* db, const u8* installed, int type,
 	return avg;
 }
 
-// Then SetNormalizedLevel's clamp and scale (0x801C4220) and GetUpgradeLevel's
-// +0.5 truncation (0x801C41DC).
 float perfdb_upgrade_value(const PerfDb* db, const u8* installed, int type) {
 	float comp[PERFDB_UPGRADE_COMPONENTS];
 	float avg = perfdb_upgrade_components(db, installed, type, comp);
@@ -553,9 +510,7 @@ int perfdb_upgrade_level(const PerfDb* db, const u8* installed, int type) {
 	return (int)(perfdb_upgrade_value(db, installed, type) + 0.5f);
 }
 
-// CarCustomizeManager::IsDowngradedFromInstalled (0x80171688). It walks the
-// replaced parts only as far as the count of entries that are not -1 and
-// answers on the first one installed.
+// Goes by the first replaced part that is installed, as retail does.
 bool perfdb_part_downgrades(const PerfDb* db, const u8* installed, int partId) {
 	const PerfPackagePart* p = perfdb_part(db, partId);
 	const PerformancePackage* own = perfdb_package_for_part(db, partId);

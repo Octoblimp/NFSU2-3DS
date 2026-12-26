@@ -1,4 +1,4 @@
-// The sound controllers' envelopes. See sfxline.h.
+// Eased lines and running averages for the sound code. See sfxline.h.
 #include "sfxline.h"
 
 #include "mixmap.h"
@@ -11,9 +11,8 @@ static int32_t clampi(int32_t v, int32_t lo, int32_t hi)
 	return v < lo ? lo : (v > hi ? hi : v);
 }
 
-// The curves cInterpLine and cPathLine share (eCURVETYPE): 2 eases in, 3 eases
-// out, 6 is NFSMixShape's table 3, and the rest (0, 4, 5) are straight. Curve
-// 1 the callers handle: the value holds until the line ends.
+// The curves are retail's eCURVETYPE; 6 is table 3 of the mix map's NFSMixShape. Curve 1
+// (hold until the end) is handled by the callers.
 float ease(int curve, float e, float d, float a, float b)
 {
 	switch (curve) {
@@ -63,7 +62,6 @@ void lineUpdate(InterpLine* l, float dt)
 	}
 }
 
-// Update(dt, target): the end follows `target`, and a finished line sits on it.
 void lineTrack(InterpLine* l, float dt, float target)
 {
 	l->end = target;
@@ -121,7 +119,7 @@ void pathUpdate(PathLine* p, float dt)
 void avgInit(Average* a, int size)
 {
 	memset(a, 0, sizeof(*a));
-	a->size = size < 1 ? 1 : (size > AVERAGE_MAX ? AVERAGE_MAX : size);   // port guard
+	a->size = size < 1 ? 1 : (size > AVERAGE_MAX ? AVERAGE_MAX : size);   // PORT: guard
 }
 
 void avgRecord(Average* a, float v)

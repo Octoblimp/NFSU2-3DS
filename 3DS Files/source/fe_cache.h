@@ -1,12 +1,10 @@
-// A frontend room's picture, kept from one frame to the next (TASKS.md #319).
-// The rooms are fixed shots -- both cameras are built once, the rooms are
-// opaque and baked, and nothing in them scrolls -- so only the turntable
-// moves, with the car on it. The room without its turntable
-// (model3d_draw_scene_part) is drawn once into its screen's target and its
-// colour and depth copied aside; every frame after that, the GPU's transfer
-// engine puts the copy back, and the turntable and the car are drawn over it
-// as before. On the card the room was 5.8 ms of GPU a frame on the top screen
-// and 5.6 on the bottom, for 6,360 triangles.
+// A frontend room's picture, kept from one frame to the next to save GPU time.
+// The rooms are fixed shots (the cameras do not move, the rooms are opaque and
+// baked), so only the turntable and the car on it change. The room without its
+// turntable (model3d_draw_scene_part) is drawn once and its colour and depth
+// copied aside; every frame after that the GPU's transfer engine puts the copy
+// back and the turntable and the car are drawn over it. Redrawing a room costs
+// over 5 ms of GPU a frame on each screen.
 #pragma once
 
 #include <3ds.h>
@@ -40,13 +38,13 @@ void fecache_restore(FeCacheSlot slot, C3D_RenderTarget* t);
 
 // Queues a copy of `t` as its commands so far leave it, as `slot`'s picture
 // under `key`. The VRAM is taken on the first call and kept; false, logged
-// once, without it -- the room is then drawn every frame, as before.
+// once, without it, and the room then has to be drawn every frame.
 bool fecache_store(FeCacheSlot slot, C3D_RenderTarget* t, const FeCacheKey* key,
 	void (*log)(const char*));
 
-// Forgets every picture, keeping the VRAM: for the next frame to draw its
-// rooms afresh.
+// Forgets every picture but keeps the VRAM, so the next frame draws its rooms
+// afresh.
 void fecache_drop(void);
-// #352: forgets them and gives their VRAM back, for the world (fe_post.h's
-// fepost_release()); the next fecache_store() makes it again.
+// Forgets them and gives their VRAM back for the world to use, as
+// fepost_release() does; the next fecache_store() takes it again.
 void fecache_release(void);

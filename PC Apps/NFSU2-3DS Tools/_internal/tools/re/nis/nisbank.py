@@ -1,8 +1,13 @@
+# Lists the animations in a NIS file's EAGL banks (chunk 0x00E34010): each one's
+# name, type and the first bytes of its channel data.
+#
+# Usage: python nisbank.py <file> [any second argument: first bank only]
 import struct, sys
 sys.path.insert(0, __import__('os').path.dirname(__file__))
 from niself import chunks
 
 def load(b, base, size):
+    """The .data bytes of a bank's ELF, and its symbols as name -> .data offset."""
     p = base
     while b[p] == 0x11:
         p += 1
@@ -31,11 +36,13 @@ def u32(d, o): return struct.unpack_from("<I", d, o)[0]
 def cstr(d, o): return d[o:d.index(0, o)].decode(errors='replace')
 
 def hd(d, o, n):
+    """Hex dump of n bytes from offset o."""
     for i in range(o, min(len(d), o + n), 16):
         r = d[i:i + 16]
         print("    %04X " % i + " ".join("%02X" % x for x in r))
 
 def dump(d, syms):
+    """Print the bank: +4 anim count, +0x10 channel data pointers, +0x14 names."""
     bk = syms['__AnimationBank:::bank']
     bank = bk
     print("  bank ptr 0x%X (symbol at 0x%X)" % (bank, bk))

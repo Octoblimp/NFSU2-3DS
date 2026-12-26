@@ -1,12 +1,11 @@
 """ETC1 / ETC1A4 encoding for the world texture bank, via devkitPro's tex3ds.
 
-Why (TASKS.md #427): the world bank is the one texture set big enough to
-matter for GPU bandwidth. At RGB565/RGBA4444 it is 16 bits a texel; ETC1 is 4
-and ETC1A4 is 8, the PICA200's two block formats and the same class as the
-DXT1/DXT3 the PC ships. L4RA's bank goes from ~115 MB to ~33 MB, which is
-fewer bytes read off the SD per section, less linear heap, and above all less
-memory traffic per textured pixel -- the New 3DS look sweep (J29.1) put the
-world's texture fetch at 20-28 ms of GPU time a frame.
+The world bank is the one texture set big enough to matter for GPU bandwidth.
+At RGB565/RGBA4444 it is 16 bits a texel; ETC1 is 4 and ETC1A4 is 8, the
+PICA200's two block formats and the same class as the DXT1/DXT3 the PC ships.
+L4RA's bank goes from ~115 MB to ~33 MB: fewer bytes read off the SD per
+section, less linear heap and, above all, less memory traffic per textured
+pixel.
 
 The encoder is tex3ds's (rg_etc1 at -q high). Its output is tiled exactly like
 tools/car_pack.py's encode_texture() -- same 8x8 tile order, image top row
@@ -36,8 +35,9 @@ from concurrent.futures import ThreadPoolExecutor
 FMT_ETC1 = 4     # opaque art
 FMT_ETC1A4 = 5   # art with any alpha: ETC1 colour + 4-bit alpha, exact vs RGBA4
 
+# Mixed into the cache keys: change one to drop the entries made before a change
+# to the encoding. _A4_TAG marks ETC1A4 made by _etc1a4_keep_colour().
 _CACHE_TAG = b"nfsu2-etc1-v1"
-# ETC1A4 entries made before the colour fix (#438) are not reused.
 _A4_TAG = b"-a4-keep-colour"
 
 
@@ -62,10 +62,12 @@ def is_etc(fmt):
 
 
 def level0_bytes(w, h, fmt):
+    """Size of the top mip level alone."""
     return w * h // 2 if fmt == FMT_ETC1 else w * h
 
 
 def chain_bytes(level0, maxlvl):
+    """Size of levels 0..maxlvl, each a quarter of the one above."""
     total = sz = level0
     for _ in range(maxlvl):
         sz >>= 2
@@ -74,6 +76,7 @@ def chain_bytes(level0, maxlvl):
 
 
 def pick_fmt(rgba):
+    """ETC1 if every texel is opaque, else ETC1A4."""
     opaque = all(rgba[i] == 255 for i in range(3, len(rgba), 4))
     return FMT_ETC1 if opaque else FMT_ETC1A4
 
@@ -100,15 +103,13 @@ def _tex3ds(rgba, w, h, fmtname, maxlvl):
 def _etc1a4_keep_colour(rgba, w, h, maxlvl):
     """ETC1A4 whose colour is the art's own RGB under every texel.
 
-    tex3ds writes black colour wherever alpha is 0 (an 8x8 grey at alpha 0
-    encodes as colour 000000; at alpha 8 it keeps 888888). The 16-bit bank kept
-    the RGB, and the world draws some of this art without its alpha -- the road
-    at the career spawn, whose alpha is a mask, came out holed with black
-    (TASKS #438) -- while filtering pulls the black into cut-out edges. So the
-    colour half of each block comes from an encode of the art made opaque, and
-    the alpha half from the real ETC1A4 encode. Both chains have the same tile
-    and block order (ETC1A4 = per 4x4 block, 8 bytes of alpha then the 8-byte
-    ETC1 block)."""
+    tex3ds writes black colour wherever alpha is 0. The world draws some of this
+    art without its alpha (a road whose alpha is a mask would come out holed with
+    black), and filtering would pull the black into cut-out edges. So the colour
+    half of each block comes from an encode of the art made opaque, and the alpha
+    half from the real ETC1A4 encode. Both chains have the same tile and block
+    order (ETC1A4 = per 4x4 block, 8 bytes of alpha then the 8-byte ETC1
+    block)."""
     opaque = bytearray(rgba)
     opaque[3::4] = bytes([255]) * (len(opaque) // 4)
     col = _tex3ds(bytes(opaque), w, h, "etc1", maxlvl)
@@ -147,6 +148,7 @@ def encode_chain(rgba, w, h, maxlvl, fmt=None, cache=True):
     data = data[:need]
     if cpath:
         os.makedirs(os.path.dirname(cpath), exist_ok=True)
+        # Written aside and renamed, as other threads and runs share the cache.
         part = cpath + ".%d.tmp" % os.getpid()
         with open(part, "wb") as fh:
             fh.write(data)

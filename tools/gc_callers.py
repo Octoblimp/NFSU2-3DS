@@ -15,6 +15,7 @@ target = int(arg, 16) if arg.startswith("0x") else syms[arg][0]
 
 
 def sym_at(va):
+    """The last symbol at or before `va`, as (address, name)."""
     import bisect
     i = bisect.bisect_right([v for v, _ in byaddr], va) - 1
     return byaddr[i] if i >= 0 else (0, "?")
@@ -25,6 +26,7 @@ for s in secs:
         continue
     base, off, size = s["addr"], s["off"], s["size"]
     for i in range(0, size, 4):
+        # Primary opcode 18 with AA=0, LK=1 is a relative `bl`.
         w, = struct.unpack_from(">I", data, off + i)
         if (w >> 26) != 18 or (w & 3) != 1:
             continue

@@ -10,6 +10,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+// printf to the debug log, tagged GINSU.
 static void ginLog(const char* fmt, ...)
 {
 	char b[256];
@@ -20,7 +21,7 @@ static void ginLog(const char* fmt, ...)
 	dbglog_line("GINSU ", b);
 }
 
-// (int)(x +- 0.5), retail's rounding everywhere here (0.5 at 0x8031F5F4 etc.).
+// Rounds to nearest, halves away from zero, as retail does everywhere here.
 static int32_t rnd(float x)
 {
 	return x <= 0.0f ? (int32_t)(x - 0.5f) : (int32_t)(x + 0.5f);
@@ -28,11 +29,12 @@ static int32_t rnd(float x)
 
 // ---------------------------------------------------------------- data
 
-// xafilterf (0x803567F4): the predictor pairs, k0 [0..3] and k1 [4..7].
+// The ADPCM predictors' coefficient pairs: k0 in [0..3], k1 in [4..7] (xafilterf
+// 0x803567F4).
 static const float kFilter[8] = { 0.0f, 0.9375f, 1.796875f, 1.53125f, 0.0f, 0.0f, -0.8125f, -0.859375f };
 
-// xatablef (0x80356814): 16 rows of 16, the signed nibble << (12 - row), and 0
-// past row 12.
+// What each nibble adds, by the block's scale row: the signed nibble << (12 - row), 0
+// past row 12 (xatablef 0x80356814).
 static float s_nib[16][16];
 static bool  s_nibReady;
 
@@ -44,16 +46,17 @@ static void nibInit(void)
 	s_nibReady = true;
 }
 
-// DecodeBlock (0x800AFC28): 32 samples from 19 bytes -- two 12-bit seeds in
-// the header, then 30 nibbles through the block's predictor and row.
+// Decodes block b into g->block: 32 samples from 19 bytes. The 4-byte header has two
+// 12-bit seed samples, the predictor and the scale row; 30 nibbles follow
+// (DecodeBlock 0x800AFC28).
 static void decodeBlock(GinsuData* g, int32_t b)
 {
 	const uint8_t* p = g->data + b * 19;
 	g->blockIdx = b;
 	g->block[0] = (float)((int32_t)(p[0] & 0xf0) + (int32_t)(int8_t)p[1] * 0x100);
 	g->block[1] = (float)((int32_t)(p[2] & 0xf0) + (int32_t)(int8_t)p[3] * 0x100);
-	// Port guard: retail indexes xafilterf with the whole nibble, which reads
-	// past its 8 floats above 3; no shipped .gin uses more than 3.
+	// PORT: guard. Retail uses the whole nibble, which reads past the table above 3; no
+	// shipped .gin does that.
 	const int fi = (p[0] & 0xf) < 4 ? (p[0] & 0xf) : 0;
 	const float k0 = kFilter[fi], k1 = kFilter[fi + 4];
 	const float* t = s_nib[p[2] & 0xf];
@@ -67,7 +70,8 @@ static void decodeBlock(GinsuData* g, int32_t b)
 	}
 }
 
-// GetSamples (0x800B07E8). Nothing is written when the run is out of range.
+// Reads n samples from pos into out. False, with nothing written, if the run is out of
+// range (GetSamples 0x800B07E8).
 static bool getSamples(GinsuData* g, int32_t pos, int32_t n, int16_t* out)
 {
 	if (pos < 0 || g->ns <= pos + n - 1) return false;
@@ -79,8 +83,8 @@ static bool getSamples(GinsuData* g, int32_t pos, int32_t n, int16_t* out)
 		if (v < -0x8000) v = -0x8000;
 		out[i] = (int16_t)v;
 		if (k++ == 0x1f) {
-			// Retail decodes the next block here even after the run's last
-			// sample; the load pads the file so the last block's next is zeros.
+			// This decodes a block ahead even after the run's last sample, as retail
+			// does. ginsuLoad pads the file so that is safe at the very end.
 			decodeBlock(g, g->blockIdx + 1);
 			k = 0;
 		}
@@ -88,7 +92,7 @@ static bool getSamples(GinsuData* g, int32_t pos, int32_t n, int16_t* out)
 	return true;
 }
 
-// FrequencyToSample (0x800AFED0).
+// The sample where the recording runs at RPM f (FrequencyToSample 0x800AFED0).
 static int32_t freqToSample(const GinsuData* g, float f)
 {
 	if (g->nf < 1) return 0;
@@ -99,7 +103,7 @@ static int32_t freqToSample(const GinsuData* g, float f)
 	return rnd((x - (float)i) * (float)(g->freq[i + 1] - g->freq[i]) + (float)g->freq[i]);
 }
 
-// CycleToSample (0x800B0088).
+// The sample where a fractional cycle starts (CycleToSample 0x800B0088).
 static int32_t cycleToSample(const GinsuData* g, float c)
 {
 	if (g->nc < 1) return 0;
@@ -109,8 +113,8 @@ static int32_t cycleToSample(const GinsuData* g, float c)
 	return rnd((c - (float)i) * (float)(g->cyc[i + 1] - g->cyc[i]) + (float)g->cyc[i]);
 }
 
-// CyclePeriod (0x800B0220): the cycle's length in samples, from the centred
-// differences either side of it.
+// How long cycle c is, in samples, smoothed over its neighbours (CyclePeriod
+// 0x800B0220).
 static float cyclePeriod(const GinsuData* g, float c)
 {
 	const int32_t nc = g->nc;
@@ -133,14 +137,14 @@ static float cyclePeriod(const GinsuData* g, float c)
 	return (c - (float)i) * (p1 - p0) + p0;
 }
 
-// ceil for x > 0, truncation otherwise -- retail's inline for a count.
+// Rounds a count up; 0 or less is just truncated.
 static int32_t ceilCount(float x)
 {
 	return x <= 0.0f ? (int32_t)x : (int32_t)ceilf(x);
 }
 
-// SampleToCycle (0x800B0480): the fractional cycle a sample is in -- an
-// interpolation search that narrows its bounds by the shortest cycle.
+// The fractional cycle a sample is in: an interpolation search that narrows its bounds by
+// the shortest cycle (SampleToCycle 0x800B0480).
 static float sampleToCycle(const GinsuData* g, int32_t s)
 {
 	int32_t hi = g->nc;
@@ -179,8 +183,7 @@ bool ginsuLoad(GinsuData* g, const char* path)
 	fseek(f, 0, SEEK_END);
 	const long n = ftell(f);
 	fseek(f, 0, SEEK_SET);
-	// 32 zero bytes past the end: GetSamples decodes one block past a run that
-	// ends a block (see getSamples).
+	// 32 zero bytes past the end, for the block getSamples decodes ahead.
 	uint8_t* d = n >= 0x24 && n < (4 << 20) ? calloc((size_t)n + 32, 1) : NULL;
 	const bool read = d && fread(d, 1, (size_t)n, f) == (size_t)n;
 	fclose(f);
@@ -189,9 +192,8 @@ bool ginsuLoad(GinsuData* g, const char* path)
 		free(d);
 		return false;
 	}
-	// BindToData: "Gnsu" version '2'. The files are the PC's, little-endian
-	// (+6 = 0); the GC swaps them in place on load (AdjustEndienness 0x800AFB94,
-	// which then sets +6 = 1). The 3DS reads them in their own order.
+	// "Gnsu", version '2'. The PC's files are little-endian (+6 = 0), which suits the
+	// 3DS; the GameCube swaps them on load.
 	const int32_t* w = (const int32_t*)d;
 	if (memcmp(d, "Gnsu", 4) != 0 || d[4] != '2' || d[6] != 0 || d[7] != 0) {
 		ginLog("%s: not a little-endian Gnsu2 file", path);
@@ -199,8 +201,8 @@ bool ginsuLoad(GinsuData* g, const char* path)
 		return false;
 	}
 	const int32_t nf = w[4], nc = w[5], ns = w[6];
-	// Port guard: tables and blocks inside the file (retail trusts its data),
-	// and the 2 cycles CyclePeriod's first case reads.
+	// PORT: guard. The tables and blocks must fit in the file, and cyclePeriod needs at
+	// least two cycles.
 	const long tab = 0x20 + 4L * (nf + 1) + 4L * (nc + 1);
 	if (nf < 1 || nc < 2 || ns < 1 || w[7] <= 0 || nf > 0x10000 || nc > 0x100000 ||
 	    tab + ((long)ns + 31) / 32 * 19 > n) {
@@ -234,18 +236,19 @@ void ginsuFree(GinsuData* g)
 
 // ---------------------------------------------------------------- synthesis
 
-// GetMemblockSize (0x800B106C) asks for 0x8A4 bytes past SNDPKTPLAY's own,
-// which the constructor splits into two packet buffers of this many samples.
+// Samples per packet buffer. Retail asks for 0x8A4 bytes, split into two buffers of this
+// many (GetMemblockSize 0x800B106C).
 #define GINSU_CAPACITY 552
+// The longest crossfade the scratch buffer holds, samples.
 #define GINSU_XFADE_MAX 64
 
-// HandlePacketRelease (0x800B0908), from the DSP's frame callback once a
-// packet has played: the next packet into `out`, its length returned.
+// Fills the next packet into `out` and returns its length. Called from the DSP's frame
+// callback once a packet has played (HandlePacketRelease 0x800B0908).
 //
-// The packet carries on from `pos`. If, by the packet's end, the cycle playing
-// would be a whole cycle or more off the one the RPM wants (gliding from s30
-// to s34), it plays only up to where that happens, jumps the difference in
-// cycles, crossfades 0.5 ms into the new place and fills the rest from there.
+// The packet carries on from `pos`. If by its end the playing position would be a whole
+// cycle or more off the one the RPM wants (gliding from s30 to s34), it plays up to where
+// that happens, jumps the difference in whole cycles, crossfades into the new place and
+// fills the rest from there.
 static int handlePacket(void* user, int16_t* out)
 {
 	GinsuSynth* s = user;
@@ -255,9 +258,11 @@ static int handlePacket(void* user, int16_t* out)
 	const float step = (float)(s->s34 - s->s30) / (float)s->glide;
 	int32_t jumps = 0;
 	float frac = 0.0f;
+	// Find where in the packet to jump (frac) and by how many cycles (jumps). f2 is how
+	// far off the playing cycle is now, f4 how much further it gets over the packet.
 	if (s->s3c < s->packetLen) {
 		const float cycPos = sampleToCycle(g, s->pos);
-		const float perPos = cyclePeriod(g, cycPos);   // the arg Ghidra lost
+		const float perPos = cyclePeriod(g, cycPos);
 		const float perTgt = cyclePeriod(g, s->cyc);
 		const float f5 = (float)s->s3c / (float)s->packetLen;
 		const float f4 = step / perTgt - (float)s->packetLen / perPos;
@@ -265,6 +270,7 @@ static int handlePacket(void* user, int16_t* out)
 		const float f6 = f4 * f5 + f2;
 		const float f7 = f2 + f4;
 		if (floorf(f6) == floorf(f7)) {
+			// (Retail's arithmetic as it is: the two 0.011s cancel out.)
 			const int32_t thr = ceilCount(fabsf(f4 * 0.011f / 0.011f));
 			if (fabsf(f6) > (float)thr) {
 				frac = f5;
@@ -276,12 +282,14 @@ static int handlePacket(void* user, int16_t* out)
 		}
 	}
 	if (jumps == 0) frac = 1.0f;
+	// Play up to the jump, or the whole packet if there is none.
 	int32_t n = rnd(frac * (float)s->packetLen);
 	getSamples(g, s->pos, n, out);
 	s->pos += n;
 	s->s3c -= n;
 	if (s->s3c < 0) s->s3c = 0;
 	if (jumps != 0) {
+	// Crossfade into the new place and fill the packet from there.
 		int16_t* x = out + n;
 		int16_t to[GINSU_XFADE_MAX];
 		getSamples(g, s->pos, s->xfade, x);
@@ -304,6 +312,7 @@ static int handlePacket(void* user, int16_t* out)
 			s->s3c -= rem;
 		}
 	}
+	// One packet nearer the target RPM.
 	s->s30 = rnd((float)s->s30 + step);
 	if (s->glide > 1) s->glide--;
 	for (int i = 0; i < n; i++) {
@@ -330,7 +339,7 @@ bool ginsuSetSynthData(GinsuSynth* s, GinsuData* d)
 	const int32_t jump = rnd((float)rate * 0.011f);
 	const int32_t pkt = rnd((float)rate * 0.011f);
 	const int32_t xf = rnd((float)rate * 0.0005f);
-	// Port guard: the crossfade's scratch (retail's sits in a large stack frame).
+	// PORT: guard for the crossfade's scratch buffer.
 	if (pkt + xf > s->capacity || xf < 1 || xf > GINSU_XFADE_MAX) return false;
 	LightLock_Lock(&s->lock);
 	s->data = d;
@@ -360,8 +369,7 @@ int ginsuStart(GinsuSynth* s, float freq)
 	s->pos = s->s30 = s->s34 = p;
 	s->cyc = sampleToCycle(s->data, p);
 	LightLock_Unlock(&s->lock);
-	// SNDPKTPLAY_start, then two silent packets (the port keeps three in
-	// flight -- see audioPacketStart).
+	// audioPacketStart sends silent packets first, then calls handlePacket for each one.
 	s->playing = audioPacketStart(s->voice, (uint32_t)s->data->rate, s->capacity, s->packetLen,
 	                              handlePacket, s) ? s->voice : -1;
 	if (s->playing >= 0) s->rate = s->data->rate;

@@ -36,12 +36,9 @@ from unicorn import Uc, UcError, UC_ARCH_X86, UC_MODE_32
 from unicorn.x86_const import UC_X86_REG_EAX, UC_X86_REG_EIP, UC_X86_REG_ESP
 
 FUNC_ADDR = 0x00573840   # in the US v1.2 SPEED2.EXE; other builds differ
-# The decoder's first 45 bytes (sub esp,0x408 ... mov [esp+0xc],ecx). They hold
-# no absolute address, so they are the same in every build of the game; the
-# EU v1.2 exe has the routine somewhere else and emulating 0x573840 there
-# faulted (vinyl_pack's BrokenProcessPool, 2026-11-12). The one global the
-# routine reads (0x8650f8 in the US exe) is addressed by its own code, so the
-# build's own copy is what it reads.
+# The decoder's first 45 bytes. They hold no absolute address, so they are the
+# same in every build of the game, while the routine's address is not (the EU
+# v1.2 exe has it elsewhere). find_decoder() searches for them.
 FUNC_SIG = bytes.fromhex(
     "81ec08040000"      # sub esp, 0x408
     "8b8c240c040000"    # mov ecx, [esp+0x40c]
@@ -57,9 +54,9 @@ IMAGE_SCN_MEM_EXECUTE = 0x20000000
 
 
 class HuffError(RuntimeError):
-    """A HUFF decode or setup failure. Unicorn's UcError cannot be unpickled
-    (its __init__ takes errno first), so a worker process that raised one took
-    the whole ProcessPoolExecutor down with no message; this one can."""
+    """A HUFF decode or setup failure. Raised instead of Unicorn's UcError,
+    which cannot be unpickled and so would take a whole ProcessPoolExecutor
+    down with no message when raised in a worker."""
 
 
 def find_decoder(pe, image_base):
@@ -83,9 +80,8 @@ def find_decoder(pe, image_base):
     return None
 
 
-# Address of the RET that ends FUN_005744b9-adjacent code region; used only as
-# an emu_start stop address sentinel below (a plain "return to caller" trick),
-# not a real call target.
+# The return address the decoder is given. Emulation stops when it gets there;
+# nothing at that address is run.
 _RET_SENTINEL = 0x00401000
 
 _ALIGN = 0x1000

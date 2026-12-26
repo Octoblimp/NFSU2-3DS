@@ -5,7 +5,9 @@
 #include <stdlib.h>
 #include <string.h>
 
-// See race.h for the file formats and the function list this ports.
+// The race layer. race.h has the file formats and the list of functions this ports.
+
+// Chunk ids in the Paths and markers files, and their record sizes.
 #define RP_CONTAINER 0x80034147u // TrackPathManager::Loader's magic
 #define RP_POINTS    0x00034148u
 #define RP_PATHS     0x00034149u
@@ -19,35 +21,36 @@
 #define RP_BLOCK_BYTES 0x24
 #define RP_MARKER_BYTES 0x30
 
-#define RP_MAX_ROUTE   128 // manager+0x1BC: 0x200 bytes of path pointers
-#define RP_MAX_GROUPS  16  // the branch loop's own bound
-#define RP_MAX_BUILD   16  // TrackPathConnectionBuilder's list (2.24208e-44)
-#define RP_MAX_TRACKS  7   // +0xAE up to the zone count at +0xBC
-#define RP_MAX_ZONES   15  // +0xBE up to the end of the record
+// Limits, from retail's array sizes and loop bounds.
+#define RP_MAX_ROUTE   128 // paths on the route and its branches
+#define RP_MAX_GROUPS  16  // the main route and its branches
+#define RP_MAX_BUILD   16  // paths in one search
+#define RP_MAX_TRACKS  7   // tracks a path can allow or deny
+#define RP_MAX_ZONES   15  // zones a path can list
 #define RP_MAX_WAYPOINTS 33 // (0x110 - 8) / 8
 
-// Speed.elf .sdata2, by the functions that load them.
+// Distances in metres and other constants, from Speed.elf's .sdata2.
 #define RP_BIG           9999999.0f   // 0x80338130 / 0x80338184
-#define RP_NO_RADIUS     100000000.0f // FindClosestPoint's -1 (0x80338158)
-#define RP_RESEARCH      128.0f       // UpdatePosition 0x8033819C
-#define RP_NEIGHBOUR_PEN 40.0f        // 0x803381A8
-#define RP_NEIGHBOUR_K   0.25f        // 0x803381AC
-#define RP_PARAM_TOL     0.05f        // 0x803381B8
-#define RP_REJOIN_RATIO  0.5f         // BuildPathConnectionsRecursive 0x8033811C
-#define RP_EPS           5.00000006675716e-11f
+#define RP_NO_RADIUS     100000000.0f // no limit on a search (0x80338158)
+#define RP_RESEARCH      128.0f       // moved further than this: search the whole route again
+#define RP_NEIGHBOUR_PEN 40.0f        // a jump along the route up to this is free (0x803381A8)
+#define RP_NEIGHBOUR_K   0.25f        // cost per metre past that (0x803381AC)
+#define RP_PARAM_TOL     0.05f        // when finding the closest point (0x803381B8)
+#define RP_REJOIN_RATIO  0.5f         // a branch must gain this much of its length (0x8033811C)
+#define RP_EPS           5.00000006675716e-11f // squared lengths under this count as 0
 
 typedef struct {
+// One point of a path (chunk 0x34148).
 	float x, y;
 	u16 path;
-	u8 nearT, farT; // +0xA, +0xB
-	s16 nb[3];      // +0xC
-	float dist;     // +0x14
+	u8 nearT, farT; // +0xA, +0xB, half metres; 0xFF for none (managerUpdate)
+	s16 nb[3];      // +0xC, neighbouring points on other paths
+	float dist;     // +0x14, metres along the route once built
 } RPoint;
 
-// QuickSpline, endpoint type 2 (extrapolated), Overhauser basis. `cp` holds
-// the n real control points; the ghosts FixupEndpoints writes before and after
-// them are the same linear extrapolation GenerateExtrapolatedControlPoints
-// uses further out, so cpAt() computes both on demand.
+// A smooth curve through control points (QuickSpline, Overhauser basis). `cp` holds the
+// real control points as x, y, z and the arc length up to them. The curve also needs points
+// past each end; cpAt() extrapolates those.
 typedef struct {
 	int n;
 	float (*cp)[4];
@@ -55,34 +58,36 @@ typedef struct {
 } Spline;
 
 typedef struct {
+// A stretch of road (chunk 0x34149). Side 0 is its first point's end, side 1 its last's.
 	char name[17];
 	s16 first, end, count;   // +0x1C, +0x1E, +0x20
-	u8 nConn[2];             // +0x22
-	u16 connPath[2][4];      // +0x24 + side*0x20 + i*8
-	u8 connSide[2][4];
+	u8 nConn[2];             // +0x22, paths joining at each side
+	u16 connPath[2][4];      // +0x24 + side*0x20 + i*8, which
+	u8 connSide[2][4];       // and which side of theirs joins
 	float length;            // +0x64
-	float ep[2][2];          // +0x88, +0x90
+	float ep[2][2];          // +0x88, +0x90, the ends
 	float bbMin[2], bbMax[2];// +0x98, +0xA0
-	u8 allowCount, denyCount;// +0xAC, +0xAD
+	u8 allowCount, denyCount;// +0xAC, +0xAD, how to read `tracks`
 	u16 tracks[RP_MAX_TRACKS];
 	s16 zoneCount;           // +0xBC
-	u16 zones[RP_MAX_ZONES]; // +0xBE
-	// Runtime, what CreateSplines/AssignDistances fill.
-	bool splined;            // +0xA8 != NULL
+	u16 zones[RP_MAX_ZONES]; // +0xBE, the gates across it, as indices into `blocked`
+	// Filled in for the paths on the route or a branch.
+	bool splined;            // it is on the route; +0xA8 != NULL
 	Spline spline;
-	int side;                // +0x68
-	float len6c;             // +0x6C spline length between the first and last point
-	float w0;                // +0x70 the arc length at the first point
-	float d74, d78, sign;    // +0x74 / +0x78 distance at end 0 / end 1, +0x7C
-	float d80, d84;          // start / end distance
+	int side;                // +0x68, the side it is entered from
+	float len6c;             // +0x6C, spline length between the first and last point
+	float w0;                // +0x70, the arc length at the first point
+	float d74, d78, sign;    // +0x74 / +0x78 route distance at side 0 / 1; +0x7C direction
+	float d80, d84;          // route distance where it is entered / left
 } RPath;
 
 typedef struct {
+// A run of paths in route[]: the main route (group 0) or a branch off it.
 	int start, count;   // into route[]
-	float span;         // +0x08
-	float startDist;    // +0x0C
-	float endDist;      // +0x10
-	float scale;        // +0x14
+	float span;         // +0x08, its own length, m
+	float startDist;    // +0x0C, where it leaves the route
+	float endDist;      // +0x10, where it rejoins
+	float scale;        // +0x14, so that its distances run from startDist to endDist
 } RGroup;
 
 struct RaceRoute {
@@ -90,35 +95,36 @@ struct RaceRoute {
 	int nPts;
 	RPath* paths;
 	int nPaths;
-	u8* blocked;
-	int nBlocked;
-	int nClosed; // how many of them this track's barriers close
-	float (*gates)[4]; // the closed gates' two ends, x0 y0 x1 y1 (TASKS.md #549)
+	u8* blocked;    // one per gate: closed, so the route may not use the road
+	int nBlocked;   // gates in the file
+	int nClosed;    // how many of them this track's barriers close
+	float (*gates)[4]; // the closed gates' two ends, x0 y0 x1 y1
 
 	int trackId;
 	int wpCount;
-	float wp[RP_MAX_WAYPOINTS][2];
-	bool loop;      // group +3 -> manager +0x24
-	bool branches;  // group +4
-	float f20;      // group +5 -> manager +0x20
+	float wp[RP_MAX_WAYPOINTS][2]; // the points the route is built through
+	bool loop;      // group +3
+	bool branches;  // group +4, look for branches too
+	float f20;      // group +5, race_route_relevant()
 
-	float total;    // +0x18
-	float half;     // +0x1C
-	int route[RP_MAX_ROUTE];
+	float total;    // +0x18, the route's length, m
+	float half;     // +0x1C, half of it
+	int route[RP_MAX_ROUTE]; // path indices, group after group
 	u8 sides[RP_MAX_ROUTE];
 	int routeCount; // +0x1B8
 	RGroup groups[RP_MAX_GROUPS];
 	int groupCount; // +0x34
 };
 
+// The state of a search for a chain of paths (TrackPathConnectionBuilder).
 typedef struct {
-	float len;       // [0]
-	float found;     // [1] the rejoin distance, branch search only
-	float maxLen;    // [2]
+	float len;       // [0], metres so far
+	float found;     // [1], the rejoin distance, branch search only
+	float maxLen;    // [2], give up past this
 	int maxDepth;    // [3]
-	int target;      // [4] a path, -1 for a branch search
+	int target;      // [4], the path to reach, -1 for a branch search
 	int track;       // [5]
-	float startDist; // [6]
+	float startDist; // [6], the branch's start along the route
 	int count;       // [7]
 	int list[RP_MAX_BUILD];
 	u8 sides[RP_MAX_BUILD];
@@ -136,7 +142,7 @@ static float rdf(const u8* p) {
 	memcpy(&f, &v, 4);
 	return f;
 }
-// bStringHash (0x8005DBE0): seed 0xFFFFFFFF, h = h * 33 + c.
+// The same as race_string_hash().
 static u32 stringHash(const char* s) {
 	u32 h = 0xFFFFFFFFu;
 	while (*s)
@@ -147,6 +153,7 @@ static u32 stringHash(const char* s) {
 // ---------------------------------------------------------------- QuickSpline
 
 static void cpAt(const Spline* s, int i, float out[4]) {
+// Control point `i`, or a straight extrapolation past either end.
 	const int n = s->n;
 	if (i < 0) {
 		const float k = (float)(-i);
@@ -162,9 +169,9 @@ static void cpAt(const Spline* s, int i, float out[4]) {
 	}
 }
 
-// EvaluateSpline over Overhauser basis 0 (the point) or 1 (its derivative),
-// the matrices InitBasisMatricies builds at 0x803DB968: rows are control
-// points, columns powers of t.
+// The spline at `t` (control points are at whole numbers), or its derivative when `deriv`.
+// out[3] is the arc length there once the spline is calibrated
+// (EvaluateSpline, Overhauser basis; matrices at 0x803DB968).
 static void splinePoint(const Spline* s, float t, int deriv, float out[4]) {
 	int i = (int)t;
 	if (t < (float)i)
@@ -192,8 +199,8 @@ static void splinePoint(const Spline* s, float t, int deriv, float out[4]) {
 	}
 }
 
-// CalibrateLength(16): each control point's w is the arc length up to it,
-// integrated with 16 chords a segment.
+// Measures the spline: stores the arc length up to each control point in its fourth
+// component, summing `steps` chords a segment (CalibrateLength, 0x80193418).
 static void splineCalibrate(Spline* s, int steps) {
 	float L = 0.0f;
 	for (int i = 0; i < s->n; i++) {
@@ -212,8 +219,9 @@ static void splineCalibrate(Spline* s, int steps) {
 	s->length = L;
 }
 
-// FindClosestParam: a secant-damped Newton walk on the projection of the
-// target onto the tangent. Endpoint type 2 does not clamp the parameter.
+// The parameter of the point on the spline closest to `tgt`, searched from `t`: a damped
+// secant walk on the target's projection onto the tangent. The result may lie past the
+// spline's ends (FindClosestParam, 0x80192FB4).
 static float splineClosestParam(const Spline* s, float t, float tol, const float tgt[2]) {
 	float prevProj = 0.0f, prevStep = 0.0f, maxStep = 1.0f;
 	for (int it = 0; it < 998; it++) {
@@ -254,7 +262,7 @@ static const RPoint* pt(const RaceRoute* r, int i) {
 	return (i >= 0 && i < r->nPts) ? &r->pts[i] : NULL;
 }
 
-// TrackPath::GetDirection: into the path from end `side`, not normalised.
+// Direction into the path from end `side`, not normalised (TrackPath::GetDirection).
 static void pathDirection(const RaceRoute* r, const RPath* p, int side, float out[2]) {
 	int a, b;
 	if (side == 0) {
@@ -274,13 +282,14 @@ static void pathDirection(const RaceRoute* r, const RPath* p, int side, float ou
 	out[1] = pb->y - pa->y;
 }
 
-// TrackPath::GetDistance.
+// Metres along the route at spline parameter `t` of a path (TrackPath::GetDistance).
 static float pathDistance(const RPath* p, float t) {
 	float q[4];
 	splinePoint(&p->spline, t, 0, q);
 	return (q[3] - p->w0) * p->sign + p->d74;
 }
 
+// Whether the path may be used on `track`, by its allow or deny list.
 static bool canUseOnTrack(const RPath* p, int track) {
 	if (p->allowCount == 0 && p->denyCount == 0)
 		return true;
@@ -296,11 +305,13 @@ static bool canUseOnTrack(const RPath* p, int track) {
 	return true;
 }
 
+// Whether `pos` is in the path's box, grown by `slack` metres.
 static bool boxHas(const RPath* p, float slack, const float pos[2]) {
 	return p->bbMin[0] - slack <= pos[0] && pos[0] <= p->bbMax[0] + slack &&
 	       p->bbMin[1] - slack <= pos[1] && pos[1] <= p->bbMax[1] + slack;
 }
 
+// Updates `best` / `radius` with the path's nearest point to `pos`.
 static void closestInPath(const RaceRoute* r, const RPath* p, const float pos[2],
 		int* best, float* radius) {
 	for (int j = p->first; j < p->end; j++) {
@@ -310,8 +321,7 @@ static void closestInPath(const RaceRoute* r, const RPath* p, const float pos[2]
 		const float dx = q->x - pos[0], dy = q->y - pos[1];
 		const float d2 = dx * dx + dy * dy;
 		const float d = d2 > RP_EPS ? sqrtf(d2) : 0.0f;
-		// The first point looked at is taken whatever the radius, exactly as
-		// retail's `pfVar8 == NULL ||` does.
+			// The first point looked at is taken whatever the radius, as in retail.
 		if (*best < 0 || d < *radius) {
 			*best = j;
 			*radius = d;
@@ -319,7 +329,8 @@ static void closestInPath(const RaceRoute* r, const RPath* p, const float pos[2]
 	}
 }
 
-// FindClosestPoint(pos, splinedOnly, radius).
+// The path point nearest `pos` within `radius` (-1 for no limit), on the route and its
+// branches only if `splinedOnly`. -1 for none (FindClosestPoint, 0x80201FC4).
 static int findClosestPoint(const RaceRoute* r, const float pos[2], bool splinedOnly,
 		float radius) {
 	if (radius == -1.0f)
@@ -342,8 +353,7 @@ static int findClosestPoint(const RaceRoute* r, const float pos[2], bool splined
 	return best;
 }
 
-// GetDistanceFromLine: the distance from p to segment ab, and which end p is
-// nearer (0 = a, 1 = b).
+// The distance from `p` to segment ab, and which end `p` is nearer (0 = a, 1 = b).
 static float distFromLine(const RPoint* a, const RPoint* b, const float p[2], int* which) {
 	const float d1x = b->x - a->x, d1y = b->y - a->y;
 	float apx = p[0] - a->x, apy = p[1] - a->y;
@@ -367,9 +377,9 @@ static float distFromLine(const RPoint* a, const RPoint* b, const float p[2], in
 	return l2 > RP_EPS ? sqrtf(l2) : 0.0f;
 }
 
-// FindClosestAdjacentPoint: the nearer of the two segments either side of
-// `*io` within its path; `*io` becomes that segment's nearer end (-1 if the
-// path has neither).
+// The distance to the nearer of the two segments either side of point `*io` in its path;
+// `*io` becomes that segment's nearer end, or -1 if there is neither
+// (FindClosestAdjacentPoint, 0x80202728).
 static float closestAdjacent(const RaceRoute* r, const float pos[2], int* io) {
 	const int i = *io;
 	const RPath* p = &r->paths[r->pts[i].path];
@@ -420,6 +430,8 @@ float race_route_compare_percent(const RaceRoute* r, float a, float b) {
 	return d;
 }
 
+// The cost of moving to a point on another path: its distance `adj`, plus a penalty for
+// jumping along the route, so that a car does not switch to a road that merely passes near.
 static float neighbourCost(const RaceRoute* r, int from, int to, float adj) {
 	float pen = (fabsf(compareDistances(r, r->pts[from].dist, r->pts[to].dist)) -
 		RP_NEIGHBOUR_PEN) * RP_NEIGHBOUR_K;
@@ -428,9 +440,11 @@ static float neighbourCost(const RaceRoute* r, int from, int to, float adj) {
 	return adj + 1.0f + pen;
 }
 
-// TrackPathManager::UpdatePosition(coord, pos, NULL).
+// Finds `pos` on the route, starting from the point the coordinate is tracking
+// (TrackPathManager::UpdatePosition, 0x8020281C).
 static void managerUpdate(const RaceRoute* r, RaceCoord* c, const float pos[2]) {
 	int p = c->point;
+	// Search the whole route only with no point yet, or after a jump.
 	if (p < 0) {
 		p = findClosestPoint(r, pos, true, -1.0f);
 	} else {
@@ -441,6 +455,7 @@ static void managerUpdate(const RaceRoute* r, RaceCoord* c, const float pos[2]) 
 			p = findClosestPoint(r, pos, true, -1.0f);
 	}
 	if (p < 0) {
+		// Nowhere near the route.
 		c->point = -1;
 		c->last[0] = pos[0];
 		c->last[1] = pos[1];
@@ -457,11 +472,13 @@ static void managerUpdate(const RaceRoute* r, RaceCoord* c, const float pos[2]) 
 	if (p < 0)
 		return; // a one-point path; retail would read through NULL here
 	if (r->pts[p].nearT != 0xFF) {
+	// Beyond the point's near distance, see if a neighbouring path is closer; beyond the far
+	// one, any path within RP_RESEARCH.
 		if (d + d < (float)r->pts[p].farT) {
 			if ((float)r->pts[p].nearT <= d + d) {
 				for (int k = 0; k < 3; k++) {
-					// Re-read every pass: retail indexes the current best's
-					// neighbour list, which changes when one wins.
+					// Read again each pass: when a neighbour wins, retail goes on with
+					// that one's neighbours.
 					const int nb = r->pts[p].nb[k];
 					if (nb < 0 || nb >= r->nPts)
 						continue;
@@ -489,6 +506,7 @@ static void managerUpdate(const RaceRoute* r, RaceCoord* c, const float pos[2]) 
 	}
 
 	const RPath* path = &r->paths[r->pts[p].path];
+	// Now the exact place on that path's spline.
 	if (!path->splined)
 		return;
 	float t = c->param;
@@ -537,8 +555,8 @@ void race_coord_update(const RaceRoute* r, RaceCoord* c, const float pos[2]) {
 
 // ---------------------------------------------------------------- building
 
-// CreateSpline: the path's points with one control point beyond each end.
-// NULL ends extrapolate the path's own first/last segment.
+// Builds a path's spline: its points plus one control point past each end, at `sc` and `ec`
+// or, when NULL, extrapolated from the path itself (CreateSpline, 0x80200358).
 static bool createSpline(RaceRoute* r, RPath* p, const float* sc, const float* ec) {
 	const int n = p->count + 2;
 	if (p->count < 1)
@@ -593,7 +611,8 @@ static void deleteSpline(RPath* p) {
 	p->splined = false;
 }
 
-// AssignDistances.
+// Gives a path its place along the route: starting at `d0` metres, entered from `side`, its
+// length times `scale` (AssignDistances, 0x8020068C).
 static void assignDistances(RaceRoute* r, RPath* p, float d0, float scale, int side) {
 	p->side = side;
 	const float end = p->len6c * scale + d0;
@@ -612,12 +631,12 @@ static void assignDistances(RaceRoute* r, RPath* p, float d0, float scale, int s
 		r->pts[j].dist = pathDistance(p, (float)(j - p->first + 1));
 }
 
-// CreateSplines(scale, group, loop). Returns the last path's end distance.
+// Builds the splines and distances of a group's paths, curving smoothly from each to the
+// next. Returns the last path's end distance (CreateSplines, 0x802013C4).
 static float createSplines(RaceRoute* r, float scale, int g, bool loop) {
 	const RGroup* G = &r->groups[g];
 	const int n = G->count;
-	// Retail wraps the neighbour index by group 0's count whatever the group
-	// (`lwz r9, 0x3c(manager)`); only a looped group 0 ever wraps.
+	// Retail wraps the index by group 0's count for any group; only a looped group 0 wraps.
 	const int n0 = r->groups[0].count > 0 ? r->groups[0].count : 1;
 	float ret = 0.0f;
 	for (int i = 0; i < n; i++) {
@@ -664,6 +683,7 @@ static float createSplines(RaceRoute* r, float scale, int g, bool loop) {
 			}
 		}
 		RaceCoord c;
+		// Starts where the paths already built end.
 		race_coord_init(r, &c, p->ep[s]);
 		const float start = c.dist;
 		if (!createSpline(r, p, scp, ecp))
@@ -674,9 +694,9 @@ static float createSplines(RaceRoute* r, float scale, int g, bool loop) {
 	return ret;
 }
 
-// BuildPathConnectionsRecursive: the shortest chain of paths from `pi` to the
-// builder's target within maxDepth, or, with no target, a branch that rejoins
-// the splined route further along.
+// Finds the shortest chain of paths from `pi` to the builder's target or, with no target
+// (-1), a branch that rejoins the route further along, within maxDepth paths
+// (BuildPathConnectionsRecursive, 0x80200878).
 static bool buildRecursive(RaceRoute* r, Builder* B, int pi, int side, int depth) {
 	const RPath* p = &r->paths[pi];
 	if (B->count == RP_MAX_BUILD || !canUseOnTrack(p, B->track))
@@ -685,11 +705,13 @@ static bool buildRecursive(RaceRoute* r, Builder* B, int pi, int side, int depth
 		if (B->list[k] == pi && pi != B->target)
 			return false;
 	for (int z = 0; z < p->zoneCount && z < RP_MAX_ZONES; z++) {
+	// Not through a closed gate.
 		const int zi = p->zones[z];
 		if (zi < r->nBlocked && r->blocked[zi])
 			return false;
 	}
 	if (B->target < 0 && p->splined) {
+	// A branch search ends on reaching the route: good if it moves far enough along it.
 		if (side == p->side) {
 			float d = side == 1 ? p->d78 : p->d74;
 			if (d == 0.0f) {
@@ -711,6 +733,7 @@ static bool buildRecursive(RaceRoute* r, Builder* B, int pi, int side, int depth
 	if (B->target >= 0 && pi == B->target)
 		return true;
 	if (depth + 1 <= B->maxDepth && B->len <= B->maxLen) {
+	// Try every path joining at the other side, and keep the shortest.
 		Builder best;
 		bool have = false;
 		const int other = side == 0 ? 1 : 0; // TrackPath::GetOtherSide
@@ -733,6 +756,7 @@ static bool buildRecursive(RaceRoute* r, Builder* B, int pi, int side, int depth
 }
 
 static bool appendRoute(RaceRoute* r, int pi, u8 side) {
+// Adds a path to the end of route[]; false when it is full.
 	if (r->routeCount >= RP_MAX_ROUTE)
 		return false;
 	r->route[r->routeCount] = pi;
@@ -741,10 +765,11 @@ static bool appendRoute(RaceRoute* r, int pi, u8 side) {
 	return true;
 }
 
-// BuildConnectionTree(group, reverse).
+// Builds the route through the group's waypoints, then the branches off it
+// (BuildConnectionTree, 0x80200C74).
 static bool buildConnectionTree(RaceRoute* r, bool reverse, void (*log)(const char*)) {
 	char line[160];
-	// ClearConnectionTree.
+	// Start with no route.
 	r->total = r->half = 1.0f;
 	r->routeCount = 0;
 	r->groupCount = 0;
@@ -765,6 +790,7 @@ static bool buildConnectionTree(RaceRoute* r, bool reverse, void (*log)(const ch
 			side = r->sides[r->routeCount - 1];
 		} else {
 			first = false;
+			// The first path is entered from the side that heads for the next waypoint.
 			float wd[2] = { b[0] - a[0], b[1] - a[1] };
 			float l = sqrtf(wd[0] * wd[0] + wd[1] * wd[1]);
 			if (l > 0.0f) { wd[0] /= l; wd[1] /= l; }
@@ -798,6 +824,8 @@ static bool buildConnectionTree(RaceRoute* r, bool reverse, void (*log)(const ch
 			}
 			return false;
 		}
+		// Add the chain to the route. It starts on the last path of the one before, and a
+		// loop ends on its first. Any other path used twice makes the route invalid.
 		for (int k = 0; k < B.count; k++) {
 			const int q = B.list[k];
 			if (r->routeCount > 0 && q == r->route[r->routeCount - 1])
@@ -853,6 +881,8 @@ static bool buildConnectionTree(RaceRoute* r, bool reverse, void (*log)(const ch
 							const int gi = r->groupCount;
 							RGroup* NG = &r->groups[gi];
 							NG->start = r->routeCount;
+							// Build it at its own length, then again scaled to fit the
+							// stretch of route it bypasses.
 							for (int m = 0; m < B.count; m++) {
 								if (gi == RP_MAX_GROUPS || r->routeCount == RP_MAX_ROUTE)
 									break;
@@ -878,6 +908,7 @@ static bool buildConnectionTree(RaceRoute* r, bool reverse, void (*log)(const ch
 
 // ---------------------------------------------------------------- loading
 
+// Where a chunk's data is in the file.
 typedef struct {
 	long off;
 	u32 size;
@@ -888,6 +919,7 @@ static bool readAt(FILE* f, long off, void* dst, size_t n) {
 }
 
 static void* readChunk(FILE* f, ChunkRef c) {
+// Loads a chunk into memory the caller frees; NULL when it is missing or can't be read.
 	if (c.off < 0 || c.size == 0)
 		return NULL;
 	void* buf = malloc(c.size);
@@ -913,6 +945,7 @@ RaceRoute* race_route_open(const char* path, int trackId, bool reverse,
 	const long fileSize = ftell(f);
 
 	ChunkRef cPts = { -1, 0 }, cPaths = { -1, 0 }, cGroups = { -1, 0 }, cBlocks = { -1, 0 };
+	// Find the chunks, all inside the one container.
 	long off = 0;
 	while (off + 8 <= fileSize) {
 		u8 hdr[8];
@@ -969,6 +1002,7 @@ RaceRoute* race_route_open(const char* path, int trackId, bool reverse,
 		goto done;
 	}
 	for (int i = 0; i < r->nPts; i++) {
+	// Unpack the tables, checking every index they hold.
 		const u8* q = pts + i * RP_POINT_BYTES;
 		RPoint* o = &r->pts[i];
 		o->x = rdf(q);
@@ -1028,13 +1062,9 @@ RaceRoute* race_route_open(const char* path, int trackId, bool reverse,
 			why = "out of memory";
 			goto done;
 		}
-		// TrackLoader::InitTopologyAndSceneryGroups (0x80196CB8), the
-		// TrackPathManager half, which FinishedLoadingPart1 runs before
-		// BuildConnectionTree: DisableAllBarriers (0x80200260) clears every
-		// gate, then EnableBarriers (0x8020029C) closes each one whose ids hold
-		// bStringHash("BARRIERS_<track>") or ("PLAYER_BARRIERS_<track>"). The
-		// file's own byte is 0 everywhere, so without this the builder routes
-		// down the side roads the race closes off (TASKS.md #261).
+		// Close the gates that carry this track's barrier names, so that the route keeps off
+		// the side roads the race closes. The file's own flag is 0 everywhere. (Retail does
+		// it at load with DisableAllBarriers, 0x80200260, and EnableBarriers, 0x8020029C.)
 		char name[32];
 		u32 want[2];
 		snprintf(name, sizeof(name), "BARRIERS_%d", trackId);
@@ -1064,7 +1094,7 @@ RaceRoute* race_route_open(const char* path, int trackId, bool reverse,
 			k++;
 		}
 	}
-	// GetGroupByTrack.
+	// The track's route group.
 	{
 		const int ng = (int)(cGroups.size / RP_GROUP_BYTES);
 		const u8* g = NULL;
@@ -1135,12 +1165,11 @@ void race_route_close(RaceRoute* r) {
 }
 
 // ---------------------------------------------------------------------------
-// Zones, and the off-course handling built on them (TASKS.md #247).
+// Off course: the wrong-way cue and the reset zones.
 
-// DetectWrongWay's own numbers: a 110-degree cone (0x4E37), 10 degrees of
-// hysteresis once the cue is already up (0x71C) so it does not flicker on its
-// own edge, and the 10 mph (DAT_80339D44, with DAT_80339D48 = 2.237) below
-// which only the car's heading counts and not where it is sliding.
+// DetectWrongWay's numbers, angles as bAngles: a 110-degree cone, 10 degrees less once the
+// cue is up so that it does not flicker, and 10 mph, below which only the car's heading
+// counts and not where it is sliding (DAT_80339D44 / D48).
 #define RP_WW_CONE    0x4E37
 #define RP_WW_HYST    0x071C
 #define RP_WW_MIN_MPH 10.0f
@@ -1166,19 +1195,15 @@ const TrackPathZone* race_find_wrong_way_zone(const TrackPaths* tp,
 	return NULL;
 }
 
-// Car::MaybeResetToTrackPathZone (0x8022120C). A zone whose entry Z is 0 takes
-// the car at any height; one with a Z takes it only below that, and only while
-// the car has topology under it (Car +0x5BC) -- which is how a road above the
-// zone is let through. A RESET_TO_POINT puts the car on the zone's own entry
-// point and facing; anything else asks the car for the reset it does itself.
+// Whether a reset zone the car is in should reset it, and how. A zone with no height (entry
+// Z 0) takes the car at any height; otherwise only below that height, and only with ground
+// under the car, so that a road above the zone is let through. RESET_TO_POINT moves the car
+// to the zone's point and facing. (Car::MaybeResetToTrackPathZone, 0x8022120C)
 //
-// Plus the one test only the PC build has (SPEED2.EXE 0x5FBE00): a
-// RESET_TO_POINT whose data handle is bStringHash("PCDEMO") is let go. That is
-// the PC demo's fence -- the shipped data's only RESET_TO_POINT, a polygon over
-// the whole south of Bayview that throws the car back to -1079.6,288.0 -- and
-// the full game carries it in every Paths file but never acts on it. The GC
-// code has no such test; this port reads the PC files, so it needs the PC's
-// (TASKS.md #261: it was what wrecked every Quick Race on route 4014).
+// A RESET_TO_POINT zone marked "PCDEMO" is ignored. It is the PC demo's fence round the
+// south of Bayview; every Paths file still has it, and the full PC game skips it too
+// (SPEED2.EXE 0x5FBE00). The GameCube code has no such check. Without it, races that go
+// through there are ruined.
 #define TPZ_HANDLE_PCDEMO 0x728558D7u // bStringHash("PCDEMO")
 
 static bool maybeResetToZone(const TrackPathZone* z, const RaceCarPose* car,
@@ -1210,7 +1235,7 @@ bool race_detect_wrong_way(const RaceRoute* r, const TrackPaths* tp,
 	out->reset = RACE_RESET_NONE;
 	out->resetPos[0] = out->resetPos[1] = 0.0f;
 	out->resetAngle = 0;
-	// Car +0x8E0 is the coordinate's point: no point, no route to be wrong on.
+	// No point on the route, so no direction to be wrong about.
 	if (!r || !c || !car || c->point < 0)
 		return false;
 
@@ -1220,8 +1245,7 @@ bool race_detect_wrong_way(const RaceRoute* r, const TrackPaths* tp,
 		if (z->type == TPZ_NO_WRONG_WAY)
 			return false;
 		if (z->type == TPZ_WRONG_WAY) {
-			// The zone names the direction instead of the route, which is how
-			// a two-way street inside the course is told from going backwards.
+			// The zone gives the direction in place of the route's.
 			routeAngle = race_bangle(z->dir[0], z->dir[1]);
 			out->inZone = true;
 		} else if (maybeResetToZone(z, car, out)) {
@@ -1230,6 +1254,7 @@ bool race_detect_wrong_way(const RaceRoute* r, const TrackPaths* tp,
 	}
 
 	u16 diff = (u16)(routeAngle - car->heading);
+	// The car's heading against it, as an angle of 0..180 degrees.
 	if (diff > 0x8000)
 		diff = (u16)(-(int)diff);
 	if (already)
@@ -1237,8 +1262,8 @@ bool race_detect_wrong_way(const RaceRoute* r, const TrackPaths* tp,
 	if (diff <= RP_WW_CONE)
 		return false;
 
-	// Under 10 mph the heading is the whole answer: a car being spun round has
-	// no velocity worth reading, so the cue holds but does not start.
+	// Under 10 mph the velocity is no use (the car may be spinning round), so the cue holds
+	// but does not start.
 	if (fabsf(car->speed * RP_MPS_TO_MPH) <= RP_WW_MIN_MPH)
 		return already;
 
@@ -1255,15 +1280,10 @@ bool race_detect_wrong_way(const RaceRoute* r, const TrackPaths* tp,
 	return true;
 }
 
-// QuickSpline::GetParam (0x80193214): the parameter whose arc length is
-// `arc`, found by regula falsi -- at most 40 passes, stopping once the arc
-// length is within 0.001 m, both the engine's own numbers (0x8032DA78).
-//
-// Retail brackets the search with the spline's stored parameter range, which
-// for endpoint type 2 runs outside the real control points. Here the bracket
-// is [1, count]: that is the stretch createSpline() calibrated and the only
-// one a distance along the route can land in, and it keeps the search off the
-// extrapolated ghosts whose arc length was never measured.
+// The spline parameter whose arc length is `arc`, between `lo` and `hi`, by regula falsi:
+// at most 40 passes, or until within 0.001 m (QuickSpline::GetParam, 0x80193214).
+// PORT: retail searches the spline's full range, past its ends; here it is only the
+// stretch createSpline() measured, where any distance along the route must fall.
 static float splineParam(const Spline* s, float lo, float hi, float arc) {
 	float q[4];
 	if (hi <= lo)
@@ -1296,8 +1316,8 @@ static float splineParam(const Spline* s, float lo, float hi, float arc) {
 	return t;
 }
 
-// TrackPathManager::FindClosestPath(distance, group) 0x80202D68, over group 0:
-// the path whose [d80, d84] the distance falls in, else the nearest one to it.
+// The path of the main route that `dist` falls in, or the nearest to it
+// (FindClosestPath, 0x80202D68).
 static const RPath* pathAtDistance(const RaceRoute* r, float dist) {
 	const RGroup* G = &r->groups[0];
 	const RPath* best = NULL;
@@ -1317,15 +1337,9 @@ static const RPath* pathAtDistance(const RaceRoute* r, float dist) {
 	return best;
 }
 
-// TrackPathManager::GetPosition (0x80202F94) with the path FindClosestPath
-// picks and the parameter TrackPath::GetSplineParam (0x801FFFFC) inverts out
-// of it: the route's own spline `dist` metres along, pushed `lateral` metres
-// to the right of travel.
-//
-// Retail offsets by the raw spline derivative; this offsets by the travel
-// direction, which is the same vector on a path driven forwards and its
-// negation on one driven backwards -- the same flip managerUpdate() already
-// applies to RaceCoord::dir, so "right" means the same thing on both.
+// PORT: retail offsets by the raw spline derivative, which on a path driven backwards points
+// the other way. The travel direction is used here, as managerUpdate() does, so that
+// `lateral` is always to the right of travel.
 bool race_route_sample(const RaceRoute* r, float dist, float lateral,
 		float outPos[2], float outDir[2]) {
 	if (!r || r->groupCount <= 0)
@@ -1427,8 +1441,7 @@ RaceMarkers* race_markers_open(const char* path, void (*log)(const char* msg)) {
 	RaceMarkers* m = NULL;
 	if (rd32le(buf) == RP_MARKERS) {
 		const u32 size = rd32le(buf + 4);
-		// LoaderTrackPositionMarkers: the records start at the chunk's data
-		// rounded up to 16, i.e. (chunk + 0x17) & ~0xF -- offset 0x10 here.
+		// The records start at the data rounded up to 16 bytes, which is 0x10 here.
 		const long start = 0x10;
 		long n = ((long)size - (start - 8)) / RP_MARKER_BYTES;
 		if (start + n * RP_MARKER_BYTES > fileSize)
@@ -1511,8 +1524,8 @@ bool race_grid_slot(const RaceMarkers* m, int track, bool reverse, int pos,
 // ---------------------------------------------------------------- the race
 
 s32 race_round_time(s32 ticks, float step) {
-	// Timer::GetSecondsRounded then RoundTime: to the nearest step, half up,
-	// then back to ticks through a ceil and a +0.5 truncation.
+	// As retail: round to the nearest step, half up, then convert back to ticks by rounding
+	// up and truncating after +0.5.
 	const float q = (float)ticks * 0.00025f / step;
 	float fl = (float)(int)q;
 	if (fl > q)
@@ -1528,11 +1541,14 @@ s32 race_round_time(s32 ticks, float step) {
 }
 
 static bool timerSet(s32 t) {
+// A time that isn't one of the two "unset" values.
 	return t != 0 && t != 0x7FFFFFFF;
 }
 
-// AddBoundaryPosition: a named marker's route percent, or the default when the
-// track has none (a negative default adds nothing). Returns its index or -1.
+// Adds a line across the route at a named marker (the one with that `slot`, when it isn't
+// 0), or at `pct` percent when the track has none; a negative `pct` then adds nothing. Gives
+// the marker's position, or zeros. Returns its index or -1
+// (AddBoundaryPosition, 0x80228D6C).
 static int addBoundary(Race* race, const RaceMarkers* mk, float pct, const char* name,
 		int slot, float outPos[3]) {
 	outPos[0] = outPos[1] = outPos[2] = 0.0f;
@@ -1566,9 +1582,11 @@ static int addBoundary(Race* race, const RaceMarkers* mk, float pct, const char*
 	return race->numBoundaries++;
 }
 
-// FigureOutBoundaries.
+// Works out where the start, split and finish lines are along the route. An outrun has none
+// (FigureOutBoundaries, 0x80228EFC).
 static void figureOutBoundaries(Race* race, const RaceMarkers* mk) {
 	race->numBoundaries = 0;
+	// Outruns (7) have no lines; retail gives mode 8 none either.
 	if (race->params.gameMode == 7 || race->params.gameMode == 8)
 		return;
 	const bool p2p = race->params.pointToPoint;
@@ -1621,7 +1639,7 @@ static void figureOutBoundaries(Race* race, const RaceMarkers* mk) {
 	}
 }
 
-// GetLapNumberExact.
+// How far through a lap `pct` percent of the route is, 0..1 (GetLapNumberExact, 0x802292AC).
 static float lapNumberExact(const Race* race, float pct) {
 	const float s = race->boundary[race->startIdx];
 	const float f = race->boundary[race->finishIdx];
@@ -1637,8 +1655,8 @@ static float lapNumberExact(const Race* race, float pct) {
 	return d;
 }
 
-// CheckBoundaryCrossing: crossed `b` (route percent) since last frame, which
-// way, and how many ticks ago, interpolated from the speed.
+// Whether the car has crossed line `b` (route percent) since last frame, which way, and how
+// many ticks ago, worked out from its speed (CheckBoundaryCrossing, 0x80227600).
 static bool checkCrossing(const Race* race, const RacingCar* car, float cur,
 		float b, float speed, bool* forward, s32* agoTicks) {
 	const float dc = race_route_compare_percent(race->route, cur, b);
@@ -1662,7 +1680,8 @@ static bool checkCrossing(const Race* race, const RacingCar* car, float cur,
 	return true;
 }
 
-// RacingCar::UpdateLapCounts.
+// Checks every line for a crossing, and updates the car's progress, laps and split times
+// (RacingCar::UpdateLapCounts, 0x80227FCC).
 static void updateLapCounts(Race* race, RacingCar* car, float speed) {
 	car->newProgress = false;
 	car->newLap = false;
@@ -1673,6 +1692,7 @@ static void updateLapCounts(Race* race, RacingCar* car, float speed) {
 		if (!checkCrossing(race, car, pct, race->boundary[i], speed, &forward, &ago))
 			continue;
 		if (!forward) {
+			// Backwards over the finish line takes a lap off, but never more than one.
 			if (i == race->finishIdx) {
 				car->lap--;
 				if (car->lap < car->maxLap - 1)
@@ -1681,6 +1701,7 @@ static void updateLapCounts(Race* race, RacingCar* car, float speed) {
 			continue;
 		}
 		if (i == race->finishIdx) {
+		// Times count only the first time a line is reached.
 			car->lap++;
 			if (car->maxLap < car->lap) {
 				car->maxLap = car->lap;
@@ -1712,11 +1733,10 @@ static void updateLapCounts(Race* race, RacingCar* car, float speed) {
 	car->prevPct = pct;
 }
 
-// RacingCar::FakeStartlineCrossing, at GO.
+// At GO, counts every car as having just crossed the start line, though the grid is behind
+// it. Without that a car's first real crossing would count as a completed lap
+// (FakeStartlineCrossing, 0x80227580).
 static void fakeStartlineCrossing(Race* race) {
-	// Every car on the grid, not just the player's: RaceCoordinator calls it
-	// on each RacingCar it owns, and an AI car that never had one would count
-	// its first finish-line crossing as a lap it had already done.
 	for (int c = 0; c <= race->aiCount; c++) {
 		RacingCar* car = c == 0 ? &race->car : &race->ai[c - 1];
 		car->crossTime[0] = race_round_time(race->now, 0.01f);
@@ -1728,11 +1748,8 @@ static void fakeStartlineCrossing(Race* race) {
 	}
 }
 
-// PORT (#488): TheRaceParameters gameMode 7, an outrun, is a race with no
-// route: the LAN Outrun's spawns (tracks 4091..4094) have no Paths file, and
-// FigureOutBoundaries already gives mode 7 no lines. Its cars still have
-// RacingCars, a clock and a finish (race_retire_at()); nothing measures them
-// along a road.
+// Whether the race can run. PORT: an outrun has no route; its cars still have a clock and a
+// finish (race_retire_at()), but nothing measures them along a road.
 static bool raceLive(const Race* race) {
 	return race->route || race->params.gameMode == RACE_MODE_OUTRUN;
 }
@@ -1744,14 +1761,12 @@ bool race_init(Race* race, const RaceParams* p, RaceRoute* route,
 		return false;
 	race->params = *p;
 	race->route = route;
-	// Retail's world timer has been running since the world loaded, so by
-	// any race it is seconds in -- and LapCounter's 3 s and 2 s holds are
-	// measured from fields its constructor zeroes, which only reads right on
-	// a clock already past them. Ten seconds in; 0 stays every timer's
-	// "unset".
+	// The clock starts ten seconds in. In retail it has run since the world loaded, and the
+	// lap counter's 3 s and 2 s holds, measured from fields that start at 0, only work with
+	// the clock already past them. 0 also stays every timer's "unset".
 	race->nowSec = RACE_CLOCK_START;
 	race->now = (s32)(race->nowSec * 4000.0f);
-	// __4Race.
+	// The race itself (__4Race, 0x80228928).
 	race->laps = p->laps;
 	if (race->laps != 0 && p->pointToPoint)
 		race->laps = 1;
@@ -1760,7 +1775,7 @@ bool race_init(Race* race, const RaceParams* p, RaceRoute* route,
 	figureOutBoundaries(race, markers);
 	race->nextRank = 1;
 
-	// RacingCar::Init.
+	// The player's car (RacingCar::Init, 0x80226F1C). race_add_ai does the same for the AI.
 	RacingCar* car = &race->car;
 	race_coord_init(route, &car->coord, carPos);
 	car->prevPct = car->coord.fraction * 100.0f;
@@ -1825,7 +1840,6 @@ float race_countdown_ratio(const Race* race) {
 		return t / s;
 	if (t < s + s)
 		return (t - s) / s;
-	// 0x8033B0D8 is 3.0.
 	return t < s * 3.0f ? (t - (s + s)) / s : 0.0f;
 }
 
@@ -1833,9 +1847,8 @@ s32 race_clock(const Race* race) {
 	return race->raceTime;
 }
 
-// IntToString2 (0x801A65B0): `digits` characters ending at buf[digits-1],
-// least significant first. Without `pad` a digit whose remaining value is 0
-// is a space, so 5 in two places is " 5".
+// Writes `v` as `digits` characters at `buf`. Without `pad`, leading zeros are spaces, so 5
+// in two places is " 5" (IntToString2, 0x801A65B0).
 static void intToString2(char* buf, int v, int digits, bool pad) {
 	for (char* p = buf + digits - 1; digits > 0; digits--, p--) {
 		*p = (!pad && v % 10 == 0 && v < 10) ? ' ' : (char)('0' + v % 10);
@@ -1843,8 +1856,8 @@ static void intToString2(char* buf, int v, int digits, bool pad) {
 	}
 }
 
-// PrintToString(char*, flags, h, m, s, cs) (0x801A662C) on the English
-// branches (GetCurrentLanguage 0). `out` needs 16 bytes.
+// race_print_time()'s formatting, for English only. `out` needs 16 bytes
+// (PrintToString, 0x801A662C).
 static void printFields(char* out, u32 flags, int h, int m, int s, int cs) {
 	const bool zeros = (flags & 4) != 0;
 	int lead;
@@ -1890,7 +1903,7 @@ void race_print_time(s32 ticks, u32 flags, char* out) {
 		printFields(out, flags, 0, 0, 0, 0);
 		return;
 	}
-	// GetHoursMinsSeconds (0x801A6A2C) on the magnitude.
+	// The sign goes in as a prefix, so work on the magnitude.
 	const s32 t = ticks < 0 ? -ticks : ticks;
 	const s32 sec = t / 4000, ms = (t % 4000) >> 2;
 	if (ticks < 0)
@@ -1904,8 +1917,7 @@ static void stepCar(Race* race, RacingCar* car, const float pos[2], float speed,
 void race_update(Race* race, float dt, const float pos[2], float speed) {
 	if (!raceLive(race) || race->stage == RACE_STAGE_NONE)
 		return;
-	// The world timer: 4000 ticks a second, run off simulated time so a
-	// paused world stops the clock with it.
+	// The clock runs off simulated time, so a paused world stops it too.
 	race->nowSec += dt;
 	race->now = (s32)(race->nowSec * 4000.0f);
 	// Retail never lets 0 mean "now"; 0 is its unset value.
@@ -1919,11 +1931,8 @@ void race_update(Race* race, float dt, const float pos[2], float speed) {
 
 	stepCar(race, &race->car, pos, speed, dt, true);
 
-	// Race::Update's Hurry! finish (0x8022A70C, drag3 761): once +0x20's
-	// seconds (above 0, 0x8033B1A4) have passed since +0x1C, every car
-	// still racing is finished in the last place free, reason 11, with no
-	// race time. Retail walks its car list; the port's is the player, then
-	// the field in grid order.
+	// The Hurry! timer has run out: every car still racing is finished in the last free
+	// place, with no race time (Race::Update, 0x8022A70C).
 	if (race->hurrySec > 0.0f && timerSet(race->hurryStart) &&
 			race->hurrySec <= (float)(race->now - race->hurryStart) * 0.00025f) {
 		const int count = race_car_count(race);
@@ -1935,15 +1944,10 @@ void race_update(Race* race, float dt, const float pos[2], float speed) {
 	}
 }
 
-// RacingCarStats::Update (0x802267D0), its top and average speed. Both wait
-// for the car to be racing (Car +0x434 > 2, which is GO). The human's top
-// speed is simply the most its speed has read; an AI car's is its speed
-// held to the car's theoretical top and dropped outside 0..1000 m/s
-// (0x8033ADF0 / F4). The average is the distance driven over the race
-// clock (0x8033AE08, a tick in seconds), once the clock has started.
-// PORT: the distance is summed here from the speed, where retail keeps it
-// on the Car (+0x424); and the AI arm's GetTheoreticalTopSpeed cap is left
-// out, the port's AI cars having no RidePhysicsInfo to ask.
+// Updates a car's top and average speed, once the race is on (RacingCarStats::Update,
+// 0x802267D0). An AI car's readings over 1000 m/s are ignored. PORT: the distance for the
+// average is summed here, where retail keeps it on the Car, and retail also limits an AI's
+// top speed to the car's theoretical one, which is not available here.
 static void updateStats(const Race* race, RacingCar* car, float speed, float dt,
 		bool human) {
 	if (race->stage != RACE_STAGE_RACING)
@@ -1962,15 +1966,11 @@ static void updateStats(const Race* race, RacingCar* car, float speed, float dt,
 		car->avgSpeed = car->odometer / secs;
 }
 
-// One RacingCar's share of Race::Update. `best` says whether its lap times
-// feed the race's best lap, which only the player's do here -- retail reads
-// the best lap off the player's car the same way.
+// One car's frame: where it is, its stats and laps, and its finish. Only the player's laps
+// (`best`) count for the race's best lap, as in retail.
 static void stepCar(Race* race, RacingCar* car, const float pos[2], float speed,
 		float dt, bool best) {
 	race_coord_update(race->route, &car->coord, pos);
-	// RacingCar::Update runs the stats after the lap counts and whether or
-	// not the car is home; a finished car's lap counts no longer move, so
-	// the order makes no difference here.
 	updateStats(race, car, speed, dt, best);
 	if (car->finished)
 		return;
@@ -1979,17 +1979,13 @@ static void stepCar(Race* race, RacingCar* car, const float pos[2], float speed,
 			car->lapTime[car->maxLap] < race->bestLap)
 		race->bestLap = car->lapTime[car->maxLap];
 
-	// Race::Update's lap finish: a car whose best lap count reaches the
-	// race's is finished with reason 1, ranked next, timed from its last
-	// finish-line crossing.
+	// All laps done: finished, ranked next, timed at the finish line.
 	if (race->laps != 0 && car->maxLap == race->laps) {
 		car->finished = true;
 		car->finishReason = 1;
 		car->finishRank = (u8)race->nextRank++;
 		car->raceTime = car->crossTime[race->finishIdx] - race->timerBase;
-		// FinishCar's drift arm (#464): an AI car (driver type 2) home first
-		// with reason 1 starts the Hurry! timer, once -- from its finish, for
-		// the parameters' +0x48 seconds.
+		// In a drift, an AI car home first starts the Hurry! timer for the player, once.
 		if (race->params.drift && car != &race->car && car->finishRank == 1 &&
 				!timerSet(race->hurryStart)) {
 			race->hurryStart = race->timerBase + car->raceTime;
@@ -2052,11 +2048,6 @@ int race_car_count(const Race* race) {
 	return 1 + race->aiCount;
 }
 
-// Who is where, right now. Retail's standings come out of RaceCoordinator
-// sorting the cars on their RacingCar progress; a car that has finished holds
-// the place it finished in, and the rest are ordered on how far round they
-// are -- whole boundaries first, then the fraction of the route between them,
-// which is what breaks the tie between two cars inside the same sector.
 int race_position(const Race* race, int idx) {
 	const RacingCar* me = race_car(race, idx);
 	if (!me)
@@ -2071,9 +2062,8 @@ int race_position(const Race* race, int idx) {
 		const RacingCar* o = race_car(race, k);
 		if (!o)
 			continue;
-		// A car home ahead; one out of the race (retired, knocked out,
-		// disconnected) holds a place from the back (lastAvailableRank), so
-		// it is behind every car still running.
+		// A car that finished is ahead. One that is out of the race (retired, knocked out,
+		// disconnected) has a place from the back, so it is behind every car still running.
 		if (o->finished) { if (o->finishReason == 1) ahead++; continue; }
 		if (o->maxProgress != me->maxProgress) {
 			if (o->maxProgress > me->maxProgress) ahead++;
@@ -2090,14 +2080,10 @@ int race_position(const Race* race, int idx) {
 	return ahead + 1;
 }
 
-// ExtrapolateRaceTime (0x80228394) for a car `laps` laps into a race it has
-// not finished. Retail has two estimates. When the race leader finished
-// clean (reason 1, a real time) it charges the car the leader's time plus
-// what TimeAroundTrackTable -- built from the route's posted speeds -- says
-// the rest of the distance takes. Otherwise it scales the time so far by
-// how much of the race the car has covered.
-// PORT: the port has no TimeAroundTrackTable (TrackRouteManager's posted
-// speeds are not packed), so every car takes the second estimate.
+// Estimates the time of a car that has not finished, and its remaining laps, from its pace
+// so far (ExtrapolateRaceTime, 0x80228394). PORT: when the leader finished clean, retail adds
+// to the leader's time what its TimeAroundTrackTable gives for the rest. The port has no
+// such table, so every car gets the estimate by pace.
 static void extrapolateRaceTime(Race* race, RacingCar* car, int laps) {
 	float frac = car->lapExact / (float)laps;
 	if (frac < 0.01f) // 0x8033AF20
@@ -2130,9 +2116,8 @@ static void extrapolateRaceTime(Race* race, RacingCar* car, int laps) {
 	car->lapExact = (float)laps;
 }
 
-// FinishCar(car, 0, false, 1) (0x80229C88), the part a forced finish runs: the
-// next free rank, and the car's time -- its real one if it is on its last
-// crossing, an estimate otherwise.
+// Finishes a car as race_simulate_finish() does: the next free rank, and its real time if
+// it has done its laps, else an estimate.
 static void forceFinish(Race* race, RacingCar* car) {
 	car->finishReason = 1;
 	car->finishRank = (u8)race->nextRank++;
@@ -2143,9 +2128,8 @@ static void forceFinish(Race* race, RacingCar* car) {
 	car->finished = true;
 }
 
-// GetLastAvailableRank (0x8022B4A4): walking the leadership order from the
-// back, the place of the last car with no finish rank -- the lowest place no
-// car holds -- else GetNextFinishRank.
+// The lowest place no car holds yet, for a car that is out of the race
+// (GetLastAvailableRank, 0x8022B4A4).
 static int lastAvailableRank(Race* race) {
 	const int count = race_car_count(race);
 	for (int r = count; r > 0; r--) {
@@ -2189,7 +2173,7 @@ void race_set_finish_time(Race* race, int idx, s32 raceTime) {
 		return;
 	}
 	car->raceTime = raceTime;
-	// The places the lap finishers hold, dealt again by time.
+	// Sort the lap finishers by time and their places by number, then match them up.
 	const int count = race_car_count(race);
 	RacingCar* fin[1 + RACE_MAX_AI];
 	u8 rank[1 + RACE_MAX_AI];
@@ -2218,9 +2202,8 @@ void race_set_finish_time(Race* race, int idx, s32 raceTime) {
 void race_simulate_finish(Race* race) {
 	if (!race->route || race->laps <= 0)
 		return;
-	// The normal-mode branch. The other, for the lap knockout (game mode 3),
-	// ranks the cars still running from the back; the port's races are mode 1.
-	// Retail walks its leadership-sorted car list; the running order is the
+	// Order the cars still running before any is finished, since that changes the order.
+	// PORT: retail's lap knockout (mode 3) ranks them from the back; that isn't done here.
 	// same thing, read before any of them is finished.
 	int order[1 + RACE_MAX_AI], pos[1 + RACE_MAX_AI], n = 0;
 	const int count = race_car_count(race);
@@ -2240,20 +2223,17 @@ void race_simulate_finish(Race* race) {
 		forceFinish(race, (RacingCar*)race_car(race, order[k]));
 }
 
-// FinishedRaceStatsEntry::Construct (0x80132A2C), the fields the stats
-// screen reads. The lap tables are copied for laps 1..laps, at most 20.
+// Fills one car's stats entry (FinishedRaceStatsEntry::Construct, 0x80132A2C).
 static void statsEntry(const Race* race, int idx, const RaceDriftCar* drift,
 		RaceStatsEntry* e) {
 	const RacingCar* c = race_car(race, idx);
 	memset(e, 0, sizeof(*e));
-	// +0x00 is RacingCar +0x0A, the car's place, which for a car that is
-	// home is the place it finished in.
 	e->position = race_position(race, idx);
 	e->car = idx;
 	e->finishReason = c->finishReason;
 	e->raceTime = c->finishReason == 3 ? 0 : c->raceTime;
 	e->maxLap = c->maxLap;
-	// GetBestLapTime, or the race time for a car with no lap done.
+	// For a car with no lap done, the race time.
 	e->bestLap = c->maxLap < 1 ? c->raceTime : c->bestSplit[race->finishIdx];
 	for (int lap = 1; lap <= race->laps && lap < RACE_MAX_LAPS; lap++) {
 		e->lapTime[lap] = c->lapTime[lap];
@@ -2265,10 +2245,7 @@ static void statsEntry(const Race* race, int idx, const RaceDriftCar* drift,
 	e->perfectShifts = c->perfectShifts;
 	if (!drift)
 		return;
-	// The drift's: GetBestLapScore (0x802287AC), the most of RacingCar
-	// +0x13C's 21; each lap's points + 0.5 (DAT_80329864) truncated, and
-	// their running sum; the accumulator's DRIFT moment when the car has one
-	// (+0x1D4); then the place, GetLeaderBoardPos of the car number.
+	// The drift's figures, and the leaderboard place in place of the finishing one.
 	const RaceDriftCar* d = &drift[idx];
 	float best = 0.0f;
 	for (int lap = 0; lap < RACE_MAX_LAPS; lap++)
@@ -2291,8 +2268,7 @@ int race_finished_stats(const Race* race, const RaceDriftCar* drift, RaceStatsEn
 		int cap) {
 	if (!raceLive(race) || cap <= 0)
 		return 0;
-	// The table is filled off Race +0xBD0, the car list RaceCoordinator
-	// keeps in running order -- by now the finishing order.
+	// The cars in finishing order.
 	int order[1 + RACE_MAX_AI], pos[1 + RACE_MAX_AI], n = 0;
 	const int count = race_car_count(race);
 	for (int i = 0; i < count && n < 1 + RACE_MAX_AI; i++) {
@@ -2309,11 +2285,9 @@ int race_finished_stats(const Race* race, const RaceDriftCar* drift, RaceStatsEn
 	for (int k = 0; k < n; k++)
 		statsEntry(race, order[k], drift, &out[k]);
 
-	// CalculatePositionsForEachLap: for each lap, the cars sorted by their
-	// time at the end of it (SortRacingCarByTime 0x80133530: a car with no
-	// time for the lap behind every car with one, then the lower total
-	// first), the list carried over from lap to lap, the first of each
-	// sort leading that lap.
+	// Places at the end of each lap, by total time; a car with no time for the lap goes
+	// behind those with one. The list carries over from lap to lap, which settles ties
+	// (CalculatePositionsForEachLap, 0x8013327C).
 	int list[1 + RACE_MAX_AI];
 	for (int k = 0; k < n; k++)
 		list[k] = k;
@@ -2339,12 +2313,9 @@ int race_finished_stats(const Race* race, const RaceDriftCar* drift, RaceStatsEn
 	if (!drift)
 		return n;
 
-	// A drift's second pass: laps led start over, and each lap the same list
-	// is sorted on the running score (SortRacingCarByScore 0x801335F4: a car
-	// that scored nothing in the lap behind every car that did, then the
-	// higher total first), its places going to +0x1E8 + lap * 4.
-	// PORT: retail runs this to min(laps, 21) over a ten-lap array, so past
-	// lap 10 it would write over +0x214 on; the port keeps to the ten.
+	// In a drift, again by running score: a car that scored nothing in the lap goes behind
+	// those that did. PORT: retail's array holds ten laps but it writes up to 21, over the
+	// fields after it; the port stops at ten.
 	for (int k = 0; k < n; k++)
 		out[k].lapsLed = 0;
 	for (int lap = 1; lap <= laps; lap++) {
@@ -2367,9 +2338,7 @@ int race_finished_stats(const Race* race, const RaceDriftCar* drift, RaceStatsEn
 		}
 	}
 
-	// cFinishedRaceStats::Construct's table (+0xCD8) in a drift: bList::Sort
-	// with SortResultsByDriftPoints, the higher +0x198[laps] first and ties
-	// in entry order.
+	// The drift's order: highest total first, ties as they were.
 	const int at = race->laps < RACE_MAX_LAPS ? race->laps : RACE_MAX_LAPS - 1;
 	for (int a = 1; a < n; a++)
 		for (int b = a; b > 0 && out[b - 1].driftTotal[at] < out[b].driftTotal[at]; b--) {

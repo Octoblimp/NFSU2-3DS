@@ -2,64 +2,25 @@
 #include <3ds.h>
 #include <stdbool.h>
 
-// UI_QRModeOptions' option rows -- the per-race-type settings list behind the
-// panel that TASKS.md #115 layer 2 left blank.
+// The race options screen (UI_QRModeOptions): the settings object it edits, which rows
+// each race type shows, what they read, and what LEFT/RIGHT does to them.
 //
-// Where the data lives
-// --------------------
-// None of this is authored in the .fng. UI_QRModeOptions.fng carries eleven
-// anonymous OPTION_NAME_n / OPTION_DATA_n / OPTION_BACKING_n / LEFT_ARROW_n /
-// RIGHT_ARROW_n slots and nothing else; which slots are used, what they say and
-// what they do is all code in SPEED2.EXE. The chain, recovered end to end:
+// The .fng only has eleven anonymous row slots (OPTION_NAME_n, OPTION_DATA_n, arrows);
+// everything else is code in SPEED2.EXE: ctor 0x4EF3F0, and 0x4E2C70 "populate rows",
+// which jumps by race type through table 0x4E2D68 (0x4E2D94 for LAN/Online) to a
+// builder that appends the rows in a fixed order. Each row is a small C++ object
+// (vtables at 0x791220 + n*0x48): slot 1 is its LEFT/RIGHT handler and slot 3 its
+// refresh, which writes the label and value. The rows, their order, conditions,
+// strings and limits here are transcribed from those.
 //
-//   "UI_QRModeOptions.fng" string      .rdata 0x78F380
-//   screen registry entry              .data  0x7F858C (stride 28)
-//     -> factory 0x4FA550 -> new(0x164) -> ctor 0x4EF3F0
-//        -> base ctor 0x552780 (installs the OPTION_* widget base names)
-//        -> vtable 0x798014, slot 4 = 0x4E2C70 "populate rows"
-//   0x4E2C70                           per-race-type dispatcher; Quick Race and
-//                                      Split-Screen take the race type from the
-//                                      settings object 0x83AAB4, LAN/Online from
-//                                      0x850088, and jump through table 0x4E2D68
-//                                      (0x4E2D94 for LAN/Online).
-//
-// The eight Quick-Race builders reached through 0x4E2D68 are, in race-type
-// order: 0 Circuit 0x4CCF60, 1 Sprint 0x4CD2D0, 2 Drag 0x4CD530, 3 Drift
-// 0x4CD7A0, 4 URL 0x4B47B0, 5 0x4B47B0, 6 (none), 7 0x4CDB40, 8 Outrun
-// 0x4CDA20, 9 Free Run 0x4B4A10, 0xA Street X 0x4B47B0. Each one appends rows
-// in a fixed order, and each row is a small C++ object whose vtable sits in the
-// run 0x791220 + n*0x48 -- slot 1 is its LEFT/RIGHT handler and slot 3 is its
-// refresh, which is what writes the OPTION_NAME_n / OPTION_DATA_n text. Those
-// refreshes are where every label and value key below comes from; they were
-// each resolved against the shipped LANGUAGES/English.bin.
-//
-// After its own rows every builder falls into the shared tail 0x4B41C0, which
-// appends the three password rows plus (LAN only) points/time. Those rows hide
-// themselves in refresh whenever 0x8500C8 is 0, which it always is outside a
-// hosted online game, so Quick Race never shows them and this port does not
-// build them.
-//
-// Nothing here is invented: the option set, its order, its gates, its strings
-// and its wrap limits are transcriptions of the functions named above.
+// Race types: 0 Circuit, 1 Sprint, 2 Drag, 3 Drift, 4 and 5 URL, 6 unused, 7 (no
+// name known), 8 Outrun, 9 Free Run, 10 Street X.
 
-// The settings object
-// -------------------
-// The engine keeps one instance at 0x83AAB4 (uninitialised .data, i.e. BSS --
-// there are no static bytes for it in the exe). Its accessors are the tight
-// __thiscall stubs at 0x5026F0..0x502A40, and they all decode the same layout:
-// a race type at +0x00 and a 20-byte block per race type at +0x10 + 20*type.
+// The settings object (0x83AAB4 in the exe; accessors 0x5026F0..0x502A40): a race type
+// and a 20-byte block of options for each one, so every mode remembers its own.
 //
-//   block +0x00 byte  min opponents  0x5026F0
-//   block +0x01 byte  opponents      0x502710 get / 0x502960 set
-//   block +0x02 byte  difficulty     0x502730 get / 0x502990 set
-//   block +0x04 byte  traffic level  0x502750 get / 0x5029C0 set
-//   block +0x05 byte  catch up       0x5028F0 get / 0x5029F0 set
-//   block +0x08       race record    0x502910 returns a pointer to it
-//
-// Race type 0xC (the online party playlist) is the one exception: its fields
-// are scattered across +0x100..+0x11C instead, and it owns the object's array
-// of queued races. This port never reaches it, so RaceSettings keeps the
-// regular 13th block and the accessors below take the non-0xC arm only.
+// Retail's race type 0xC, the online party playlist, is laid out differently and is not
+// supported here: its block is an ordinary, unused 13th one.
 typedef struct {
 	u16 trackId;   // record +0x00
 	u16 laps;      // record +0x02
@@ -68,13 +29,14 @@ typedef struct {
 	u8 pad[3];
 } RaceRecord;
 
+// One race type's options.
 typedef struct {
 	u8 minOpponents; // +0x00
 	u8 opponents;    // +0x01
-	u8 difficulty;   // +0x02
+	u8 difficulty;   // +0x02  0 easy, 1 medium, 2 hard
 	u8 unk03;        // +0x03  written 1 by 0x515800, never read by any accessor
-	u8 trafficLevel; // +0x04
-	u8 catchUp;      // +0x05
+	u8 trafficLevel; // +0x04  0 none .. 3 maximum
+	u8 catchUp;      // +0x05  0 or 1
 	u8 unk06;        // +0x06  written 0 by 0x515800, likewise unread
 	u8 pad07;
 	RaceRecord record; // +0x08
@@ -89,11 +51,10 @@ typedef struct {
 	int timeLimitIdx;               // +0x10C, index into 0x7992D4
 } RaceSettings;
 
-// SPEED2.EXE:0x515800 -- the object's initialiser, and the only place the
-// shipped defaults exist (0x83AAB4 is BSS, so they are not bytes in the file).
+// Fills in the shipped defaults (SPEED2.EXE:0x515800).
 void raceset_init(RaceSettings* s);
 
-// The accessors, by their exe addresses. Each takes the non-0xC arm.
+// The current race type's options, with their exe addresses.
 u8 raceset_min_opponents(const RaceSettings* s);  // 0x5026F0
 u8 raceset_opponents(const RaceSettings* s);      // 0x502710
 u8 raceset_difficulty(const RaceSettings* s);     // 0x502730
@@ -102,15 +63,13 @@ u8 raceset_catch_up(const RaceSettings* s);       // 0x5028F0
 RaceRecord* raceset_record(RaceSettings* s);      // 0x502910
 const RaceRecord* raceset_record_const(const RaceSettings* s);
 
-// Frontend context (global 0x850078) -- same values as TRACKDB_CTX_*. Repeated
-// here because the builders and the opponents handler branch on it directly.
+// Frontend context (exe global 0x850078), same values as TRACKDB_CTX_*. Repeated here
+// because the row builders and the opponents handler branch on it.
 #define MODEOPTS_CTX_QUICKRACE 0x2
 #define MODEOPTS_CTX_SPLITSCREEN 0x4
-#define MODEOPTS_CTX_LAN 0x200 // TASKS #321b: the LAN create-game rows
+#define MODEOPTS_CTX_LAN 0x200
 
-// One option row, in the order the builder appended it. `kind` identifies the
-// row class the exe instantiated; the vtable address is in the comment on each
-// enumerator in modeopts.c.
+// Which option a row is.
 typedef enum {
 	MODEOPT_TRACK_DIRECTION = 0,
 	MODEOPT_LAP_KO,
@@ -121,9 +80,8 @@ typedef enum {
 	MODEOPT_CATCH_UP,
 	MODEOPT_POINTS_TO_WIN,
 	MODEOPT_TIME_LIMIT,
-	// The LAN arm (context 0x200, TASKS #321b): every LAN mode's builder
-	// falls into FUN_004b41c0's list, read from the session block at
-	// 0x850080 (ModeOptsLan below) rather than the Quick Race object.
+	// The LAN create-game rows, which edit a ModeOptsLan (below) instead of the
+	// Quick Race object. Numbers are the row class's vtable or constructor.
 	MODEOPT_LAN_PROTECTED,      // vtable 0x791220 "Password protected?"
 	MODEOPT_LAN_PASSWORD,       // 0x791268 "Enter password" (text entry)
 	MODEOPT_LAN_CONFIRM,        // 0x7912B0 "Confirm password" (text entry)
@@ -155,43 +113,33 @@ typedef struct {
 	char text[16];  // literal text, when non-empty (the password's stars)
 } ModeOptValue;
 
-// What the mode-options screen needs to know about the selected track. These
-// are the two record fields the builders gate rows on -- see TrackRec.
+// What the row builders need to know about the selected track (see TrackRec).
 typedef struct {
 	u16 trackId;
 	bool allowsReverse; // record +0x86 == 1
 	bool allowsTraffic; // record +0x80 == 1
-	// 0x5156F0(1, trackId, 1, 0): the career has unlocked the track
-	// (eventdb_track_unlocked). Every builder but the circuit's adds Track
-	// Direction only then.
+		// The career has unlocked the track (eventdb_track_unlocked(), retail
+		// 0x5156F0). Every builder but the circuit's shows Track Direction only then.
 	bool unlocked;
 } ModeOptTrack;
 
-// SPEED2.EXE:0x4E2C70 and the builder it dispatches to. Appends the rows for
-// `s->raceType` in the engine's own order and returns how many were written.
-// `ctx` is the frontend context global 0x850078. `s` is not const because the
-// circuit builder clears a stale Lap KO flag before it lists anything.
+// Appends the rows for `s->raceType` in retail's order and returns how many were written
+// (SPEED2.EXE:0x4E2C70). `ctx` is a MODEOPTS_CTX_*. `s` is not const because building
+// also clears a stale Lap KO flag and trims a too-high opponent count.
 int modeopts_build_rows(RaceSettings* s, int ctx, const ModeOptTrack* trk,
 	ModeOptRow* rows, int maxRows);
 
-// The row refreshes' value half (vtable slot 3 of each row class).
+// The value to show in a row.
 void modeopts_row_value(const RaceSettings* s, ModeOptKind kind, ModeOptValue* out);
 
-// True when the row's own refresh disables itself (SPEED2.EXE:0x4B3DD0's
-// tail): the Laps row, while Lap KO is on. A disabled row still occupies its
-// slot -- the engine plays the widgets' "Disable" script rather than removing
-// the row -- but it no longer takes LEFT/RIGHT.
+// True for a row that is shown but can't be changed: Laps, while Lap KO is on.
 bool modeopts_row_disabled(const RaceSettings* s, ModeOptKind kind);
 
-// The row change handlers (vtable slot 1). `right` selects the RIGHT message
-// (0xB5971BF1) over LEFT (0x9120409E); rows that ignore the distinction toggle
-// either way, exactly as the exe does.
+// LEFT or RIGHT on a row. On/off rows toggle either way; the rest step and wrap.
 void modeopts_adjust(RaceSettings* s, int ctx, ModeOptKind kind, bool right);
 
-// Every English.bin key a row value can resolve to, so a caller can pre-resolve
-// them all while the language table is still open and then format a value
-// without one. The list is exactly the VAL_* set the nine refreshes in
-// modeopts.c use -- nothing extra, nothing invented.
+// Every language string a row value can resolve to, so a caller can look them all up
+// while the language table is still open and format values later without it.
 #define MODEOPTS_VALUE_HASH_COUNT 19
 const u32* modeopts_value_hashes(void);
 
@@ -200,15 +148,13 @@ const u32* modeopts_value_hashes(void);
 int modeopts_value_index(u32 hash);
 
 // ---------------------------------------------------------------------------
-// The LAN create-game rows (TASKS #321b, docs/formats/lan-lobby-pc-re.md s6)
+// The LAN create-game rows (docs/formats/lan-lobby-pc-re.md s6)
 //
-// FUN_004e2c70 reads a LAN game's race type from 0x850088, and every LAN arm
-// ends in the shared tail FUN_004b41c0, which in context 0x200 is the whole
-// list: the three password rows, Outrun's points and time, Track Direction,
-// Laps, Maximum Players, Collision, Car Performance Restrictions and Race
-// Breaker. Ranked (0x791070) and Private Room (0x7911D8) are online's only.
-// The values live in the session block at 0x850080; ModeOptsLan is its LAN
-// half, the one main.c's create flow fills and hands to lanlobby_create().
+// In LAN every race type shows the same list, retail's shared tail FUN_004b41c0:
+// password, Outrun's points and time, Track Direction, Laps, Maximum Players,
+// Collision, Car Performance Restrictions and Race Breaker. ModeOptsLan holds the
+// values (retail keeps them in the session block at 0x850080, addresses below);
+// main.c's create flow fills it and hands it to lanlobby_create().
 typedef struct {
 	u8 mode;            // 0x850088
 	u16 track;          // 0x8500B8
@@ -227,20 +173,19 @@ typedef struct {
 	u8 raceBreaker;     // 0x850099
 } ModeOptsLan;
 
-// The block as the create flow starts it for `mode` on `track`: the rows'
-// own forcings (no direction for Outrun or a track without one, one lap
-// where there is no Laps row, no Race Breaker for Drift / Street X).
+// Resets the block for a new game of `mode` on `track`.
 void modeopts_lan_init(ModeOptsLan* l, u8 mode, u16 track, bool pointToPoint,
 	bool allowsReverse);
-// FUN_004b41c0 in context 0x200: the rows in its order.
+// Appends the rows that apply and returns how many. Options without a row are forced
+// here: no reverse, one lap, no Race Breaker (FUN_004b41c0 in context 0x200).
 int modeopts_lan_build_rows(ModeOptsLan* l, ModeOptRow* rows, int maxRows);
 void modeopts_lan_row_value(const ModeOptsLan* l, ModeOptKind kind, ModeOptValue* out);
-// FUN_004982c0: Enter password only while protected; Confirm only while
-// protected with a password typed.
+// Enter password works only while protected; Confirm only once a password is typed
+// (FUN_004982c0).
 bool modeopts_lan_row_disabled(const ModeOptsLan* l, ModeOptKind kind);
 void modeopts_lan_adjust(ModeOptsLan* l, ModeOptKind kind, bool right);
-// A text-entry row (the two password rows): A opens the keyboard.
+// Whether A opens the keyboard on this row: the two password rows.
 bool modeopts_lan_row_is_text(ModeOptKind kind);
-// Accept's checks (0x4EF620): 0 ok, 1 bad length (0xD29A1A18 with 3 and 12),
-// 2 the two passwords differ (0xFF99D845).
+// Checks the passwords when the player accepts: 0 ok, 1 bad length (message 0xD29A1A18
+// with 3 and 12), 2 the two differ (0xFF99D845). Retail 0x4EF620.
 int modeopts_lan_accept_check(const ModeOptsLan* l);

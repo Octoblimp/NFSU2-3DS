@@ -59,21 +59,21 @@ import stockparts_pack as S
 import track_pack
 
 OUT_NAME = "CARFX.nfsa"
-PURGE_SLOT = 0xA2
+PURGE_SLOT = 0xA2      # the Nitrous Purge car part slot
 H = track_pack.bstring_hash
-# CARFX_NITRO the car's nitrous flame (#317); XECH_FLAG_GIRL_FLARE the flag
-# girl's two hand flares in the race-start scenes (#497, FlagGirlFlareEffect,
-# Speed.elf 0x8004EF84: afxGetEmitters of that group): GlowA, SmokeA, SprksA.
+# Emitter groups found by name rather than through a purge part. CARFX_NITRO is
+# the car's nitrous flame; XECH_FLAG_GIRL_FLARE the flag girl's two hand flares in
+# the race-start scenes (FlagGirlFlareEffect, Speed.elf 0x8004EF84); CARFX_BREAK_*
+# the glass of the breakable items (CarDamage::ApplyDamage's TriggerEffect). The
+# PC data has emitters for only these ten of the fifteen CARFX_BREAK_* (none for
+# the mirrors, the plates and the centre brakelight).
 WORLD_GROUPS = ["CARFX_NITRO", "XECH_FLAG_GIRL_FLARE",
-                # The breakable items' glass (#513): CarDamage::ApplyDamage's
-                # TriggerEffect. The PC data has emitters for these ten of the
-                # fifteen CARFX_BREAK_* (none for the mirrors, the plates and
-                # the centre brakelight).
                 "CARFX_BREAK_HEADLIGHT_LEFT", "CARFX_BREAK_HEADLIGHT_RIGHT",
                 "CARFX_BREAK_BRAKELIGHT_LEFT", "CARFX_BREAK_BRAKELIGHT_RIGHT",
                 "CARFX_BREAK_WINDSHIELD", "CARFX_BREAK_WINDOW_REAR",
                 "CARFX_BREAK_WINDOW_LEFT_FRONT", "CARFX_BREAK_WINDOW_LEFT_REAR",
                 "CARFX_BREAK_WINDOW_RIGHT_FRONT", "CARFX_BREAK_WINDOW_RIGHT_REAR"]
+# The nozzle attributes of a purge part and their flag bits in the packed table.
 FLAG_KEYS = [("HOODLEFT", 1), ("HOODRIGHT", 2), ("WHEELLEFT", 4), ("WHEELRIGHT", 8)]
 
 
@@ -83,6 +83,7 @@ def mat_mul(a, b):
 
 
 def inv4(m):
+    """Inverse of a 4x4 matrix, by Gauss-Jordan elimination."""
     n = 4
     a = [row[:] + [1.0 if i == j else 0.0 for j in range(n)] for i, row in enumerate(m)]
     for c in range(n):
@@ -134,6 +135,7 @@ def shift_colours(rec, hue, sat, lum):
 
 
 def attr_float(v):
+    """A part attribute's u32 read as the float it holds."""
     return struct.unpack("<f", struct.pack("<I", v))[0]
 
 
@@ -178,16 +180,16 @@ def main():
             if g and g not in group_hashes:
                 group_hashes.append(g)
 
-    # The world's car effects (#317): CarRenderInfo's other lists come from
-    # the CARFX_ group names (CarEffectParameters, Speed.elf 0x803712FC);
-    # afxGetEmitters fills list N with every emitter of group N's hash.
-    # Effect 10, CARFX_NITRO, is the nitrous flame TriggerCarTerrainEffects
-    # (0x80221D38) fires at the exhaust tips while the bottle burns (and the
-    # gear-change backfire at level / 3.5).
+    # The groups retail finds by name: afxGetEmitters fills a CarRenderInfo list
+    # with every emitter of the group's hash (CarEffectParameters, Speed.elf
+    # 0x803712FC). TriggerCarTerrainEffects (0x80221D38) fires the nitrous flame,
+    # effect 10, at the exhaust tips while the bottle burns, and for the
+    # gear-change backfire at level / 3.5.
     for name in WORLD_GROUPS:
         if H(name) not in group_hashes:
             group_hashes.append(H(name))
 
+    # Gather each group's emitters, and the templates they use once each.
     tmpl_index, templates = {}, []
     groups = {}
     for gh in group_hashes:
@@ -209,6 +211,7 @@ def main():
             sys.exit("group %08x has %d emitters, the format holds %d"
                      % (gh, len(members), A.GROUP_MAX))
         groups[gh] = members
+        # CARFX_DUMP=1 in the environment prints each emitter's fields.
         if os.environ.get("CARFX_DUMP"):
             for ti, pt, rot, r in members:
                 f = lambda o, n=1: struct.unpack_from("<%df" % n, r, o)
@@ -302,6 +305,7 @@ def main():
     print("%d purge parts (%d tinted away from the first), %d groups"
           % (len(rows), shifted, len(group_order)))
 
+    # Assemble the afx.c pack, then the purge table and the trailer that finds it.
     hdr_size = 4 + 4 + 8 + 20
     tex_off = (hdr_size + 15) & ~15
     tmpl_off = tex_off + len(tex_entries) * 16

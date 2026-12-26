@@ -1,4 +1,5 @@
-// lannet -- lanlobby's LanNet over wireless.c: see lannet.h.
+// Connects the LAN lobby and race (LanNet, LanRaceNet) to wireless.c, and keeps the link
+// alive while a load blocks the main thread. See lannet.h.
 
 #include "lannet.h"
 
@@ -9,13 +10,11 @@
 
 static WirelessLogFn s_log;
 
-// The keepalive (#321b): the frontend pumps the link once a frame, but a
-// screen load blocks the main thread for seconds, past WL_TIMEOUT_MS -- the
-// peers then call this console gone (seen leaving a game room: the lobby's
-// load, "wireless: the host timed out"). While the network is up a thread
-// pumps it whenever the main thread has not for KEEP_GAP_MS. One lock over
-// every wireless call here: the packets go into each peer's wlproto link,
-// which the lobby reads on the main thread later.
+// The keepalive. The main thread pumps the link once a frame, but a screen load can block
+// it for seconds, past WL_TIMEOUT_MS, and the peers would then call this console gone. So
+// while the network is up a thread pumps it whenever the main thread has not for
+// KEEP_GAP_MS. One lock covers every wireless call here, since the packets go into the
+// peers' wlproto links, which the main thread reads.
 #define KEEP_EVERY_MS 40
 #define KEEP_GAP_MS   100
 
@@ -23,8 +22,8 @@ static RecursiveLock s_lock;
 static bool s_lockInit;
 static Thread s_keep;
 static volatile bool s_keepRun;
-static u32 s_lastPump;
-static u32 s_keepPumps;
+static u32 s_lastPump;    // when either thread last pumped, ms
+static u32 s_keepPumps;   // pumps the thread has done since keepStart()
 
 static void lock(void)
 {
@@ -65,8 +64,8 @@ static void keepStart(void)
     s_lastPump = (u32)osGetTime();
     s_keepPumps = 0;
     s_keepRun = true;
-    // Above the main thread (and the audio stream, one above it), as
-    // gpuwatch's: it sleeps all but a pump's few hundred microseconds.
+    // Three steps above the main thread, so also above the audio stream (one above it).
+    // It sleeps for all but a pump's few hundred microseconds.
     s32 prio = 0x30;
     svcGetThreadPriority(&prio, CUR_THREAD_HANDLE);
     prio -= 3;
@@ -92,6 +91,7 @@ static void keepStop(void)
         s_log("lan: keepalive stopped (%lu pumps over loads)", (unsigned long)s_keepPumps);
 }
 
+// The LanNet callbacks: each is the wireless.c call of the same name under the lock.
 static int n_start(void *c)
 {
     (void)c;
@@ -202,8 +202,8 @@ static const LanNet s_net = {
     n_peer_count, n_peer_alive, n_send, n_recv,
 };
 
-// The race's (lanrace.h): by console id. The server's console c is its
-// wireless peer c - 1; a client talks to the server, console 0, alone.
+// The race addresses consoles by id. On the server console c is wireless peer c - 1;
+// a client can only talk to the server, console 0. -1 when there is no such peer.
 static int racePeer(int console)
 {
     if (wireless_is_host())

@@ -11,8 +11,8 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Set;
 
-// Generic headless decompile-by-name recipe, so a session does not have to edit
-// a .java file to ask a new question of either binary. Two env vars drive it:
+// Decompiles functions picked by name or address, headless, so this file need
+// not be edited for each new question. Two env vars drive it:
 //
 //   DECOMPILE_NAMES  semicolon-separated symbol names or 0x-less hex addresses.
 //                    A name is matched exactly first; if nothing matches

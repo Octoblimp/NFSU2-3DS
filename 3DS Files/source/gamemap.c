@@ -1,13 +1,15 @@
+// Model of free roam's world map: marker placement, the filter legend, the view and the
+// GPS cursor. See gamemap.h. Decoded from GameWorldMapScreen and WorldMapWrapper in
+// Speed.elf.
 #include "gamemap.h"
 
 #include <math.h>
 #include <string.h>
 
-// See gamemap.h. The decode is GameWorldMapScreen and WorldMapWrapper in
-// Speed.elf, read through tools/gc_disasm.py.
 
-// SectionInfoTable: {x, y, size} in the 512-unit art, the full map first, then
-// one region per stage. The name hashes beside them are ZOOM_TEXT's.
+// The regions the zoom steps through: {x, y, size} in the 512-unit art, the full map
+// first, then one per stage (retail SectionInfoTable). The hashes are the names
+// ZOOM_TEXT shows.
 static const float kSection[GAMEMAP_SECTIONS][3] = {
 	{   0.0f,   0.0f, 512.0f }, // 0xD00905F2 "Full Map"
 	{ 186.0f, 175.0f, 307.0f }, // 0xC08AF0B3
@@ -18,7 +20,7 @@ static const float kSection[GAMEMAP_SECTIONS][3] = {
 };
 #define GAMEMAP_ART 512.0f
 
-// GetSectionInfoIndexFromStageNum: the last region a stage may zoom to.
+// The last region a career stage may zoom to (retail GetSectionInfoIndexFromStageNum).
 static int sectionMaxForStage(int stage) {
 	static const int k[7] = { 1, 1, 2, 3, 4, 5, 5 };
 	if (stage < 0)
@@ -29,7 +31,7 @@ static int sectionMaxForStage(int stage) {
 }
 
 u8 gamemap_wme_for_zone_type(int zoneType) {
-	// GetTranslatedZoneType.
+	// Indexed by zone type (retail GetTranslatedZoneType).
 	static const u8 k[GAMEMAP_FILTERS] = {
 		GAMEMAP_WME_CIRCUIT, GAMEMAP_WME_DRAG, GAMEMAP_WME_STREET, GAMEMAP_WME_DRIFT,
 		GAMEMAP_WME_SPRINT, GAMEMAP_WME_URL, GAMEMAP_WME_SHOWCASE, GAMEMAP_WME_SUV,
@@ -64,7 +66,7 @@ int gamemap_add(GameMap* m, float worldX, float worldY, int zoneType, bool hasEv
 	const u8 wme = gamemap_wme_for_zone_type(zoneType);
 	if (wme >= GAMEMAP_WME_COUNT || m->elemCount >= GAMEMAP_MAX_ELEMS)
 		return -1;
-	// The ctor's per-type counters start at 1, one widget per zone.
+	// Which of the type's widgets this zone gets, counting from 1.
 	int pool = 1;
 	for (int i = 0; i < m->elemCount; i++)
 		pool += m->elems[i].wme == wme;
@@ -80,6 +82,7 @@ int gamemap_add(GameMap* m, float worldX, float worldY, int zoneType, bool hasEv
 	e->sponsor = sponsor;
 	e->pool = pool;
 	e->zone = zone;
+	// World y runs up, the art's V down.
 	const float span = m->span > 0.0f ? m->span : 1.0f;
 	e->au = (worldX - m->originX) / span;
 	e->av = (m->originY - worldY) / span;
@@ -97,9 +100,9 @@ bool gamemap_row_on(const GameMap* m, int r) {
 	return !m->filter || m->filter[m->rows[r].zoneType] == 1;
 }
 
-// SetupList. One slot per element type, its first zone's: a zone with an
-// event record fills the front of the 16 in order, one without fills the back
-// from slot 15 down. The used slots are then the rows, in slot order.
+// Builds the legend: one row per element type present. Types whose first zone has an
+// event fill the 16 slots from the front, the others from the back, and the used slots
+// become the rows in order (retail SetupList).
 static void setupList(GameMap* m) {
 	GameMapRow slots[GAMEMAP_SLOTS];
 	bool used[GAMEMAP_SLOTS];
@@ -131,15 +134,12 @@ static void setupList(GameMap* m) {
 	}
 }
 
-// BuildTriggerList for the highlighted row's type: CanUseGPS (every trigger
-// element), IsRenderable, IsOnWorldMap and IsType, sorted down the map by
-// screen y and across it by x.
+// Builds the GPS cursor's list: the highlighted row's markers that are on the map and
+// not filtered off, sorted top to bottom, then left to right (retail BuildTriggerList).
 //
-// PORT: IsOnWorldMap and the sort are taken on the whole art rather than the
-// view. Retail's view is one of six fixed regions, rebuilt on each step; the
-// port's moves every frame, so the list keeps every marker of the type and
-// the view follows the cursor instead (gamemap_show_cursor()). At the full
-// map the two are the same list in the same order.
+// PORT: the test and the sort use the whole art, not the view. Retail rebuilds the list
+// for each of its fixed regions; the port's view moves freely, so the list keeps every
+// marker of the type and the view follows the cursor (gamemap_show_cursor()).
 static void buildTriggerList(GameMap* m) {
 	m->cursorCount = 0;
 	if (m->highlight < 0 || m->highlight >= m->rowCount)
@@ -163,9 +163,8 @@ static void buildTriggerList(GameMap* m) {
 
 void gamemap_rebuild_locator(GameMap* m, bool gpsIdle) {
 	buildTriggerList(m);
-	// RebuildGPSLocator starts on the list's first. Zoomed in, the port starts
-	// on the one nearest the view's centre, so a new row does not throw the
-	// view across the city.
+	// Retail starts on the list's first. PORT: zoomed in, start on the one nearest the
+	// view's centre, so a new row does not throw the view across the city.
 	m->cursorAt = 0;
 	if (m->zoom < 1.0f) {
 		float best = 1e9f;
@@ -186,10 +185,8 @@ void gamemap_update_button(GameMap* m, bool gpsIdle) {
 	m->gpsDisabled = gpsIdle && m->cursorCount == 0;
 }
 
-// WorldMapWrapper::Tick's placement. The region's square window over the art
-// is (u - h, v - h) .. (u + h, v + h); a point's offset from the window's
-// centre, in windows, scales onto MAP_IMAGE's rect. The window is the view's,
-// which a region step sets to the region's own.
+// World point to canvas position: its offset from the view's centre, in view widths,
+// scaled onto the map image's rect (retail WorldMapWrapper::Tick).
 static void placeRaw(const GameMap* m, float worldX, float worldY, float* sx, float* sy) {
 	const float u = m->viewU;
 	const float v = m->viewV;
@@ -211,9 +208,8 @@ bool gamemap_place(const GameMap* m, float worldX, float worldY, float* sx, floa
 	return insideMap(m, *sx, *sy);
 }
 
-// The region the view is over, for ZOOM_TEXT: the full map while it shows
-// the whole art; otherwise the smallest region whose window holds the view's
-// centre, or failing that the one centred nearest it.
+// The region to name for the current view: the full map when it shows the whole art,
+// else the smallest region holding the view's centre, else the nearest one.
 static int sectionAtView(const GameMap* m) {
 	if (m->zoom >= 1.0f)
 		return 0;
@@ -247,9 +243,8 @@ void gamemap_tick(GameMap* m, bool gpsIdle) {
 	m->v1 = v + h;
 	if (!m->sectionPinned)
 		m->section = sectionAtView(m);
-	// Every element, the player's included, at 11 on the full map and 15 in a
-	// region; the port's view goes from one to the other over the zoom down to
-	// the largest region (307 of 512).
+	// Retail draws icons at 11 on the full map and 15 in a region. The port's free zoom
+	// blends between the two, down to the largest region.
 	const float big = kSection[1][2] / GAMEMAP_ART;
 	const float t = f >= 1.0f ? 0.0f : f <= big ? 1.0f : (1.0f - f) / (1.0f - big);
 	m->iconSize = 11.0f + 4.0f * t;
@@ -266,9 +261,9 @@ void gamemap_tick(GameMap* m, bool gpsIdle) {
 
 void gamemap_setup(GameMap* m) {
 	setupList(m);
-	// StartFiltering: the first row highlighted, if there is one.
+	// Retail StartFiltering: the first row is highlighted.
 	m->highlight = 0;
-	// StartGPSLocator: the list waits for the first tick's placement.
+	// Retail StartGPSLocator: the cursor list is built on the first tick.
 	m->rebuild = true;
 	m->section = 0;
 	m->sectionPinned = true;
@@ -303,7 +298,7 @@ bool gamemap_toggle_filter(GameMap* m, bool gpsIdle) {
 	return true;
 }
 
-// The view inside the art: its centre at least half a window from each edge.
+// Limits the zoom and keeps the view's window inside the art.
 static void clampView(GameMap* m) {
 	if (m->zoom > 1.0f)
 		m->zoom = 1.0f;

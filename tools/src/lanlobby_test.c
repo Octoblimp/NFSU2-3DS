@@ -1,4 +1,4 @@
-// Host harness for lanlobby.c (TASKS #321b): six consoles in one process
+// Host-side test of lanlobby.c, the LAN lobby: six consoles in one process
 // over a fake star network that delivers every message once and in order
 // (wlproto's job, checked by wlproto_test.c), and the lobby's rules checked
 // scenario by scenario. Prints "faults N"; tools/lanlobby_check.py runs it.
@@ -13,20 +13,21 @@
 #include "lanlobby.h"
 
 #define N LAN_CONSOLES
-#define Q 256
+#define Q 256                   // messages one queue holds; filling it is a fault
 
 typedef struct { uint8_t type, len; uint8_t d[WL_MSG_MAX]; } Msg;
-typedef struct { Msg m[Q]; int head, count; } Queue;
+typedef struct { Msg m[Q]; int head, count; } Queue;   // ring buffer
 
+// One console's radio, standing in for wireless.c.
 typedef struct Fake {
     int           id;            // the harness's console index
     int           up;            // UDS started
     WirelessState st;
     int           hostOf;        // a client's host's index, -1
     int           peer[N - 1];   // a host's peers: console index, -1 none
-    int           alive[N - 1];
-    int           numPeers;
-    uint8_t       app[WIRELESS_APPDATA_MAX];
+    int           alive[N - 1];  // 0 once that peer has gone; its place stays
+    int           numPeers;      // places handed out, gone ones included
+    uint8_t       app[WIRELESS_APPDATA_MAX];   // what a scan shows of a host
     size_t        appN;
     int           maxConsoles;
     int           deaf;          // a client: its host's link timed out
@@ -34,11 +35,11 @@ typedef struct Fake {
 
 static Fake      F[N];
 static Queue     q[N][N];       // q[to][from]
-static LanLobby  L[N];
-static LanNet    net[N];
+static LanLobby  L[N];          // the code under test, one per console
+static LanNet    net[N];        // its callbacks into F[]
 static int       faults;
-static uint32_t  now = 1000;
-static int       verbose;
+static uint32_t  now = 1000;    // fake clock, ms
+static int       verbose;       // -v: print the lobbies' own log lines
 
 #define FAULT(...) do { faults++; printf("  FAULT %s:%d ", __func__, __LINE__); \
                         printf(__VA_ARGS__); printf("\n"); } while (0)
@@ -46,7 +47,7 @@ static int       verbose;
 static void lg(const char *line) { if (verbose) printf("    %s\n", line); }
 
 // ------------------------------------------------------------ the fake
-
+// The LanNet callbacks. Each gets its console's Fake as `c`.
 static int f_start(void *c) { Fake *f = c; f->up = 1; if (f->st == WIRELESS_OFF) f->st = WIRELESS_IDLE; return 1; }
 static void f_stop(void *c) { Fake *f = c; f->up = 0; f->st = WIRELESS_OFF; }
 
@@ -154,6 +155,7 @@ static int f_peerAlive(void *c, int i)
     return f->st == WIRELESS_CONNECTED && i == 0 && !f->deaf;
 }
 
+// The console behind peer i of f (a client's only peer is its host), or -1.
 static int peer_index(Fake *f, int i)
 {
     if (f->st == WIRELESS_HOSTING)
@@ -210,9 +212,10 @@ static int f_recv(void *c, int i, WlMsg *out)
 
 // ------------------------------------------------------------ helpers
 
-static LanEvent evs[N][64];
+static LanEvent evs[N][64];     // events each console raised since clear_events
 static int      nev[N];
 
+// Six consoles, radios off and lobbies fresh.
 static void reset(void)
 {
     int i;
@@ -229,6 +232,7 @@ static void reset(void)
     }
 }
 
+// Runs every lobby for `count` frames of `ms` each, collecting their events.
 static void frames(int count, uint32_t ms)
 {
     int k, i;
@@ -291,6 +295,7 @@ static int mask_of(const LanLobby *l)
     return l->present;
 }
 
+// Console i makes a game; returns its id, or 0 (a fault) if it did not get in.
 static uint8_t create(int i, uint8_t mode, int maxP, const char *pw)
 {
     LanSettings s;
@@ -309,6 +314,7 @@ static uint8_t create(int i, uint8_t mode, int maxP, const char *pw)
     return e->game;
 }
 
+// Console i asks to join `game`: LAN_OK, the refusal, or 99 for no answer.
 static LanResult join(int i, uint8_t game, const char *pw)
 {
     const LanEvent *e;
@@ -322,7 +328,7 @@ static LanResult join(int i, uint8_t game, const char *pw)
     return e ? e->result : (LanResult)99;
 }
 
-// Every console's view of game `id` against the server's.
+// Every client's present mask, names and game list must equal the server's.
 static void lists_agree(void)
 {
     int i, k;
@@ -346,7 +352,8 @@ static void lists_agree(void)
 }
 
 // ------------------------------------------------------------ scenarios
-
+// Mode numbers used below: 0 circuit, 1 sprint, 2 drag, 3 drift, 4 URL,
+// 8 Outrun, 10 Street X.
 static void s_join_six(void)
 {
     int i;
@@ -364,6 +371,7 @@ static void s_join_six(void)
     lists_agree();
 }
 
+// Passwords, a full game, joining twice and joining a game that is not there.
 static void s_password_full(void)
 {
     uint8_t g;
@@ -407,6 +415,8 @@ static void s_password_full(void)
     }
 }
 
+// Ready flags, the five-second countdown, and GO with the same grid, seed and
+// settings on every racer's console.
 static void s_countdown_go(void)
 {
     uint8_t g;
@@ -470,6 +480,7 @@ static void s_countdown_go(void)
     lists_agree();
 }
 
+// Starting drops racers who are not ready, unless too few would be left.
 static void s_unready_dropped(void)
 {
     uint8_t g;
@@ -516,6 +527,7 @@ static void s_unready_dropped(void)
     lists_agree();
 }
 
+// A racer who joins mid-countdown and never readies up is dropped at GO.
 static void s_countdown_unready_join(void)
 {
     uint8_t g;
@@ -547,6 +559,7 @@ static void s_countdown_unready_join(void)
     lists_agree();
 }
 
+// The creator leaving closes the game for all; a racer leaving does not.
 static void s_creator_leaves(void)
 {
     uint8_t g;
@@ -589,6 +602,7 @@ static void s_creator_leaves(void)
     lists_agree();
 }
 
+// Consoles and then the server dropping off the network.
 static void s_console_lost(void)
 {
     uint8_t g;
@@ -635,6 +649,7 @@ static void s_console_lost(void)
             FAULT("console %d not told the server went", i);
 }
 
+// The "Evenly Matched" restriction: only cars of the creator's class.
 static void s_evenly_matched(void)
 {
     LanSettings s;
@@ -674,6 +689,7 @@ static void s_evenly_matched(void)
     }
 }
 
+// The server corrects out-of-range settings to what each mode allows.
 static void s_settings_clamped(void)
 {
     LanSettings s;
@@ -748,6 +764,7 @@ static void s_settings_clamped(void)
               L[0].games[0].set.laps);
 }
 
+// Only the creator kicks, and a console is in one game at a time.
 static void s_kick_and_busy(void)
 {
     uint8_t g, g2;
@@ -777,7 +794,7 @@ static void s_kick_and_busy(void)
     e = saw(2, LAN_EV_REFUSED);
     if (!e || e->result != LAN_BUSY)
         FAULT("made a game while in one");
-    // Every console its own game: six, then the server has no room.
+    // Every console not already in a game makes its own: five games in all.
     g2 = create(0, 1, 6, NULL);
     create(3, 1, 6, NULL);
     create(4, 1, 6, NULL);
@@ -787,6 +804,7 @@ static void s_kick_and_busy(void)
     lists_agree();
 }
 
+// Long and empty names, and strangers' networks kept out of the scan.
 static void s_names(void)
 {
     LanServer s[LAN_SCAN_MAX];
@@ -810,6 +828,7 @@ static void s_names(void)
         FAULT("a stranger's network listed");
 }
 
+// Odd arrivals (a second hello, none at all) and links that time out.
 static void s_link(void)
 {
     uint8_t g, b[LAN_SETTINGS_WIRE + LAN_PASSWORD_MAX];

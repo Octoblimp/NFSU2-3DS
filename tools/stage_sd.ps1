@@ -1,7 +1,7 @@
 <#
 .SYNOPSIS
     Repack and stage every runtime asset the port reads into the nfsu2data
-    folder (TASKS.md #107), or pack a PC mod for it (#320).
+    folder, or pack a PC mod for it.
 
 .DESCRIPTION
     A PowerShell front end for tools\stage.py, which holds the plan (one step

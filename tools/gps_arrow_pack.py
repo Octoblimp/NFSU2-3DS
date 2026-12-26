@@ -82,6 +82,7 @@ def main():
         sys.exit("no MARKER_GPS_AID (0x%08x) in %s" % (ARROW_MODEL, path))
     pv, indices, subsets = scene_pack.read_scene_mesh(data, part)
 
+    # Fold the part's own translation into the vertices.
     tx, ty, tz = part["matrix"][12:15]
     verts = []
     bbmin = [1e30] * 3

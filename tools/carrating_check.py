@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Offline check of the port's car ratings (TASKS.md #116) against shipped data.
+"""Offline check of the port's car ratings against shipped data.
 
 ridephys.c ports RidePhysicsInfo from Speed.elf: BuildCarPhysicsInfo with its
 package builders, MakeAccelerationTable, ComputeAccelMeasure,
@@ -21,11 +21,11 @@ import sys
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BUN = os.path.join(ROOT, "PC Files", "GLOBAL", "GLOBALB.BUN")
 
-CAR_CHUNK = 0x00034600
+CAR_CHUNK = 0x00034600       # the CarTypeInfo records
 PERF_CONTAINER = 0x80034A30
-PERF_TABLE = 0x00034A31
+PERF_TABLE = 0x00034A31      # one per car: a row of 4 floats per upgrade level
 PERF_EXTREMA = 0x00034A32
-REC = 0x890
+REC = 0x890                  # bytes per CarTypeInfo
 NREC = 0x189E0 // REC
 CPI = 0x110          # CarPhysicsInfo inside CarTypeInfo
 COMPLEAT = 0x610     # CompleatCarPhysicsInfo, CTI+0x110 .. CTI+0x720
@@ -48,6 +48,7 @@ def top_chunks(data):
 
 
 def load():
+    """(car records, performance tables, extrema) out of GLOBALB.BUN."""
     data = open(BUN, "rb").read()
     cars = None
     tables = []
@@ -105,7 +106,7 @@ class Table:
 
 STEP = 1.34108   # 0x80332CAC: 3 mph in m/s
 RAD_TO_RPM = 9.5493  # 0x80332CB8
-NACCEL = 0x5C
+NACCEL = 0x5C    # 3 mph steps MakeAccelerationTable has room for
 
 
 def shift_points(cpi):
@@ -197,6 +198,7 @@ def main():
         name = rec[:32].split(b"\0")[0].decode()
         kind = u32(rec, 0x844)
         rows = tables[t]
+        # Only kind 0 (player cars) with upgrade rows has a measure to check.
         if kind != 0 or len(rows) < 2:
             continue
         cpi = build_stock(rec[CPI:CPI + COMPLEAT])

@@ -40,6 +40,7 @@ LINK_OVER = 64 << 20   # retail files this big are hard-linked, not copied
 
 
 def _entries(d):
+    """A folder's entries, keyed by upper-case name; empty if it doesn't exist."""
     try:
         return {e.upper(): e for e in os.listdir(d)}
     except FileNotFoundError:
@@ -60,6 +61,7 @@ def _make_junction(target, link):
 
 
 def _place_retail_file(src, dst):
+    """Hard-link a big retail file into the overlay, or copy it if that fails."""
     if os.path.getsize(src) >= LINK_OVER:
         try:
             os.link(src, dst)
@@ -70,6 +72,7 @@ def _place_retail_file(src, dst):
 
 
 def create(pc_root, mod_dir, overlay, list_path):
+    """Build the overlay tree and write the list of mod files in it (see the top)."""
     if os.path.exists(overlay):
         remove(overlay)
     pc_root = os.path.abspath(pc_root)
@@ -100,6 +103,7 @@ def create(pc_root, mod_dir, overlay, list_path):
     mod_by_key = {tuple(p.upper() for p in parts): (parts, src) for parts, src in mod_files}
 
     def fill(rel_parts, out_dir):
+        # Lay out one real folder: retail's entries first, then the mod's new folders.
         os.makedirs(out_dir, exist_ok=True)
         retail_dir = os.path.join(pc_root, *rel_parts)
         names = _entries(retail_dir)
@@ -168,6 +172,7 @@ def remove(overlay):
 
 
 def collect(staged, stock, out, source):
+    """Copy the packed files that differ from the stock ones, and write MODPACK.TXT."""
     os.makedirs(out, exist_ok=True)
     kept, same = [], 0
     for dirpath, dirs, files in os.walk(staged):

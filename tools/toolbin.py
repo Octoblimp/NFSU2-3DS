@@ -45,6 +45,7 @@ def _usable(d):
 
 
 def bin_dirs():
+    """The bin folders that exist here, in search order."""
     dirs = []
     if getattr(sys, "frozen", False):
         app = os.path.dirname(os.path.abspath(sys.executable))
@@ -81,6 +82,7 @@ def ffmpeg_problem():
 
 
 def have(name):
+    """True if find() can locate the program."""
     return find(name) != name or shutil.which(name) is not None
 
 
@@ -134,6 +136,7 @@ def tex3ds_problem():
 
 
 def _pacman():
+    """devkitPro's pacman (Linux / macOS), or None."""
     for p in (shutil.which("dkp-pacman"), "/opt/devkitpro/pacman/bin/pacman"):
         if p and os.path.isfile(p):
             return p
@@ -141,6 +144,7 @@ def _pacman():
 
 
 def can_install_tex3ds():
+    """True where install_tex3ds() has a way to install it."""
     return os.name == "nt" or _pacman() is not None
 
 

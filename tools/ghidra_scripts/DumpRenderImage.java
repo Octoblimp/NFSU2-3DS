@@ -6,6 +6,9 @@ import ghidra.program.model.listing.Function;
 import ghidra.program.model.mem.Memory;
 import java.io.PrintWriter;
 
+// One-off: dumps the raw bytes around 80149198 in the GameCube Speed.elf beside the
+// instructions Ghidra has there, to see where its disassembly stops. Writes to
+// $DECOMPILE_OUT (default dump_out.txt).
 public class DumpRenderImage extends GhidraScript {
     @Override
     public void run() throws Exception {
@@ -17,7 +20,7 @@ public class DumpRenderImage extends GhidraScript {
         Function f = currentProgram.getFunctionManager().getFunctionContaining(start);
         out.println("Function: " + (f == null ? "NOT FOUND" : (f.getName() + " body " + f.getBody())));
 
-        // Raw bytes around 801491a0, +/- 0x40
+        // Raw bytes, from 0x10 before the address to 0x80 after it
         Address dumpStart = start.subtract(0x10);
         Address dumpEnd = start.add(0x80);
         Memory mem = currentProgram.getMemory();

@@ -1,5 +1,5 @@
-"""Host-side EAGL anim evaluator for the NIS banks (chunk 0x00E34010), checked against the
-SpeedPS.elf decompiles (tools/re/nis notes in TASKS #343):
+"""Host-side EAGL anim evaluator for the NIS banks (chunk 0x00E34010), written from the
+SpeedPS.elf decompiles. Also used by tools/world_anim.py. Channel types:
 
   0x00 RawPoseChannel   raw per-frame quat/translation (eval_rawpose; L4RB's drag trams)
   0x02 RawLinearChannel raw per-frame floats (eval_rawlinear)
@@ -11,13 +11,18 @@ SpeedPS.elf decompiles (tools/re/nis notes in TASKS #343):
                         +0x12 bones x {u16 min x,y,z; u16 range x,y,z}, then the blocks
   DeltaCompressedData: +0 u16 n, +2 u8 bits (4/8/16), +4 n x {f32 base, scale, initial},
                         then per-frame deltas: v += q*scale + base
-Output: an SQT pose, 0x30 bytes (12 floats) per bone; the quaternion at +0x10.
+  0x14 DeltaF3 / 0x15 DeltaF1   see eval_deltaf
+Output: an SQT pose, 0x30 bytes (12 floats) per bone; the quaternion at +0x10, the
+translation at +0x20.
+
+Usage: python tools/re/nis/nisanim.py <bundle> [name filter] [frame step]
 """
 import struct, sys, os, math
 sys.path.insert(0, os.path.dirname(__file__))
 from niself import chunks
 from nisbank import load, u32, cstr
 
+# Quantisation steps of the packed quaternions and deltas.
 F40 = 2.0 / 32767.0   # DAT_80345f40 6.1037e-05
 F44 = 2.0 / 65535.0   # DAT_80345f44 3.0518e-05
 F58 = 1.0 / 127.0
@@ -29,7 +34,8 @@ def f32(d, o): return struct.unpack_from("<f", d, o)[0]
 
 
 def dcd_values(d, p, frame):
-    """DecompressValues: the n values after `frame` deltas."""
+    """DecompressValues: the n values after `frame` deltas, then where the deltas
+    start, n, their bit width and the base/scale/initial table."""
     n = u16(d, p)
     bits = d[p + 2]
     tab = [struct.unpack_from("<3f", d, p + 4 + 12 * i) for i in range(n)]
@@ -41,6 +47,7 @@ def dcd_values(d, p, frame):
 
 
 def deltas(d, s, f, n, bits):
+    """Frame f's n raw deltas, 4, 8 or 16 bits each."""
     if bits == 8:
         return list(d[s + f * n: s + f * n + n])
     if bits == 16:
@@ -56,11 +63,14 @@ def deltas(d, s, f, n, bits):
 
 
 def step(d, s, f, n, bits, tab, v, frac):
+    """`v` advanced by `frac` of frame f's deltas."""
     q = deltas(d, s, f, n, bits)
     return [v[i] + (q[i] * tab[i][1] + tab[i][0]) * frac for i in range(n)]
 
 
 def eval_deltachan(d, m, t, out, stride):
+    """DeltaLerpChan (stride 1) and DeltaQuatChan (stride 4) at time t. Values past
+    the whole frame add a fraction of the next frame's delta."""
     frames = u16(d, m + 8)
     p = u32(d, m + 4)
     fr = int(t) if t >= 0 else 0
@@ -79,6 +89,8 @@ def quat_from(x, y, sign_src):
 
 
 def eval_deltaq(d, m, t, pose):
+    """DeltaQ (0x11): bone rotations as packed quaternions, in blocks of one absolute
+    key followed by deltas, plus bones that never move."""
     frames = u16(d, m + 4)
     nb = d[m + 6]
     nconst = d[m + 7]
@@ -89,6 +101,7 @@ def eval_deltaq(d, m, t, pose):
     tabo = m + 0x12
     blocks = tabo + nb * 12
     bsize = (nb * ((bs - 1) * 3 + 6) + 1) & ~1
+    # The key at or before t (as key_and_frac).
     ti = int(t)
     if times == 0:
         key = 0 if t < 0 else min(ti, frames - 1)
@@ -102,6 +115,7 @@ def eval_deltaq(d, m, t, pose):
                 k += 1
             key = k + 1
 
+    # An absolute key: x, y, z in 6 bytes, with w's sign in x's low bit.
     def decode_abs(o):
         x0, y0, z0 = struct.unpack_from("<3H", d, o)
         x = (x0 >> 1) * F40 - 1.0
@@ -109,6 +123,7 @@ def eval_deltaq(d, m, t, pose):
         z = z0 * F44 - 1.0
         return [x, y, z], x0 & 1
 
+    # Rebuild w from the unit length and its sign.
     def fin(q3, sgn):
         l2 = q3[0] ** 2 + q3[1] ** 2 + q3[2] ** 2
         if l2 <= 1.0:
@@ -119,6 +134,7 @@ def eval_deltaq(d, m, t, pose):
         l = math.sqrt(l2)
         return [q3[0] / l, q3[1] / l, q3[2] / l, 0.0]
 
+    # Add one 3-byte delta to q3; returns the new w sign bit.
     def add_delta(q3, bone, o, sgn_scale=1.0):
         mn = struct.unpack_from("<6H", d, tabo + bone * 12)
         b0, b1, b2 = d[o], d[o + 1], d[o + 2]
@@ -127,6 +143,7 @@ def eval_deltaq(d, m, t, pose):
         q3[2] += mn[5] * F44 * F5C * b2 + (mn[2] * F44 - 1.0)
         return b0 & 1
 
+    # Every bone's quaternion at key k: its block's absolute key plus the deltas.
     def key_quats(k):
         blk = k >> bb
         inb = k & (bs - 1)
@@ -228,6 +245,7 @@ def eval_deltaf(d, m, t, pose, dim):
     blocks = m + 0x14 + n * tw
     bsize = (n * 2 * dim + (bs - 1) * n * dim + 1) & ~1
 
+    # Every output at key k: its block's absolute values plus the deltas.
     def keyvals(k):
         bo = blocks + (k >> bb) * bsize
         v = []
@@ -250,6 +268,7 @@ def eval_deltaf(d, m, t, pose, dim):
         for i in range(n):
             ix = u16(d, outidx + 2 * i)
             pose[ix:ix + dim] = cur[i]
+    # Constant outputs, stored after the last (possibly partial) block.
     if nconst:
         rem = frames & (bs - 1)
         o = blocks + bsize * (frames >> bb)
@@ -264,6 +283,7 @@ def eval_deltaf(d, m, t, pose, dim):
 
 
 def const_bone_idx(d, m):
+    """Offset of a DeltaQ's constant-bone index bytes, just past its key blocks."""
     bs = 1 << d[m + 0x10]
     nb = d[m + 6]
     frames = u16(d, m + 4)
@@ -354,6 +374,8 @@ def eval_rawlinear(d, m, t, pose):
 
 
 def eval_map(d, m, t, pose, depth=0):
+    """Evaluate the anim map at `m` at frame time t into `pose`, by its type. A
+    compound runs its children last to first."""
     ty = u16(d, m)
     if ty == 0xF:
         n = u16(d, m + 8)
@@ -378,6 +400,7 @@ def eval_map(d, m, t, pose, depth=0):
 
 
 def describe(d, m, ind="  "):
+    """Print an anim map's structure."""
     ty = u16(d, m)
     if ty == 0xF:
         print("%scompound fps %d children %d frames %d" % (ind, d[m + 2], u16(d, m + 8), u16(d, m + 0xA)))
@@ -403,6 +426,7 @@ def describe(d, m, ind="  "):
 
 
 def banks(path):
+    """anim name -> (bank data, map offset) for every anim in a bundle."""
     b = open(path, "rb").read()
     out = []
     chunks(b, 0, len(b), 0, out)

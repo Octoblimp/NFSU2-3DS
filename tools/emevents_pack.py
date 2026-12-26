@@ -58,6 +58,7 @@ NODE = 0x30
 EVENT = 0x20
 VERSION = 1
 
+# Trigger names, to turn the packed hashes back into text for -v.
 NAMES = ["INTERSECTION", "LAMPPOST", "PILLAR", "TRAFFIC_LIGHT", "FREEWAY_SIGN", "TREE",
          "TUNNEL_ENTRY"]
 
@@ -107,6 +108,8 @@ def read_packs(stream_path, sections):
 
 
 def parse_pack(blob, base, kids, name):
+    """One event pack as a dict, or None if the game would never query it. Exits on
+    data that breaks the layout in the module docstring."""
     ho, hs = payload(blob, base, HEADER_TAG, kids)
     if hs < 0x20:
         raise SystemExit("%s: event pack header is %d bytes" % (name, hs))
@@ -127,6 +130,7 @@ def parse_pack(blob, base, kids, name):
         idx = struct.unpack_from("<10h", n, 0x1c)
         k = abs(cnt)
         if k > 10:
+            # A leaf (count <= 0) indexes triggers, an inner node other nodes.
             raise SystemExit("%s: node %d lists %d" % (name, i, k))
         lim = count if cnt <= 0 else nodes
         if any(not 0 <= j < lim for j in idx[:k]):
@@ -146,6 +150,7 @@ def parse_pack(blob, base, kids, name):
 
 
 def pack(packs):
+    """The WORLD.NFSE bytes (layout in the module docstring)."""
     nodes = sum(len(p["tree"]) for p in packs)
     events = sum(len(p["events"]) for p in packs)
     po = 0x20

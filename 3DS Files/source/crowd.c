@@ -1,4 +1,5 @@
-// The race-end crowd NIS's people, TASKS.md #354. See crowd.h.
+// The crowd in the race-end cutscenes: loads a .crowd file, poses and skins the people on
+// the CPU, and draws them with their ground shadows and flares. See crowd.h.
 #include "crowd.h"
 #include "linarena.h"
 #include "model3d.h"
@@ -10,20 +11,20 @@
 #include <stdlib.h>
 #include <string.h>
 
-// A skinned vertex: pos[3], normal[3]. The uv never changes, so it is one
-// stream per model (model3d_set_streams()) -- 24 bytes an entity's vertex, not
-// model3d's interleaved 32: EndingNis01's 28 people fit the world's linear
-// memory that way (the 32-byte pools wanted ~464 KB of the 418 KB free).
+// A skinned vertex: pos[3], normal[3]. The uv never changes, so it is one shared stream
+// per model (model3d_set_streams()). That is 24 bytes per entity vertex rather than
+// model3d's interleaved 32, which would not fit EndingNis01's 28 people in linear memory.
 #define CROWD_VSIZE 24
 #define CROWD_VFLOATS 6
 #define MODEL_VSIZE 32   // model3d's vertex: pos[3], normal[3], uv[2]
 
+// One bone's local transform in one key: rotation quaternion (x, y, z, w), translation.
 typedef struct { float q[4], t[3]; } CrowdKey;
 
 typedef struct {
-	int parent;
+	int parent;          // index of an earlier bone, negative for the root
 	float ib[4][3];      // the inverse bind, affine part (column 3 is 0,0,0,1)
-	CrowdKey bind;
+	CrowdKey bind;       // local bind pose, used when no animation drives the bone
 } CrowdBone;
 
 typedef struct {
@@ -38,6 +39,7 @@ typedef struct {
 	const CrowdKey* key; // nKeys x nBones, into the file buffer
 } CrowdAnim;
 
+// One vertex's skinning: up to three bones and their weights (b[3] is unused).
 typedef struct {
 	uint8_t b[4];
 	float w[3];
@@ -55,38 +57,38 @@ typedef struct {
 
 typedef struct {
 	uint32_t hash;
-	int model, skel, anim;
-	uint32_t flags;
-	float m[4][3];
-	float speed, delay;
+	int model, skel, anim;   // indices into the file's lists, -1 none
+	uint32_t flags;      // 0x20 loop, 0x40 use loopStart / loopEnd
+	float m[4][3];       // placement in the scene: rows are axes, row 3 the origin
+	float speed, delay;  // playback rate; seconds before the animation starts
 	uint32_t loopStart, loopEnd;   // SetLoopRange's anim frames (flags & 0x40)
 	void* verts;        // linearAlloc, nVerts x CROWD_VSIZE
 	float posedT;        // the scene time `verts` holds, -1 none
-	// The ground follow (#483). Retail's per-step follow runs for an entity
-	// that names its own skeleton (entity +0x70, CAnimCtrl +0x34 bit 0); Init
-	// grounds every one once.
+	// The ground follow. Retail follows every step only for an entity that names its
+	// own skeleton (entity +0x70, CAnimCtrl +0x34 bit 0); Init grounds each one once.
 	bool follow;
 	bool grounded;       // entity +0x1C: groundZ holds an answer
 	bool newPose;        // skinned since the last ground step
 	float groundZ;       // entity +0x2C, the smoothed elevation
 	float bone1[3];      // bone 1's position in entity space at posedT
-	int flareMap;        // entity +0x28: its FlagGirlFlareMap row, -1 none (#497)
-	// The ground shadow (#497, crowd_shadow_quads()).
+	int flareMap;        // entity +0x28: its FlagGirlFlareMap row, -1 none
+	// The ground shadow (crowd_shadow_quads()).
 	int shadowRow;       // entity +0x30: its BoneMap row, -1 none
 	float shadowBone[2][3];   // the row's two bones in entity space at posedT
 	bool shadowNow;      // drawn by the last crowd_draw(): shadowW holds them
 	float shadowW[2][3];      // ... in world space
 	bool shadowProbed[4];
-	float shadowXY[4][2], shadowZ[4];   // the last corner probes (PORT, below)
+	float shadowXY[4][2], shadowZ[4];   // the last corner probes (SHADOW_REPROBE)
 } CrowdEnt;
 
+// The movement track of one car in the scene, 15 keys a second.
 typedef struct {
 	int nKeys;
 	const CrowdKey* key;
 } CrowdCar;
 
 struct Crowd {
-	uint8_t* file;
+	uint8_t* file;       // the whole file; keys, skin weights and scene point into it
 	uint32_t fileSize;
 	int nModel, nSkel, nAnim, nEnt, nCar;
 	CrowdModel* model;
@@ -94,20 +96,21 @@ struct Crowd {
 	CrowdAnim* anim;
 	CrowdEnt* ent;
 	CrowdCar car[4];
-	const void* scene;
+	const void* scene;   // the bundle's scene chunk, for nis_load_mem()
 	uint32_t sceneBytes;
-	float t;             // crowd_update()'s
+	float t;             // scene time in seconds, set by crowd_update()
 	int inView;          // the last crowd_draw()'s
 	bool haveShadow;     // CHARACTERSHADOW (version 3)
 	C3D_Tex shadowTex;
 	Tex3DS_SubTexture shadowSub;
 };
 
-// BoneMap (Speed.elf 0x80353C8C, SPEED2.EXE 0x7EA1E0): per row the bones
-// RenderEffects lays the shadow between, then the two flares' (#497). Init
-// (0x8004FB0C) gives an animated entity row 0 on a 35-bone skeleton, row 1 on
-// a 24-bone one, else none.
+// Per row, the two bones the ground shadow is laid between, then the two flares' bones.
+// Row 0 is for the 35-bone skeleton, row 1 for the 24-bone one; an entity with no
+// animation or another skeleton has no row (retail BoneMap, Speed.elf 0x80353C8C,
+// SPEED2.EXE 0x7EA1E0; chosen by Init, 0x8004FB0C).
 static const int kBoneMap[2][4] = { { 5, 9, 0x12, 0x1C }, { 5, 8, 0x0F, 0x15 } };
+// The shadow quad's reach past the bones, to either side, and above the ground, in metres.
 #define SHADOW_ALONG  0.25f   // DAT_8031966C (PC 0.5 x 0.5)
 #define SHADOW_ACROSS 0.35f   // DAT_80319670 (PC 0.7 x 0.5)
 #define SHADOW_LIFT   0.05f   // DAT_80319674
@@ -115,10 +118,10 @@ static const int kBoneMap[2][4] = { { 5, 9, 0x12, 0x1C }, { 5, 8, 0x0F, 0x15 } }
 // retail asks GetElevation for all four every frame.
 #define SHADOW_REPROBE 0.1f
 
-// FlagGirlFlareMap (Speed.elf 0x80353BBC, #497): per flare-carrying flag
-// girl model, the two flares as bind-pose model-space points -- the lit end,
-// then a point down the stick, so end minus that is the flare's axis -- the
-// first on BoneMap row 0's +8 bone, the second on its +0xC bone.
+// For each flag girl model that carries flares, the two flares as bind-pose model-space
+// points: the lit end, then a point down the stick, so end minus that is the flare's axis.
+// The first follows FLARE_BONE_A, the second FLARE_BONE_B (retail FlagGirlFlareMap,
+// Speed.elf 0x80353BBC).
 #define FLARE_SKEL_BONES 0x23   // Init gives a map row only to this skeleton
 #define FLARE_BONE_A     0x12   // BoneMap (0x80353C8C) row 0: 5, 9, 0x12, 0x1C
 #define FLARE_BONE_B     0x1C
@@ -136,6 +139,7 @@ static const struct {
 		{ -0.61865f, -0.08303f, 1.03653f }, { -0.5235f, 0.07247f, 1.09304f } } },
 };
 
+// The game's name hash (retail bStringHash).
 static uint32_t bStringHash(const char* s) {
 	uint32_t h = 0xFFFFFFFFu;
 	while (*s)
@@ -143,6 +147,8 @@ static uint32_t bStringHash(const char* s) {
 	return h;
 }
 
+// Bounds-checked reader over the file buffer. A read past the end sets `bad` and yields
+// NULL / 0, so the loader can test it once per section.
 typedef struct {
 	const uint8_t* p;
 	const uint8_t* end;
@@ -171,6 +177,7 @@ static float rdF(Rd* r) {
 	memcpy(&f, &u, 4);
 	return f;
 }
+// Skips to the next multiple of 4 from `base`.
 static void rdAlign(Rd* r, const uint8_t* base) {
 	uint32_t o = (uint32_t)(r->p - base);
 	uint32_t pad = ((o + 3) & ~3u) - o;
@@ -178,11 +185,9 @@ static void rdAlign(Rd* r, const uint8_t* base) {
 }
 
 // Linear memory for the crowd: the ordinary heap first, then the world's arena
-// (linarena.h). The opponents' cars take ~3 MB each of the heap the world
-// leaves, so after a race it may hold under 100 KB (2026-11-05: 87 KB, the
-// EndingNis02 pools ~400 KB); the arena keeps megabytes spare. The blocks are
-// untagged, so compaction leaves them where they are; endNisStop() frees them
-// before worldExit() drops the arena.
+// (linarena.h). After a race the opponents' cars may leave under 100 KB of heap, while the
+// arena keeps megabytes spare. The blocks are untagged, so compaction leaves them where
+// they are; endNisStop() frees them before worldExit() drops the arena.
 static void* crowdLinear(size_t bytes) {
 	void* p = linearAlloc(bytes);
 	if (p || !arena_active())
@@ -194,6 +199,7 @@ static void* crowdLinear(size_t bytes) {
 	arena_route(side);
 	return p;
 }
+// The same fallback for building a model.
 static Model3D* crowdModel(const void* nfsc, uint32_t nb) {
 	Model3D* m = model3d_from_memory(nfsc, nb);
 	if (m || !arena_active())
@@ -206,6 +212,7 @@ static Model3D* crowdModel(const void* nfsc, uint32_t nb) {
 	return m;
 }
 
+// printf-style wrapper over the caller's optional log callback.
 static void logf_(void (*log)(const char*), const char* fmt, ...) {
 	if (!log)
 		return;
@@ -277,7 +284,7 @@ Crowd* crowd_load(const char* path, void (*log)(const char*)) {
 	Rd r = { c->file, c->file + size, false };
 	const char* why = "malformed";
 	const uint8_t* base = c->file;
-	// Version 2 (#422) adds each entity's loop start; a v1 file loops from 0.
+	// Version 2 added each entity's loop start; a v1 file loops from 0.
 	const uint32_t ver = memcmp(rdTake(&r, 4), "CRWD", 4) == 0 ? rdU32(&r) : 0;
 	if (ver < 1 || ver > 3) {
 		crowd_free(c);
@@ -457,9 +464,9 @@ Crowd* crowd_load(const char* path, void (*log)(const char*)) {
 		if (!c->haveShadow)
 			logf_(log, "crowd: %s CHARACTERSHADOW did not upload -- no ground shadows", path);
 	}
-	// Init (Speed.elf 0x8004FB0C): an animated entity on the 35-bone skeleton
-	// whose model is one of FlagGirlFlareMap's gets that row (#497); every
-	// animated one gets its BoneMap row for the shadow.
+	// Match entities to their shadow and flare table rows, as retail's Init does
+	// (Speed.elf 0x8004FB0C). Only animated ones qualify, and flares also need the
+	// 35-bone skeleton and one of kFlareMap's models.
 	for (int i = 0; i < c->nEnt; i++) {
 		CrowdEnt* e = &c->ent[i];
 		e->flareMap = -1;
@@ -497,6 +504,7 @@ static void qmat(const float q[4], float m[3][3]) {
 	m[2][0] = 2 * (x * z + y * w);     m[2][1] = 2 * (y * z - x * w);     m[2][2] = 1 - 2 * (x * x + y * y);
 }
 
+// Blends two keys: nlerp along the shorter arc for the rotation, lerp for the translation.
 static void lerpKey(const CrowdKey* k0, const CrowdKey* k1, float a, CrowdKey* out) {
 	float s = (k0->q[0] * k1->q[0] + k0->q[1] * k1->q[1] + k0->q[2] * k1->q[2] + k0->q[3] * k1->q[3]) < 0
 		? -1.0f : 1.0f;
@@ -519,9 +527,9 @@ static void mulAff(const float a[4][3], const float b[4][3], float out[4][3]) {
 			out[r][k] = a[r][0] * b[0][k] + a[r][1] * b[1][k] + a[r][2] * b[2][k] + (r == 3 ? b[3][k] : 0.0f);
 }
 
-// CAnimCtrl's pose at scene time `t`: each bone's global matrix `g` and its
-// skinning matrix `S` (inverse bind x global); bone 1's position goes to
-// e->bone1 for the ground follow.
+// Poses e's skeleton at scene time `t`: each bone's global matrix goes to `g` and its
+// skinning matrix (inverse bind x global) to `S`. Also records the bone positions the
+// ground follow and the shadow need (retail CAnimCtrl).
 static void poseSkel(const Crowd* c, CrowdEnt* e, float t, float g[64][4][3], float S[64][4][3]) {
 	const CrowdSkel* s = &c->skel[e->skel];
 	const CrowdAnim* a = e->anim >= 0 ? &c->anim[e->anim] : NULL;
@@ -531,12 +539,10 @@ static void poseSkel(const Crowd* c, CrowdEnt* e, float t, float g[64][4][3], fl
 	if (a && a->nKeys > 0) {
 		float f = (t > e->delay ? t - e->delay : 0.0f) * 30.0f * e->speed * 0.5f;
 		const int last = a->nKeys - 1;
-		// AdvanceAnimTime (Speed.elf 0x80054840): the range is [0, length], or
-		// with flags & 0x40 SetLoopRange's [start, end] (anim frames, two to a
-		// key). The anim runs from 0 to the end once; past it, flags & 0x20
-		// loops back into the range, else it holds the end. #422: the walkers
-		// of EndingNis02..04 walk in once and then idle (loop 419..539 etc.),
-		// not walk in again from frame 0.
+		// The range is [0, length], or with flags & 0x40 [loopStart, loopEnd] (anim
+		// frames, two to a key). The anim runs from 0 to the end once; past it, flags &
+		// 0x20 loops back into the range, else it holds the end. So people who walk in
+		// do it once and then idle (retail AdvanceAnimTime, Speed.elf 0x80054840).
 		float lo = 0.0f, hi = (float)last;
 		if (e->flags & 0x40) {
 			lo = (float)e->loopStart * e->speed * 0.5f;
@@ -576,19 +582,20 @@ static void poseSkel(const Crowd* c, CrowdEnt* e, float t, float g[64][4][3], fl
 		else
 			memcpy(g[b], L, sizeof L);
 		mulAff((const float (*)[3])s->bone[b].ib, (const float (*)[3])g[b], S[b]);
-		// FindWorldBonePosition(1): where bone 1 is, for the ground follow.
+		// Where bone 1 is, for the ground follow (retail FindWorldBonePosition(1)).
 		if (b == (s->nBones > 1 ? 1 : 0)) {
 			e->bone1[0] = g[b][3][0];
 			e->bone1[1] = g[b][3][1];
 			e->bone1[2] = g[b][3][2];
 		}
-		// ... and the shadow's two (RenderEffects).
+		// ... and the shadow's two.
 		for (int j = 0; j < 2; j++)
 			if (e->shadowRow >= 0 && b == kBoneMap[e->shadowRow][j])
 				memcpy(e->shadowBone[j], g[b][3], sizeof e->shadowBone[j]);
 	}
 }
 
+// Skins e's vertices for scene time `t` into its own pool and flushes it for the GPU.
 static void skinEntity(const Crowd* c, CrowdEnt* e, float t) {
 	const CrowdModel* m = &c->model[e->model];
 	if (e->skel < 0)
@@ -604,9 +611,8 @@ static void skinEntity(const Crowd* c, CrowdEnt* e, float t) {
 		invScale[b] = l2 > 1e-12f ? 1.0f / sqrtf(l2) : 0.0f;
 	}
 
-	// Two in three of the crowd's vertices follow one bone (2026-11-05: 2291 of
-	// 3384 in EndingNis02); those take the bone's matrix as it is. The rest
-	// blend the matrices first and transform once.
+	// About two in three vertices follow a single bone; those use its matrix as it is.
+	// The rest blend the matrices first and transform once.
 	const float* src = m->bind;
 	float* dst = (float*)e->verts;
 	for (int v = 0; v < m->nVerts; v++, src += CROWD_VFLOATS, dst += CROWD_VFLOATS) {
@@ -654,6 +660,7 @@ static void skinEntity(const Crowd* c, CrowdEnt* e, float t) {
 	GSPGPU_FlushDataCache(e->verts, (u32)m->nVerts * CROWD_VSIZE);
 }
 
+// Answers the ground height under a world point; set by crowd_ground_source().
 static bool (*g_groundFn)(const float p[3], float* outZ);
 
 void crowd_ground_source(bool (*fn)(const float p[3], float* outZ)) {
@@ -663,8 +670,8 @@ void crowd_ground_source(bool (*fn)(const float p[3], float* outZ)) {
 #define CROWD_GROUND_LIFT   0.05f   // DAT_80319644 / DAT_80319658
 #define CROWD_GROUND_SMOOTH 0.5f    // DAT_80319654
 
-// UpdateTimeStep's follow: GetElevation under bone 1 (W the entity's world
-// matrix), smoothed, and the entity's origin stood 0.05 m over it.
+// Stands the entity 0.05 m above the ground under its bone 1, smoothed over time. W is the
+// entity's world matrix, whose height is overwritten (retail UpdateTimeStep's follow).
 static void groundEntity(CrowdEnt* e, float W[4][3]) {
 	if (!g_groundFn || (e->grounded && !e->follow))
 		return;
@@ -714,10 +721,8 @@ static bool sphereInView(const C3D_Mtx* vp, const float p[3], float r) {
 	return true;
 }
 
-// Only who the camera sees is skinned (retail poses every CAnimCtrl; the
-// pose of one out of view is never seen, and on the 3DS the skinning is the
-// crowd's whole CPU cost: 17 people 5.5 ms a frame on Azahar, 2026-11-05).
-// One back in view is posed for now before it draws.
+// PORT: only people in view are skinned, where retail poses every one. Skinning is nearly
+// all of the crowd's CPU cost, and someone coming back into view is posed before drawing.
 void crowd_draw(Crowd* c, const C3D_Mtx* vp, const float scene[4][3]) {
 	if (!c)
 		return;

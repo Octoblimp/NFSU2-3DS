@@ -1,3 +1,10 @@
+// The streamed world: keeps the city sections around the car loaded, draws them,
+// and answers the physics' questions about the ground and the walls. See world.h
+// for the interface.
+//
+// In file order: constants and types, the memory budget, the archive and texture
+// bank, the loader thread, committing and dropping sections, the visibility lists
+// and streaming order, world_update(), drawing, and collision.
 #include "world.h"
 #include "lz4dec.h"
 
@@ -22,50 +29,37 @@
 
 #define WORLD_MAGIC     0x5753464e   // 'NFSW' little-endian
 #define WORLD_VERSION   2
-#define WORLD_HDR       0x40
+#define WORLD_HDR       0x40   // header and per-section record sizes, in bytes
 #define WORLD_REC       0x60
 #define WORLD_NAME_LEN  16
 #define WORLD_INDEX     "WORLD.NFSX"
 
-// The shared texture bank, written alongside the sections by
-// tools/track_pack.py (its TextureBank docstring has the layout and the
-// reasoning). L4RA's sections reference 1562 distinct textures 20286 times
-// between them, so pixels live here once instead of a dozen times over, and
-// residency is refcounted: a road texture is uploaded when the first resident
-// section wants it and freed when the last one drops. The card no longer
-// carries WORLD.NFSB itself: WORLD.NFSZ holds a copy of its header and
-// records, read as they are below, and every chain.
+// The shared texture bank (layout in tools/track_pack.py's TextureBank
+// docstring). Sections share most of their textures, so pixels live here once
+// and are refcounted: a road texture is uploaded when the first resident section
+// wants it and freed when the last one drops. The header, records and chains are
+// read out of WORLD.NFSZ, which holds a copy; WORLD.NFSB itself is not on the card.
 #define BANK_MAGIC      0x4253464e   // 'NFSB' little-endian
-// Versions 2 and 3 are both read, and the range matters more than it looks:
-//   2: the record's u16 at +0x0a carries each texture's TPK render state. A
-//      version-1 bank has none, so every neon barrier and hanging light in it
-//      would draw opaque -- which is why 1 is still refused.
+// Versions 2 and 3 are both read:
+//   2: the record's u16 at +0x0a carries each texture's TPK render state.
+//      Version 1 has none, so neon and hanging lights would draw opaque.
 //   3: the u16 at +0x14 carries maxLevel and `length` covers the whole mip
-//      chain rather than level 0 alone.
-// A v2 bank is read correctly by the v3 code path without a special case: its
-// +0x14 is a reserved field the v2 packer zero-filled, maxLevel therefore
-// reads 0, and chainBytes(l0, 0) is exactly l0. Checked rather than assumed --
-// over 400 records of the shipped v2 bank, every byte of +0x14..0x1f is zero.
-// So an older bank keeps working at its own resolution instead of drawing the
-// whole city untextured grey, which is what requiring the exact version would
-// have done to a half-migrated SD card.
+//      chain rather than level 0 alone. Version 2 left it zero, which reads as
+//      "no chain", so it needs no special case.
 #define BANK_VERSION_MIN 2
 #define BANK_VERSION     3
 #define BANK_HDR        0x40
 #define BANK_REC        0x20
-// The texture-animation table after the records (tools/track_pack.py, #326);
-// its byte length is the header's +0x20, 0 in a bank packed before it.
+// The most bytes the texture-animation table after the records may take; its
+// length is the header's +0x20, 0 in a bank packed without one.
 #define BANK_ANIM_MAX_BYTES 4096
 #define BANK_MAX_TEX    8192
 
-// The track's sections and bank in one compressed file (#270 P2+P3+P7),
-// written by tools/world_archive.py -- its docstring has the layout and the
-// measurements behind it. Required since 2026-10-26 (the user's call, #270):
-// it has to be there and built from this WORLD.NFSX, or the world does not
-// open, and the loose section files and WORLD.NFSB are not read at all. It is
-// opened once, a section's pieces and the textures it is the first to use sit
-// together in it, and LZ4 has it at 43% of the loose bytes, which is what the
-// SD card's few MB/s were spending the page-in on.
+// The track's sections and bank in one compressed file, written by
+// tools/world_archive.py, whose docstring has the layout. Required: it has to be
+// there and built from this WORLD.NFSX, or the world does not open. A section's
+// pieces and the textures it is the first to use sit together in it, so a load
+// is mostly one forward read.
 #define WORLD_ARCHIVE   "WORLD.NFSZ"
 #define ARC_MAGIC       0x5a53464e   // 'NFSZ' little-endian
 #define ARC_VERSION     1
@@ -87,165 +81,83 @@
 // the SD card every other frame.
 #define LOAD_RADIUS  260.0f
 #define DROP_RADIUS  420.0f
-// 520 was set to match the old fog curve's saturation point and cost most of a
-// frame for nothing. Measured on the career spawn (C33): 23 sections resident,
-// 702 batches and 126k triangles between them, ~17 of them surviving frustum
-// culling -- about 500 draw calls and 90k triangles submitted per frame, with
-// C3D_FrameBegin blocking 14 ms waiting on the GPU behind a 9 ms submit. That
-// is GPU-bound, and the cheapest triangles to stop drawing are the ones the fog
-// has already turned into flat horizon colour.
-//
-// At the old density the fog was 90% opaque by 420 m and 97% by 520 m, so the
-// outer 120 m of the radius contributed almost no visible pixels while costing
-// area proportional to r^2. Pulling the edge in to 400 m and moving the fog's
-// saturation point in with it (WORLD_FOG_DENSITY, main.c) keeps the *look* --
-// sections still reach the edge already the colour of the horizon, which is the
-// whole point of having fog -- while cutting drawn area to (400/520)^2 = 59% of
-// what it was. DROP_RADIUS now also sits outside DRAW_RADIUS rather than inside
-// it, which it should always have: a section between 420 and 520 m used to be
-// dropped by the pager and then asked for by the drawer on the same frame.
+// Beyond this a section is not drawn: by here the fog (WORLD_FOG_DENSITY,
+// main.c) has already turned it the colour of the horizon, so move the two
+// together. Must stay inside DROP_RADIUS, or the pager drops sections the drawer
+// still wants.
 #define DRAW_RADIUS  400.0f
 
-// Which level of detail a prop is drawn at (TASKS.md #173, #247). The retail
-// scenery records name the same model at three levels -- A, B and Z -- and
-// tools/track_pack.py bakes a section's A and B models side by side. Which one
-// an instance draws is retail's own choice, made per instance every frame from
-// how large it is on screen (Speed.elf DrawAScenery 0x80208fa4, in model3d.c's
-// instancePick): world_set_lod_view() hands it the camera, and a section
-// packed since #247 carries the instance table it needs. Z is the reflection
-// views' level, which a player view never draws.
-//
-// This replaces LOD_SWITCH, the port's own rule: one switch per *section*, at
-// 40 m from its nearest corner, with the far side preferring Z. Neither build
-// measures to a section: each instance is sized on its own, so a large one far
-// off can keep its A while a small one close by has dropped to its B, and one
-// small enough on screen is not drawn at all. A pack from before #247 has no
-// table to make that choice
-// from, so every street tile draws its A models and only the pinned far
-// scenery its B -- re-pack the world (tools/pack_world.py) for the real rule.
+// Which level of detail a prop is drawn at is retail's own choice, made per
+// instance every frame from its size on screen (Speed.elf DrawAScenery
+// 0x80208fa4; model3d.c's instancePick), with the camera from
+// world_set_lod_view(). tools/track_pack.py bakes each section's A and B models
+// side by side; Z is the reflection views' level. A pack without the instance
+// table draws A for street tiles and B for the far scenery.
 
-// Resident budget. A section costs its vertex pool + index pool + swizzled
-// textures, which is what the index's `bytes` field measures, and all of it is
-// linear (GPU-visible) memory.
-//
-// This used to be a third of whatever the linear heap turned out to be, with
-// the other two thirds left "to the frontend texture packs, the car, and the
-// video decoder". That reservation was already obsolete when it was written:
-// worldEnter() calls frontCacheRelease() and drops the showroom model before
-// it ever gets here, and the video decoder is finished with by the time the
-// frontend is reachable at all. So the divisor was reserving two thirds of
-// GPU-visible memory for things that are, by construction, not resident while
-// driving -- and the world is the only thing on screen.
-//
-// It is now measured instead: whatever the linear heap has free at the moment
-// the world opens, minus a reserve for what still has to be allocated after
-// this point. That reserve is named rather than guessed:
-//   * the in-game overlays -- UI_pause.fng, UI_InGame_WorldMap.fng and
-//     UI_SMS_Mailbox.fng -- each load a frontend texture pack while the world
-//     stays resident, and the pause screen is the only way out of the world,
-//     so it failing to allocate is not an acceptable outcome. Their art comes
-//     from InGameCommon.bun (1.6 MB of DXT on disk) and texpack.c expands it
-//     to power-of-two-padded RGBA8, so the worst case if one screen wanted all
-//     of it at once is around 13 MB;
-//   * SKYDOME.nfsc and SHADOW.nfsc, loaded a few lines after world_open() in
-//     worldEnter(), come to 0.3 MB;
-//   * and the balance is slack against fragmentation, which matters here in a
-//     way it does not for a static allocation: the pager frees and re-allocates
-//     multi-hundred-KB section blobs continuously for the whole drive, so a
-//     budget that filled the heap exactly would eventually fail an allocation
-//     it nominally had room for.
-// WORLD_MAX_RESIDENT is the second brake on top of it, and at whole-world
-// scale it is the one that actually bites: L4RA's street
-// tiles average a third of a megabyte, so twenty of them plus the pinned far
-// scenery and the bank still sit at a third of the budget. Twelve was tuned
-// against an 18-section corner; at 344 sections it left the ring around the car
-// one slot short and the pager swapped a section in and out every frame.
 // Sharpening bias applied to every mipmapped bank texture, in mip levels.
-// Negative sharpens. See bankAcquire() for why it is not zero.
+// Negative sharpens.
 #define BANK_LOD_BIAS         (-0.5f)
 static float s_bankLodBias = BANK_LOD_BIAS;
 static int   s_forceTexBase = -1;   // world_force_tex_base()
 // Whether the bank uploads its mip chains and lets the GPU choose between
-// levels. On, as retail has it: TextureInfoPlatInfo::SetImage (Speed.elf
-// 0x801EA488) gives every texture with a chain GXInitTexObjLOD(LIN_MIP_LIN,
-// LINEAR, min 0, max levels-1, bias 0, no edge LOD, ANISO_1) -- plain
-// trilinear. A texture flagged at +0x55 loses its last level (max - 1).
+// levels. On, plain trilinear, as retail has it (TextureInfoPlatInfo::SetImage,
+// Speed.elf 0x801EA488). Turning it off costs a third to a half of the GPU's
+// frame: a minified texture with no smaller level misses the texture cache on
+// nearly every pixel.
 //
-// It was off from #229 to #252, because of what the choice does to a road.
-// The PICA200 picks its level off the LARGER of the two UV derivatives and has
-// no anisotropic filtering to correct it with. A street is drawn at a grazing
-// angle essentially always, so the derivative running away from the camera is
-// routinely eight times the one across the lane -- three whole mip levels --
-// and the across-the-road detail, still near 1:1 on screen, is minified just
-// as hard. The result was not softness but a road with no asphalt and no lane
-// markings: a flat beige smear a few metres past the bumper.
-//
-// Turning the chains off for everything to fix that cost half the card's GPU
-// time. #252's parked sweep: in M33 the frame is 33.4 ms of GPU at base level
-// and 13.9 with the chains (frame 39.8 -> 20.5 ms); in F31 18.9 -> 11.9. A
-// minified texture with no smaller level misses the texture cache on nearly
-// every pixel, and the bank is in FCRAM. The dense views are mostly distant
-// facades, which is exactly what the chain is for.
-//
-// So the smear is kept off where it happened and nowhere else: a ground
-// texture -- see BankTexture.ground -- samples its base level only, and
-// everything else takes the chain. PORT: retail mips the road too; on the
-// GameCube's 640x448 a road texel is minified half as hard as on the 3DS's
-// 400x240, which is the smear's whole margin.
+// PORT: ground textures (BankTexture.ground) sample their base level only. The
+// PICA200 picks its level off the larger of the two UV derivatives and has no
+// anisotropic filtering, so a road seen at a grazing angle would lose its asphalt
+// and lane markings a few metres past the bumper.
 static bool  s_bankMips = true;
-// DbgGpuSweep's "groundmips" step: the ground takes the chain as well, so the
-// card can say what keeping the road sharp costs. world_set_ground_mips().
+// Diagnostic: lets the ground take the chain as well (world_set_ground_mips()).
 static bool  s_groundMips = false;
-// How the uploaded chains are sampled, under DbgGpuSweep (TASKS.md #252):
-// world_set_tex_mode(). Read only when s_bankMips is on, since without it there
-// is no chain to choose from.
+// Which levels of the uploaded chains may be sampled (world_set_tex_mode()). Read
+// only when s_bankMips is on, since without it there is no chain to choose from.
 static WorldTexMode s_texMode = WORLD_TEX_CHAIN;
-// g_TextureFiltering (#326, world_set_tex_filter): bilinear, or point.
+// The game's texture filtering option: bilinear, or point.
 static GPU_TEXTURE_FILTER_PARAM s_texFilter = GPU_LINEAR;
-// Whether a section's vertices and indices are read straight into the GPU
-// pools by the loader thread (#226) instead of being copied there on the main
-// one. On: it is the larger half of what took a section commit from 25.5 ms
-// to a 1.7 ms worst frame. It did tear the world's geometry when it first
-// went in, but that was the table buffer being built without its header (see
-// LOADER_JOB_HDR) rather than anything about reading from the worker, and it
-// has run clean since. DbgSplitLoad=0 turns it off.
+// Whether a section's vertices and indices are read straight into the GPU pools
+// by the loader thread instead of being copied there on the main one, which would
+// show as a long frame at every section load. DbgSplitLoad=0 turns it off.
 static bool  s_splitLoad = true;
 // world_set_draw_debug(); all off unless a Dbg* config key says otherwise.
 static bool s_dbgNoFarScenery = false;
 static bool s_dbgNearLod = false;
-// Turns the sub-section cull (#68) off, so what a frame costs with it and
-// without it can be read off two runs of the same route rather than two
-// builds. The cells are still built and the table still costs its memory --
-// this is the draw-side test, which is the part that is supposed to be free.
+// Turns the sub-section cull off, to compare a frame with and without it on the
+// same build. The cull cells are still built; only the draw-side test is skipped.
 static bool s_dbgNoCull = false;
-// world_section_serial()'s counter, and what world_draw() draws the props with.
+// The last number given to a section load (world_section_serial()).
 static u32 s_sectionSerial = 0;
+// What world_draw() calls to draw the loose props (world_set_prop_draw()).
 static WorldPropDraw s_propDraw = NULL;
 static void* s_propDrawUd = NULL;
-// world_instance_lod()'s: the instance states world_draw() last worked out,
-// and how many more instances it may look for this frame. A look is a walk of
-// the section's instance table, and a section paging in brings dozens of
+// For world_instance_lod(): the frame whose instance states world_draw() last
+// worked out, and how many more instances it may look for this frame. A look
+// walks the section's instance table, and a section paging in brings dozens of
 // marked props at once.
 #define WORLD_INST_LOOKS  32
 static u32 s_drawLodFrame = 0;
 static int s_instLooks = 0;
 
+// Linear memory left out of the world's budget. The budget is whatever the
+// linear heap has free when the world opens, less the two reserves below.
+//
+// First, what is allocated later while the world stays resident: the pause, map
+// and SMS screens' texture packs (up to about 13 MB, and the pause screen is the
+// only way out of the world, so it must not fail), and slack for fragmentation.
 #define WORLD_LINEAR_RESERVE  (16u * 1024 * 1024)
-// And what worldEnter() loads after world_open() and keeps while driving: the
-// player's car and sim, the HUD, engage, sky and shadow; in a race the
-// opponents' cars instead of the free-roam markers. Measured, not reasoned
-// (2026-10-25, Azahar, career save, the `world: mem` lines): 4.4 MB in free
-// roam, about the same in a race. The reserve above was written believing
-// these were gone before the world opened; they are not, and topology's 7 MB
-// tree came out of it too until world_open() sized the budget after it. With
-// the world's memory in an arena of its own (linarena.h) a short reserve is
-// no longer a fragmented heap but a pause menu that does not open.
+// Second, what worldEnter() loads after world_open() and keeps while driving: the
+// car and sim, the HUD, engage, sky and shadow, and the opponents' cars or the
+// free-roam markers. Measured at about 4.4 MB. Too small a reserve shows up as a
+// pause menu that does not open.
 #define WORLD_IN_WORLD_RESERVE ( 5u * 1024 * 1024)
-// Only reached if linearSpaceFree() answers something that cannot be right
-// (it is a pool walk, not a syscall, so in practice it does not). The old
-// third-of-the-heap rule is kept for exactly that case.
+// The fallback when the measured budget comes out too small to trust: a third of
+// the linear heap, or 16 MB.
 #define WORLD_BUDGET_DIVISOR 3
 #define WORLD_BUDGET_FALLBACK (16u * 1024 * 1024)
+// The radius pager's cap on street sections, and the number the texture level is
+// sized for. The far scenery is not counted.
 #define WORLD_MAX_RESIDENT 20
 
 // How much closer an incoming section has to be than the resident it would
@@ -255,12 +167,12 @@ static int s_instLooks = 0;
 // each swap is an SD read plus a texture upload for no visible change.
 #define EVICT_MARGIN 1.44f
 
-// The streaming order (TASKS.md #270 P1): retail's TrackStreamer, decoded in
+// The streaming order, which is retail's TrackStreamer, decoded in
 // docs/retail_trackstreamer.md. With L4RA.BUN's visible lists loaded, what is
-// wanted is the list of the drivable section the car is in plus the list of
-// the one it will be in 1.5 s from now (GetPredictedZone 0x802059D4), loaded
-// in GetLoadingPriority's order (0x80206E74). The constants with an address
-// are read out of Speed.elf.
+// wanted is the list of the drivable section the car is in plus the list of the
+// one it will be in 1.5 s from now (GetPredictedZone 0x802059D4), loaded in
+// GetLoadingPriority's order (0x80206E74). The addresses are where Speed.elf
+// keeps each constant.
 #define STREAM_PREDICT_S     1.5f      // 0x80338594, look-ahead
 #define STREAM_PREDICT_CAP   100.0f    // 0x80338598, and never further than this
 #define STREAM_PREDICT_TOP   178.811f  // 0x80338590, faster than this: none
@@ -272,13 +184,11 @@ static int s_instLooks = 0;
 #define STREAM_PRIO_DISCOUNT 0.67f     // 0x80338668
 #define STREAM_PRIO_BUCKET   75.0f     // 0x8033866C
 #define STREAM_PRIO_CAP      999.0f    // 0x80338648, GetDistanceOutside's cap
-// PORT, not retail: what the port reads beyond retail's lists. The GameCube
-// streams CMPR textures; the PICA has no DXT, so the bank holds RGBA8/RGB8, 4-8x
-// the bytes, off an SD card. A 250 km/h crossing into the next drivable section
-// wants 8.7 MB (median) to 31 MB (worst) that the current list does not hold
-// (#270 item 1). So the lists of the drivable sections touching the car's, and
-// of the one STREAM_AHEAD_S ahead, are read as well -- into memory nothing
-// wanted needs, and only up to STREAM_KEEP_PCT of the budget.
+// PORT: read-ahead beyond retail's lists, because the SD card is slow and a fast
+// crossing into the next drivable section can want tens of MB it does not have
+// yet. The lists of the drivable sections touching the car's, and of the one
+// STREAM_AHEAD_S ahead, are read as well, into memory nothing wanted needs, and
+// only up to STREAM_KEEP_PCT of the budget.
 #define STREAM_AHEAD_S       3.0f
 #define STREAM_AHEAD_CAP     250.0f
 #define STREAM_NEIGHBOUR_GAP 4.0f      // m between two outlines that still touch
@@ -292,11 +202,9 @@ static int s_instLooks = 0;
 // down somewhere outside every outline -- and that section's lists say nothing
 // about where it is. The radius pager stands in until it is inside one again.
 #define STREAM_STALE_M       100.0f
-// A load that failed for a reason other than its file -- memory, above all,
-// which a race's opponent cars and HUD take out of the heap the budget was
-// sized from -- is tried again this many frames later rather than written off.
-// Half a second; a read error gets STREAM_RETRIES goes before it counts as a
-// bad file, a memory error any number (#270).
+// A load that failed for a reason other than its file, above all memory, is tried
+// again this many frames later rather than written off. A read error gets
+// STREAM_RETRIES goes before it counts as a bad file, a memory error any number.
 #define STREAM_RETRY_FRAMES  30
 #define STREAM_RETRIES       3
 
@@ -307,17 +215,13 @@ enum {
 	STREAM_WANTED,     // on a list that matters now and inside DRAW_RADIUS: never evicted
 };
 
-// Sections the index marks as far scenery -- the skyline plate and the
-// distant-LOD shells. They are meant to be visible from anywhere in the world,
-// which is exactly why paging them like a city tile does not work: their boxes
-// cover most of Bayview, so the car is always inside one and they never drop.
-// Pinning them instead is both more correct and cheaper than the alternative:
-// L4RA's nine of them come to 3 MB between them, against street tiles that
-// average a third of a megabyte each and want every one of the 12 slots.
+// WorldSection.flags. SECTION_FAR marks far scenery: the skyline plate and the
+// distant-LOD shells, meant to be visible from anywhere. Their boxes cover most of
+// the city, so they are pinned rather than paged; the nine of them come to 3 MB.
 #define SECTION_FAR 1u
-// The world animations' models (track_pack.py SECTION_ANIM, TASKS.md #239):
-// pinned like far scenery (SECTION_FAR is set too), but never drawn as a
-// section -- worldanim.c draws each model through its entity's matrix.
+// The world animations' models (track_pack.py SECTION_ANIM): pinned like far
+// scenery (SECTION_FAR is set too), but never drawn as a section. worldanim.c
+// draws each model through its entity's matrix.
 #define SECTION_ANIM 2u
 
 // Who owns a block of the world arena (arena_tag(), linarena.h), so that its
@@ -327,6 +231,7 @@ enum {
 #define TAG_TEXTURE 0x20000000u
 #define TAG_KIND    0xF0000000u
 
+// One texture of the bank: its record, where its pixels are, and its upload.
 typedef struct {
 	u32     hash;
 	u16     w, h, fmt;
@@ -337,13 +242,10 @@ typedef struct {
 	int     refs;      // resident sections currently using this texture
 	bool    valid;     // `tex` is initialised and uploaded
 	bool    failed;    // upload was tried and did not work; do not retry
-	// A ground surface: the bank record's material is real alpha (usage 2)
-	// with an opaque blend, the wet-road mask class model3d.c draws without
-	// its alpha (#191). The textures L4RA's ROAD parts use are 98.8% this
-	// class by triangle count, and away from the roads it is ground art too:
-	// courts, concrete, sidewalks, parking, water, boardwalk. Two walls
-	// (ARC_FACTORYBRICK_01, ARC_WALLMARINA_A) are the only exceptions, 693 of
-	// its 157k triangles. Sampled at its base level only; see s_bankMips.
+	// A ground surface: real alpha (usage 2) with an opaque blend, the class
+	// model3d.c draws without its alpha. L4RA's roads are nearly all this, as are
+	// its courts, sidewalks, parking, water and boardwalk. Sampled at its base
+	// level only; see s_bankMips.
 	bool    ground;
 	bool    pending;   // `tex` is allocated and the worker is reading into it
 	                   // -- see bankBeginUpload(). Not valid, not drawable,
@@ -365,12 +267,9 @@ typedef struct {
 	u32 praw[4];   // decoded bytes
 } ArcSection;
 
-// Bytes one mip chain occupies: level 0 plus `maxLevel` levels below it, each
-// a quarter of the one above. Written as a loop rather than citro3d's closed
-// form because this validates a file against what the GPU will be told to
-// allocate, and the two have to agree exactly -- a chain that is one level
-// long on disk and two levels long in the texture object is a GPU read past
-// the end of the allocation, not a visual glitch.
+// Bytes one mip chain occupies: level 0 plus `maxLevel` levels below it, each a
+// quarter of the one above. It has to agree exactly with what citro3d allocates:
+// a file one level short of the texture object is a GPU read past the end.
 static u32 chainBytes(u32 level0, u32 maxLevel) {
 	u32 total = level0, sz = level0;
 	for (u32 i = 0; i < maxLevel; i++) {
@@ -380,12 +279,10 @@ static u32 chainBytes(u32 level0, u32 maxLevel) {
 	return total;
 }
 
-// A bank record's format (tools/track_pack.py, tools/etc1_tex.py): 0 RGB565
-// and 1 RGBA4444 are 16 bits a texel; 4 ETC1 (4 bits) and 5 ETC1A4 (8 bits)
-// are the PICA's block formats, which the world bank is packed in since
-// TASKS.md #427. Each ETC level is still exactly a quarter of the one above
-// down to the 8x8 floor (32 / 64 bytes), so chainBytes() holds for them too,
-// and citro3d sizes their levels the same way (fmtSize in bits).
+// A bank record's pixel format (tools/track_pack.py, tools/etc1_tex.py).
+// RGB565 and RGBA4444 are 16 bits a texel, ETC1 4 and ETC1A4 8.
+// Each ETC level is still a quarter of the one above down to the 8x8 floor, so
+// chainBytes() holds for them too.
 #define BANK_FMT_RGB565 0
 #define BANK_FMT_RGBA4  1
 #define BANK_FMT_ETC1   4
@@ -413,48 +310,29 @@ static GPU_TEXCOLOR bankGpuFmt(u16 fmt) {
 
 // ---------------------------------------------------------------- loader
 //
-// Paging used to do its reads on the main thread, inside world_update(), which
-// meant one frame in every section swap took as long as the read: measured in
-// Azahar over a career drive, 33-400 ms for the .nfsc and another 7-170 ms for
-// the section's share of the texture bank, worst case 837 ms in a single frame
-// on C4 (#176). The stutter the user reported was exactly that.
+// Sections are read on a thread of their own, because the time goes on waiting for
+// the SD card and the main thread cannot stall on that. The main thread does every
+// allocation (libctru's linear allocator is not thread-safe) and everything the
+// GPU can see; the worker fills what it was given: vertices and indices straight
+// into the GPU pools, texture pixels straight into the textures. It also builds
+// the in-flight model's cull cells and physics grid, which only it holds then.
 //
-// What the measurement also showed is that none of it is work. Parsing the
-// blob, copying it onto the linear heap, and C3D_TexInit/Upload/Flush for
-// every texture together come to under 10 ms even on the largest section --
-// the read time is the thread sitting blocked in FSFILE_Read. So none of it
-// needs to be split into slices or budgeted per frame. It needs to happen on a
-// thread that is allowed to block, which is what this is.
-//
-// The split is: the main thread does every allocation and everything the GPU
-// can see, and the worker fills what it allocated. Vertices and indices go
-// straight into the GPU pools (#226) and texture pixels straight into the
-// textures (#230) -- in both cases into memory the main thread reserved and
-// nothing has been told about yet, so the handover is the done event and
-// nothing more. The one piece of real work the worker does is the in-flight
-// model's cull cells and physics grid, which are plain CPU over memory only
-// it holds at that point.
-// Nothing is shared except the request block, handed over by the two events,
-// and the worker holds its own FILE* for the bank so the two threads never
-// touch one stdio stream.
+// Nothing is shared except the request block, handed over by the two events, and
+// the worker has its own FILE* so the two threads never touch one stdio stream.
 #define LOADER_MAX_TEX  256    // C4, the heaviest section in L4RA, wants 121
 
-// How many of a section's texture slots are bound per frame. This was four
-// while a bind was a linearAlloc plus a quarter-megabyte memcpy; since #230 it
-// is a C3D_TexFlush and a refcount, so the budget is no longer paying for the
-// expensive thing and the cost of a small one is real: C4's 121 textures at
-// four a frame left the section undrawable for half a second of driving.
-// Sixteen finishes it in eight frames. The load line reports `bind` and the
-// worst main-thread frame, so if this is ever too many it says so.
+// How many of a section's texture slots are bound per frame. A bind is a cache
+// flush and a refcount, so this can be generous: too few, and a section with a
+// hundred textures stays undrawable for a noticeable stretch of driving.
 #define BIND_PER_FRAME  16
-// The three steps a section is loaded in. The split between HDR and GEO is
-// what keeps the main thread out of the section's bulk: HDR reads enough to
-// describe the file, the main thread allocates from that, and GEO reads the
-// vertices and indices straight into what it allocated (TASKS.md #226).
+// The three steps a section is loaded in. HDR reads enough to describe the file,
+// the main thread allocates from that, GEO reads the vertices and indices straight
+// into what it allocated, and TEX reads the textures.
 #define LOADER_JOB_HDR  0
 #define LOADER_JOB_GEO  1
 #define LOADER_JOB_TEX  2
 
+// One texture for the worker to read.
 typedef struct {
 	u32   hash;
 	u32   offset;  // where the levels that are kept start in WORLD.NFSB
@@ -467,6 +345,7 @@ typedef struct {
 	u32   arcOff, arcBytes, raw, skip;
 } TexFetch;
 
+// The loader thread, and the one section load it can have in flight.
 typedef struct {
 	Thread     thread;
 	LightEvent wake;      // main -> worker: a request is in the block below
@@ -518,21 +397,19 @@ typedef struct {
 	int         bindIdx;     // next slot to bind, across the frames it takes
 	bool        binding;     // a section is part-bound and owes more frames
 
-	// Cleared once the world has topology: the physics grid indexes the drawn
-	// triangles for collision scans that no longer happen, and building it was
-	// 15.4 ms of a 57.9 ms section commit on hardware (#236).
+	// Whether to build the physics grid over the drawn triangles. Off once the
+	// world has topology, which answers the collision queries instead.
 	bool   physGrid;
 
-	// Where a load's wall time goes (#270): each job's time on the worker and
-	// the bytes it read, by LOADER_JOB_*. The texture job's figure leaves out
+	// Where a load's wall time goes, for the log: each job's time on the worker
+	// and the bytes it read, by LOADER_JOB_*. The texture job's figure leaves out
 	// the cull cells and grid, which it reports on its own.
 	u64    jobTicks[3];
 	u32    jobBytes[3];
 	int    texReads;
 
-	// The archive (#270 P2+P3+P7), the world's only source since 2026-10-26.
-	// `arc`, this load's entry, is set by submitSection(); the rest live as
-	// long as the world.
+	// The archive. `arc`, this load's entry, is set by submitSection(); the rest
+	// live as long as the world.
 	ArcSection arc;
 	FILE*      arcFile;      // the worker's own handle on WORLD.NFSZ
 	u32        arcPos;       // where it is, so reads in order need no seek
@@ -541,12 +418,11 @@ typedef struct {
 	u64        decodeTicks;  // of jobTicks, the share spent decoding
 	u32        rawBytes;     // what jobBytes decoded to
 
-	// Read-ahead (#270 P6). Archive bytes [pfOff, pfOff + pfHave) are in
-	// `pfBuf`, read by the worker after it has signalled `done`, while the
-	// main thread works on what it handed back: the rest of a section's
-	// geometry after its header job, and after a section's last job the
-	// header and geometry of `hint`, the one the main thread expects to ask
-	// for next. A new request stops it within RA_CHUNK. Worker-only, apart
+	// Read-ahead: archive bytes [pfOff, pfOff + pfHave) are in `pfBuf`, read by the
+	// worker after it has signalled `done`, while the main thread works on what it
+	// handed back. That is the rest of a section's geometry after its header job,
+	// and after its last job the header and geometry of `hint`, the section
+	// expected next. A new request stops it within RA_CHUNK. Worker-only, apart
 	// from `hint` and `hintArc` (main, before `wake`) and `reqPending`.
 	u8*        pfBuf;
 	u32        pfCap, pfOff, pfHave;
@@ -560,11 +436,9 @@ typedef struct {
 	u64        raTicks;        // and the time it took
 } Loader;
 
-// Why a job came back without `ok` (#270). A file that is not there, or is
-// not a section, will not be either next time; the rest are this moment, not
-// this file, and abandonLoad() retries them. Every one of the user's "holes
-// that never loaded" on 2026-10-25 was the second kind logged as the first:
-// eight A sections whose files were on the card, written off for good.
+// Why a job came back without `ok`. A file that is missing or is not a section will
+// not be there next time either; the rest are passing trouble, and abandonLoad()
+// retries them.
 enum {
 	LOADER_ERR_NONE = 0,
 	LOADER_ERR_MISSING,   // fopen: no such file
@@ -596,6 +470,7 @@ static void mainCost(Loader* L, u64 ticks) {
 		L->mainWorst = ticks;
 }
 
+// One section of the world: its index entry, and what is loaded of it.
 typedef struct {
 	char     name[WORLD_NAME_LEN];
 	float    bbmin[3];
@@ -622,8 +497,8 @@ typedef struct {
 	// yet, so every model-keyed test still treats it as absent -- this exists
 	// so world_update() does not pick it a second time while it is in flight.
 	bool     loading;
-	// The streamer's view of it (#270 P1): this frame's STREAM_*, and the
-	// frame it was last wanted -- retail's section+0x34, the LRU key.
+	// The streamer's view of it: this frame's STREAM_*, and the frame it was last
+	// wanted, which is the LRU key (retail's section+0x34).
 	u8       tier;
 	u32      lastWanted;
 	// The next part of a section tools/track_pack.py split at its index pool
@@ -639,7 +514,7 @@ typedef struct {
 	// in MISSING_TEXTURE_PAINT until texBackfill() gets them in.
 	u16      texMissing;
 	// Which load of it `model` is, a new number each time one goes in
-	// (world_section_serial, for the smokeable props, #318).
+	// (world_section_serial()).
 	u32      serial;
 } WorldSection;
 
@@ -652,7 +527,7 @@ typedef struct {
 	u32   firstVisible;  // into World::visList
 	u32   numVisible;
 	u32   firstNeigh;    // into World::visNeigh: the drivable sections whose
-	u32   numNeigh;      // outlines touch this one's (#270 P1)
+	u32   numNeigh;      // outlines touch this one's
 } VisRegion;
 
 struct World {
@@ -678,8 +553,8 @@ struct World {
 	u8*           arcTex;
 	u32           arcTexCount;
 
-	// Retail section visibility; all NULL/0, with visCurrent -1, when L4RA.BUN
-	// was not found, which draws every resident section as before. See
+	// Retail section visibility; all NULL/0, with visCurrent -1, when L4RA.BUN was
+	// not found, which draws every resident section in range. See
 	// world_load_visibility().
 	VisRegion*    vis;          // the drivable sections
 	int           visCount;
@@ -689,7 +564,7 @@ struct World {
 	u8*           secVisible;   // per section: on visCurrent's list
 	u16*          visNeigh;     // every region's touching regions, into vis
 
-	// The streaming order (#270 P1); see streamTiers().
+	// The streaming order; see streamTiers().
 	int           visPred;      // the drivable section 1.5 s ahead, -1 = none
 	int           visAhead;     // and the one STREAM_AHEAD_S ahead, -1 = none
 	float         vel[2];       // the car's, as world_update() was given it
@@ -700,9 +575,9 @@ struct World {
 	bool          streamFull;   // "does not fit" said, until a load commits
 	u32           budgetMax;    // the budget world_open() sized; `budget` is
 	                            // lowered under it when memory runs out first
-	// Compaction (#270): the free run the arena is kept holding -- the
-	// biggest street section's two pools, so whichever is wanted next fits
-	// without waiting -- and what moving blocks has cost so far.
+	// Compaction: the free run the arena is kept holding (the biggest street
+	// section's two pools, so whichever is wanted next fits without waiting), and
+	// what moving blocks has cost so far.
 	u32           runTarget;
 	u32           tidyWait;     // frame before which streamTidy() rests
 	u32           tidyBytes;    // copied since the run last stood at target
@@ -711,28 +586,27 @@ struct World {
 	u32           compactBytes; // since world_open()
 	u32           compactSteps;
 
-	// Retail's collision world (TASKS.md #236), resident in full and read by
-	// every physics query below. NULL for a pack made before #236, or one
-	// whose WORLD.NFST would not load, in which case the old scans of the
-	// drawn geometry answer instead.
+	// Retail's collision world, resident in full and read by every physics query
+	// below. NULL when WORLD.NFST is missing or would not load, and then scans of
+	// the drawn geometry answer instead.
 	Topology*     topo;
 
-	// Retail's scenery groups (TASKS.md #237): WORLD.NFSG, and which of its
-	// sets are drawn, one bit each. Every section model borrows the table.
-	// NULL and all clear with no WORLD.NFSG, which hides every tagged batch.
+	// Retail's scenery groups: WORLD.NFSG, and which of its sets are drawn, one bit
+	// each. Every section model borrows the table. NULL and all clear with no
+	// WORLD.NFSG, which hides every tagged batch.
 	Scenery*      scenery;
 	u8            sceneryOn[SCENERY_SET_BYTES];
 	bool          backwards;   // the race runs in reverse: its barriers mirrored
 
 	Loader        ld;
 
-	// Index section by retail number (letter * 100 + n), -1 for none: what
-	// world_section_loaded() answers the light database from (#166).
+	// Index section by retail number (letter * 100 + n), -1 for none, for
+	// world_section_loaded().
 	s16*          byNumber;
 
-	// Holes (#270): a section on the visible list, close to the car, with
-	// nothing loaded -- the street the player drives onto before it draws.
-	// See holeTrack().
+	// Holes: a section on the visible list, close to the car, with nothing loaded,
+	// which is a street the player drives onto before it draws. Logged only; see
+	// holeTrack().
 	bool          holeMute;      // world_prime(): entry is all holes by definition
 	u64           holeStart;     // when the open one opened, 0 = none open
 	int           holeWorst;     // most sections missing at once in it
@@ -799,6 +673,7 @@ static float distSqToDrawBox(const WorldSection* s, const float pos[3]) {
 	return distSqToBoxXY(s->bbmin, s->bbmax, pos);
 }
 
+// How much linear memory the world may use, in bytes: see WORLD_LINEAR_RESERVE.
 static u32 computeBudget(void) {
 	// What is free right now, on the heap the sections and their textures will
 	// actually come out of. Called from world_open(), i.e. after the frontend
@@ -851,75 +726,38 @@ static bool isPow2u(u32 v) {
 	return v && !(v & (v - 1));
 }
 
-// Is this record consistent with a file we can actually upload? Both callers
-// have to agree: the loader thread reads `bytes` off the SD card on a worker
-// thread and bankAcquire() hands the result to the GPU, so a record the queue
-// accepts and the upload rejects wastes a read, and the reverse would upload
-// a texture whose declared size does not match its chain. One function, called
-// from both, is the only way that stays true.
+// Whether a record is consistent with a texture we can upload. The loader queue
+// and bankAcquire() both ask this one function, so they cannot disagree about a
+// record and waste a read or upload a texture whose size does not match its chain.
 static bool bankRecordSane(const BankTexture* t) {
 	return isPow2u(t->w) && isPow2u(t->h) && t->w >= 8 && t->h >= 8 &&
 	       t->maxLevel <= 12 && bankFmtKnown(t->fmt) &&
 	       t->bytes == chainBytes(bankLevel0Bytes(t->w, t->h, t->fmt), t->maxLevel);
 }
 
-// How much of the bank ends up resident at once, as a percentage of the whole
-// bank. This is the one number here that had to be measured rather than
-// derived: it is a property of how much texture art neighbouring city tiles
-// share, which nothing in the file states.
-//
-// Measured exactly, not extrapolated. The method, for when the world's art
-// changes and this has to be redone: for each of L4RA's 357 street sections in
-// turn, take that section's centre as a vantage point, select the sections the
-// pager would hold there (everything inside LOAD_RADIUS, capped at
-// WORLD_MAX_RESIDENT, plus the pinned far scenery), union the texture hashes
-// their .nfsc texture tables declare, and add up those hashes' record lengths
-// in the bank. Over all 357 vantage points that comes to a median of 22.2 MB
-// and a 90th percentile of 27.9 MB against a 109.2 MB bank, i.e. 25.5%. The
-// worst four vantage points in the world (P24, P27, P31, P35 -- the dense
-// south-east grid) reach 33.8 MB, 31%.
-//
-// The p90 is the one used, on the reasoning that the pager's own budget check
-// already handles an overshoot by evicting a section, which costs one distant
-// tile popping rather than anything breaking -- so sizing for the worst tile
-// in Bayview would cost image quality across the entire city to avoid a
-// recoverable effect in four places.
+// How much of the bank ends up resident at once, as a percentage of the whole.
+// Measured, since nothing in the file states how much art neighbouring tiles
+// share. To redo it when the world's art changes: for each street section, take
+// its centre, select what the pager holds there (LOAD_RADIUS, capped at
+// WORLD_MAX_RESIDENT, plus the far scenery), union the texture hashes those
+// sections declare and add up their record lengths. This is the 90th percentile;
+// the few places above it just evict a distant tile.
 #define BANK_RESIDENT_PCT 26
 // The budget already has WORLD_LINEAR_RESERVE taken out of it for everything
 // that is not the world, so this is not a second safety margin -- it is only
 // there so the pager is not evicting from the very first frame it draws.
 #define BUDGET_HEADROOM_PCT 95
 
-// Which mip level to treat as level 0 when uploading, i.e. how much of the
-// packed resolution this console can afford to keep.
+// Which mip level to treat as level 0 when uploading, 0..3: how much of the packed
+// resolution fits in this console's budget. Skipping the top level of every chain
+// quarters the resident bank and costs nothing at load time.
 //
-// This exists because the art and the hardware are no longer decided together.
-// track_pack.py --maxdim sets what is IN the file, and the same file now has to
-// serve an Old 3DS (whose linear heap is about two thirds of a New 3DS's, see
-// heapcfg.c) and a New one. Skipping the top level of every chain quarters the
-// resident bank and costs nothing at load time -- the levels are already in the
-// file, they are simply not uploaded -- so a 256px pack degrades to exactly the
-// 128px world the port used to ship, on the console that cannot hold it, and
-// stays 256px on the console that can.
-//
-// Everything it reasons from is measured on this machine at this moment rather
-// than assumed:
-//   * `budget` comes from the linear heap the kernel actually granted;
-//   * the geometry projection comes from the index's own per-section byte
-//     counts, so it is this world's real geometry, not a remembered figure;
-//   * the bank projection comes from the bank's own payload size.
-// The one estimate is BANK_RESIDENT_PCT above.
-//
-// Returns 0..3. 3 is a floor because the chain itself stops at 8x8 and
-// bankAcquire clamps per texture anyway.
+// It weighs the linear budget against the index's own geometry sizes and the
+// bank's payload; BANK_RESIDENT_PCT is the one estimate. bankBaseLevel() clamps
+// the answer per texture.
 static u32 computeTexBaseLevel(const World* w, u32 payloadBytes) {
 	// Projected resident geometry: the pinned far sections are always up, plus
-	// WORLD_MAX_RESIDENT average street tiles. Checked against the same
-	// vantage-point sweep described above, which knows each section's real
-	// neighbours rather than assuming a full slot table: this estimate gives
-	// 13.77 MB and the sweep's 90th percentile is 13.66 MB, so the cheap
-	// version is within 1% of the exact one and the exact one is not worth
-	// 127k box tests at load time.
+	// WORLD_MAX_RESIDENT average street tiles.
 	u64 farBytes = 0, nearBytes = 0;
 	int nearCount = 0;
 	for (int i = 0; i < w->count; i++) {
@@ -981,10 +819,10 @@ static bool arcDecode(u8 codec, const u8* src, u32 comp, void* dst, u32 raw) {
 	return false;
 }
 
-// One texture's chain out of WORLD.NFSZ into `dst`, through heap of its own:
-// the main thread's synchronous reads, and the worker's for a chain too big
-// for its buffer. A packed chain decodes from its start or not at all, so
-// `skip` bytes of levels that are not kept are decoded and dropped.
+// Reads one texture's chain out of WORLD.NFSZ into `dst`, through heap of its own:
+// for the main thread's synchronous reads, and the worker's for a chain too big for
+// its buffer. A packed chain only decodes from its start, so `skip` bytes of levels
+// that are not kept are decoded and dropped.
 static bool arcReadTexture(FILE* f, u8 codec, u32 off, u32 comp, u32 raw, u32 skip,
                            void* dst, u32 want) {
 	if (!f || skip > raw || want > raw - skip)
@@ -1004,23 +842,19 @@ static bool arcReadTexture(FILE* f, u8 codec, u32 off, u32 comp, u32 raw, u32 sk
 	return ok;
 }
 
-// Why the last world_open() failed, for the caller to put in front of the
-// player: since WORLD.NFSZ is required, a card without it, or with one built
-// from another WORLD.NFSX, is the likely way to get here.
+// Why the last world_open() failed, in words for the player. A card without
+// WORLD.NFSZ, or with one built from another WORLD.NFSX, is the likely cause.
 static char s_openError[160];
 
 const char* world_open_error(void) {
 	return s_openError;
 }
 
-// Opens WORLD.NFSZ, which has to be there and built from this index -- `hdr`
-// and `recs` are WORLD.NFSX's bytes, whose CRC the archive carries -- and
-// reads its section table, keeping the texture table for bankOpen(). The
-// main thread's handle is left in front of the archive's copy of WORLD.NFSB's
-// header and records, which bankOpen() reads as it would the bank's own, and
-// the worker gets a handle and a buffer of its own. False, with
-// s_openError saying why, when anything is wrong with it: the world does not
-// open without it.
+// Opens WORLD.NFSZ, checks it was built from this index (it carries the CRC of
+// WORLD.NFSX's bytes, `hdr` and `recs`) and reads its section and texture tables.
+// The main thread's handle is left in front of the archive's copy of WORLD.NFSB's
+// header and records, for bankOpen(); the worker gets a handle and a buffer of its
+// own. False, with s_openError saying why, when anything is wrong with it.
 static bool arcOpen(World* w, const u8* hdr, const u8* recs) {
 	Loader* L = &w->ld;
 	char path[400];
@@ -1046,8 +880,8 @@ static bool arcOpen(World* w, const u8* hdr, const u8* recs) {
 		why = "was built from another WORLD.NFSX";
 	else {
 		nTex = rd32(a, 0x0c);
-		// Past the records, the texture-animation table (#326) when the bank
-		// has one; bankOpen() reads its length from the bank's header.
+		// Past the records comes the texture-animation table, when the bank has
+		// one; bankOpen() reads its length from the bank's header.
 		if (!nTex || nTex > BANK_MAX_TEX || rd32(a, 0x20) < BANK_HDR + nTex * BANK_REC ||
 		    rd32(a, 0x20) > BANK_HDR + nTex * BANK_REC + BANK_ANIM_MAX_BYTES)
 			why = "has a bad texture table";
@@ -1130,7 +964,7 @@ static bool arcOpen(World* w, const u8* hdr, const u8* recs) {
 	w->arcTex = tex;
 	w->arcTexCount = nTex;
 	w->bankFile = f;
-	// Without it the loads are what they were before P6, one read at a time.
+	// Read-ahead is optional: with no memory for it, loads go one read at a time.
 	L->pfBuf  = ahead ? (u8*)malloc(ahead) : NULL;
 	L->pfCap  = L->pfBuf ? ahead : 0;
 	L->pfOff  = 0;
@@ -1143,6 +977,7 @@ static bool arcOpen(World* w, const u8* hdr, const u8* recs) {
 	return true;
 }
 
+// Frees the archive's tables; the file handles are closed with their owners.
 static void arcClose(World* w) {
 	free(w->arcSec);
 	w->arcSec = NULL;
@@ -1151,12 +986,10 @@ static void arcClose(World* w) {
 	w->arcTexCount = 0;
 }
 
-// Reads the archive's copy of WORLD.NFSB's header and record table, from the
-// handle arcOpen() left in front of it; the pixels stay on the SD card and are
-// pulled in per texture as sections ask for them, each from the place the
-// archive's texture table gives it, in the same order. False, with
-// s_openError saying why, when the copy does not read: a world with no bank
-// would draw the whole city untextured.
+// Reads the texture bank's header, animation table and records from the archive,
+// where arcOpen() left the handle. The pixels stay on the SD card and are pulled in
+// per texture as sections ask for them. False, with s_openError saying why, when
+// the bank does not read.
 static bool bankOpen(World* w) {
 	FILE* f = w->bankFile;
 	w->bankFile = NULL;
@@ -1195,8 +1028,8 @@ static bool bankOpen(World* w) {
 			fclose(f);
 		return false;
 	}
-	// The texture animations (#326): {u32 count, then per one u32 base hash,
-	// u16 fps, u8 n, u8 timeBase, u32 frame[n]}.
+	// The texture animations: {u32 count, then per one u32 base hash, u16 fps,
+	// u8 n, u8 timeBase, u32 frame[n]}.
 	model3d_anim_clear();
 	if (anim && animBytes >= 4) {
 		u32 o = 4;
@@ -1213,9 +1046,8 @@ static bool bankOpen(World* w) {
 	}
 	free(anim);
 	const u32 payloadOff = rd32(hdr, 0x10);
-	// The scrolling textures (TASKS.md #269): the material's bits 8-9 are the
-	// scrollType and the record's last ten bytes its numbers
-	// (tools/track_pack.py). Zero there in a bank packed before them.
+	// The scrolling textures: the material's bits 8-9 are the scrollType and the
+	// record's last ten bytes its numbers (tools/track_pack.py).
 	model3d_scroll_clear();
 	for (u32 i = 0; i < n; i++) {
 		const u8* r = recs + (size_t)i * BANK_REC;
@@ -1301,13 +1133,10 @@ static u32 bankBaseLevel(const World* w, const BankTexture* t) {
 	return base > t->maxLevel ? t->maxLevel : base;
 }
 
-// What one record actually uploads: the size it ends up on the GPU, how many
-// levels go under it, and where in the bank file the first byte of that lands.
-// Both upload paths work from this so they cannot disagree about it.
-//
-// The levels above `base` are skipped. They sit in front of it in the file, so
-// the read starts past them -- on an Old 3DS, where `base` is 1, that is four
-// fifths of every chain never read at all.
+// What one record actually uploads: the size it ends up on the GPU, how many levels
+// go under it, and where in the bank file the first byte of that lands. Both upload
+// paths work from this so they cannot disagree. The levels above `base` are
+// skipped; they sit in front of it in the file.
 typedef struct {
 	u16          w, h;
 	u8           maxLevel;
@@ -1333,10 +1162,9 @@ static void bankUploadPlan(const World* w, const BankTexture* t,
 	u->head     = head;
 }
 
-// Which of an uploaded chain's levels the GPU may pick, per s_texMode. The
-// texture's own LOD fields, not its allocation: the levels stay where they are
-// and only the range the sampler is allowed into changes, so the sweep can move
-// between modes from one frame to the next.
+// Sets which of an uploaded chain's levels the GPU may pick, per s_texMode. Only
+// the texture's LOD range changes, not its allocation, so the mode can be switched
+// from one frame to the next.
 static void bankApplyTexMode(const World* w, BankTexture* t) {
 	BankUpload u;
 	bankUploadPlan(w, t, &u);
@@ -1357,30 +1185,25 @@ static void bankApplyTexMode(const World* w, BankTexture* t) {
 	C3D_TexSetLodBias(&t->tex, s_bankLodBias);
 }
 
-// #352: the bank's textures in VRAM. The PICA200 reads a texture out of VRAM
-// on its own bus; out of FCRAM (the linear heap) it shares the bus with the
-// CPUs, and the New 3DS tour put texture reads at ~5 ms of the frame (its
-// "texmin" step). VRAM is 6 MB, most of it the render targets', so the bank
-// gets what is left: the ground's textures first (the road and the pavement
-// under most of the screen, sampled at their base level), then the rest while
-// VRAM_GROUND_SLACK is still spare. VRAM_RESERVE stays free for the magazine
-// grab's target (main.c magCaptureAlloc, 512x128 RGBA8 + depth). A texture
-// moves with the transfer engine's raw TextureCopy (C3D_SyncTextureCopy, as
-// citro3d's own C3D_TexLoadImage into VRAM): the CPU may not touch VRAM on a
-// real 3DS -- a memcpy into it is a write permission fault (the 2026-11-09
-// hardware crash on entering the world), which Azahar does not model. The
-// pixels and the C3D_Tex are
-// otherwise the same, and C3D_TexDelete() frees either kind (citro3d checks
-// the address). Moves happen only between frames (world_vram_tick(), called
-// before C3D_FrameBegin()): there C3D_SyncTextureCopy() first waits for the
-// GPU's queue to run dry, so nothing queued reads the old copy, and returns
-// once the copy is done, so the old copy can be freed.
+// The bank's textures in VRAM. The PICA200 reads VRAM on its own bus, while the
+// linear heap (FCRAM) is shared with the CPUs, so textures sampled from VRAM are
+// noticeably cheaper. Most of the 6 MB is render targets; the bank gets what is
+// left: the ground's textures first, then the rest while VRAM_GROUND_SLACK is still
+// spare. VRAM_RESERVE stays free for the magazine grab's target (main.c
+// magCaptureAlloc).
+//
+// The CPU may not touch VRAM on a real 3DS (a memcpy into it faults; Azahar does
+// not model that), so a texture moves by the transfer engine, and only between
+// frames (world_vram_tick()): there C3D_SyncTextureCopy() first waits for the GPU's
+// queue to run dry, so nothing queued still reads the old copy, and returns once
+// the copy is done, so the old one can be freed. C3D_TexDelete() frees either kind.
 #define VRAM_RESERVE      (640u * 1024)
 #define VRAM_GROUND_SLACK (512u * 1024)
 #define VRAM_TICK_BYTES   (256u * 1024)   // a frame's moves outside a mode change
 static int s_vramTex = 2;       // 0 none, 1 the ground's, 2 the ground's then the rest
 static int s_vramApplied = -1;  // what the bank was last sorted for
 static u32 s_vramTicks;
+// Totals for vramReport().
 static struct {
 	u32 moved, movedBytes, back, failed;
 	u64 copyTicks;
@@ -1395,21 +1218,20 @@ static bool bankVramWanted(const BankTexture* t) {
 	return s_vramTex >= 2 || (s_vramTex == 1 && t->ground);
 }
 
-// One move between FCRAM and VRAM, by the GPU's DMA: the linear side's cache
-// lines written out and dropped first (the source's pixels reach memory, and
-// no dirty line of a fresh destination lands on the copy later), then a raw
-// TextureCopy that returns once the transfer is done.
+// One move between the linear heap and VRAM by the GPU's DMA. The linear side's
+// cache lines are written out and dropped first, so the source's pixels reach
+// memory and no dirty line of a fresh destination lands on the copy later.
 static void vramDmaCopy(const void* from, void* to, u32 bytes, void* linearSide) {
 	// Dropped, not only cleaned: the arena's compaction reads a bank that came
 	// back to the linear heap with the CPU.
 	cacheflush_drop(linearSide, bytes);
-	// #481: the copy submits the draws so far itself, unflushed; on the 3DS
-	// a running queue then reads the list before the cache has written it.
+	// The copy submits the draws so far itself, unflushed; on the 3DS a running
+	// queue would then read the list before the cache has written it, and hang.
 	C3D_FrameSplit(GX_CMDLIST_FLUSH);
 	C3D_SyncTextureCopy((u32*)from, 0, (u32*)to, 0, bytes, GX_TRANSFER_RAW_COPY(1));
 }
 
-// Into VRAM. `bytes` is the whole allocation (the chain the upload made).
+// Moves a texture into VRAM if there is room. `bytes` is its whole allocation.
 static bool bankToVram(BankTexture* t, u32 bytes) {
 	void* old = t->tex.data;
 	if (!bytes || !old || addrInVram(old))
@@ -1432,7 +1254,7 @@ static bool bankToVram(BankTexture* t, u32 bytes) {
 	return true;
 }
 
-// Back to the linear heap, where the upload would have put it.
+// Moves a texture back to the linear heap, as the upload would have placed it.
 static bool bankToLinear(World* w, BankTexture* t, u32 bytes) {
 	void* old = t->tex.data;
 	if (!bytes || !old || !addrInVram(old))
@@ -1455,6 +1277,7 @@ void world_set_vram_tex(int mode) {
 	s_vramTex = mode < 0 ? 0 : mode > 2 ? 2 : mode;
 }
 
+// Logs what of the bank is in VRAM and what the moves have cost.
 static void vramReport(const World* w, const char* why) {
 	u32 n = 0, bytes = 0, gn = 0, gBytes = 0, gLinear = 0;
 	for (int i = 0; i < w->bankCount; i++) {
@@ -1511,27 +1334,14 @@ void world_vram_tick(World* w) {
 		vramReport(w, changed ? "sorted" : "now");
 }
 
-// Allocate the texture and tell the worker where its pixels have to land.
+// Allocates a texture and tells the worker where its pixels have to land. This half
+// of an upload stays on the main thread, since C3D_TexInitWithParams() is a
+// linearAlloc() and libctru's linear allocator is not thread-safe.
 //
-// This is the half of an upload that has to stay on the main thread:
-// C3D_TexInitWithParams() is a linearAlloc(), and libctru 2.4.1's linear
-// allocator is not thread-safe. The other half -- getting a quarter of a
-// megabyte of pixels into that allocation -- does not have to, and it is the
-// half that costs. On hardware, committing C29 spent 43.9 ms of main-thread
-// time binding 102 textures, which was a 14.8 ms worst frame even spread four
-// slots to a frame (TASKS.md #230).
-//
-// The memcpy does not move to the worker; it stops happening. citro3d lays a
-// mip chain out contiguously and in the same order the bank file holds it
-// (C3D_TexGetImagePtr is data + C3D_TexCalcTotalSize of the levels above it,
-// and C3D_TexCalcTotalSize agrees with chainBytes() level for level), so one
-// read of the kept chain straight into tex.data puts every level exactly where
-// the GPU will look for it. The staging buffer the worker used to malloc, fill
-// and have the main thread copy out of is simply gone -- along with 13 MB of
-// heap churn per section commit.
-//
-// Until the read lands the record is `pending`: allocated, not valid, not
-// drawable, and owned by the load in flight.
+// citro3d lays a mip chain out contiguously, in the order the bank holds it, so the
+// worker can read the kept chain straight into the texture with no copy. Until it
+// does the record is `pending`: allocated, not valid, not drawable, and owned by
+// the load in flight.
 static bool bankBeginUpload(World* w, BankTexture* t, TexFetch* q) {
 	BankUpload u;
 	bankUploadPlan(w, t, &u);
@@ -1556,16 +1366,14 @@ static bool bankBeginUpload(World* w, BankTexture* t, TexFetch* q) {
 	return true;
 }
 
-// The GPU side of an upload whose pixels are already in place: make them
-// visible to the GPU and publish the record. Microseconds, whichever thread
-// read them.
+// The rest of an upload whose pixels are already in place: makes them visible to
+// the GPU and publishes the record with its first reference.
 static C3D_Tex* bankFinishUpload(World* w, BankTexture* t) {
 	BankUpload u;
 	bankUploadPlan(w, t, &u);
 	t->pending = false;
-	// #352: flushed for the GPU where it is. An upload can finish inside a
-	// frame, where a VRAM move cannot wait for its copy (vramDmaCopy());
-	// world_vram_tick() moves it before a later frame.
+	// Flushed for the GPU where it is. An upload can finish inside a frame, where
+	// a VRAM move cannot wait for its copy; world_vram_tick() moves it later.
 	C3D_TexFlush(&t->tex);
 	C3D_TexSetFilter(&t->tex, s_texFilter, s_texFilter);
 	// Trilinear across the chain, as retail; bankApplyTexMode() says which of
@@ -1585,10 +1393,9 @@ static C3D_Tex* bankFinishUpload(World* w, BankTexture* t) {
 	return &t->tex;
 }
 
-// The texture the worker never got to, read here the way this always did: one
-// the queue could not allocate, or one whose read did not complete. It costs a
-// frame on the console -- a 256px chain is around 20 ms off the card -- which
-// is why the load line counts these separately.
+// Uploads a texture the worker never got to, reading it on the main thread: one the
+// queue could not allocate, or whose read did not complete. It costs a frame, so
+// the load line in the log counts these separately.
 static C3D_Tex* bankAcquireSync(World* w, BankTexture* t) {
 	BankUpload u;
 	bankUploadPlan(w, t, &u);
@@ -1612,7 +1419,9 @@ static C3D_Tex* bankAcquireSync(World* w, BankTexture* t) {
 	return bankFinishUpload(w, t);
 }
 
-// `q`, when given, is the fetch the worker was handed for this texture.
+// Takes a reference on the texture named `hash`, uploading it if need be. `q`, when
+// given, is the fetch the worker was handed for it. NULL when there is no such
+// texture, it does not read, or memory is short.
 static C3D_Tex* bankAcquire(World* w, u32 hash, const TexFetch* q) {
 	if (!w->bankCount || !hash)
 		return NULL;
@@ -1639,14 +1448,12 @@ static C3D_Tex* bankAcquire(World* w, u32 hash, const TexFetch* q) {
 	return bankAcquireSync(w, t);
 }
 
+// Drops a reference; the last one frees the texture.
 static void bankRelease(World* w, C3D_Tex* tex) {
 	if (!tex)
 		return;
-	// The C3D_Tex is a member of its own BankTexture, so the record is just
-	// the pointer less the member offset. This used to scan the bank for it,
-	// which put 1591 records between every one of a dropped tile's hundred
-	// slots and the linearFree() it was after -- on the main thread, in the
-	// same frame as the load that evicted it.
+	// The C3D_Tex is a member of its own BankTexture, so the record is the pointer
+	// less the member offset.
 	BankTexture* t =
 		(BankTexture*)((u8*)tex - offsetof(BankTexture, tex));
 	if (t < w->bank || t >= w->bank + w->bankCount || &t->tex != tex)
@@ -1660,10 +1467,8 @@ static void bankRelease(World* w, C3D_Tex* tex) {
 	t->uploaded = 0;
 }
 
-// Give back the allocations bankBeginUpload() made for a load that is not
-// going to finish. Nothing points at them and their pixels were never
-// flushed, so this is the whole of the cleanup -- but it has to happen, or an
-// abandoned section leaks its share of the bank until the track is unloaded.
+// Gives back the allocations bankBeginUpload() made for a load that will not
+// finish, or an abandoned section would leak its share of the bank.
 static void bankCancelPending(World* w) {
 	Loader* L = &w->ld;
 	for (int i = 0; i < L->texCount; i++) {
@@ -1678,10 +1483,9 @@ static void bankCancelPending(World* w) {
 	L->texCount = 0;
 }
 
-// The worker's reads from WORLD.NFSZ (#270 P2+P3+P7). A load walks forward
-// through its section's span -- the pieces, then the textures stored behind
-// them -- so `arcPos` usually says the handle is already where the next read
-// starts, and the seek is skipped.
+// Moves the worker's handle in WORLD.NFSZ. A load walks forward through its
+// section's span (the pieces, then the textures stored behind them), so the handle
+// is usually there already and the seek is skipped.
 static bool arcSeek(Loader* L, u32 off) {
 	if (L->arcPos == off)
 		return true;
@@ -1693,6 +1497,7 @@ static bool arcSeek(Loader* L, u32 off) {
 	return true;
 }
 
+// Reads the next `n` archive bytes at the worker's handle, and counts them.
 static bool arcRead(Loader* L, void* dst, u32 n) {
 	if (fread(dst, 1, n, L->arcFile) != n) {
 		L->arcPos = ~0u;
@@ -1703,11 +1508,10 @@ static bool arcRead(Loader* L, void* dst, u32 n) {
 	return true;
 }
 
-// Archive bytes [off, off + n) out of the read-ahead buffer (#270 P6), or
-// NULL when they are not in it. A piece that starts inside what was read ahead
-// and runs past it -- the read-ahead stopped for this job -- has the rest read
-// on into the buffer, so nothing is read twice. Of the bytes, those that were
-// already there count as this load's here; arcRead() counts the rest.
+// Archive bytes [off, off + n) out of the read-ahead buffer, or NULL when they are
+// not in it. A piece that starts inside what was read ahead and runs past it has
+// the rest read on into the buffer, so nothing is read twice. The bytes that were
+// already there are counted as this load's here; arcRead() counts the rest.
 static const u8* arcAhead(Loader* L, u32 off, u32 n) {
 	if (!L->pfBuf || off < L->pfOff || off - L->pfOff > L->pfHave ||
 	    n > L->pfCap - (off - L->pfOff))
@@ -1724,12 +1528,11 @@ static const u8* arcAhead(Loader* L, u32 off, u32 n) {
 	return L->pfBuf + (off - L->pfOff);
 }
 
-// One piece of the section in flight, `comp` bytes at `off`, decoded into
-// `raw` bytes at `dst`: out of the read-ahead buffer when it is there, else a
-// stored piece straight there and a packed one through the scratch buffer.
-// LOADER_ERR_*. A piece that does not decode is called a read error, not a bad
-// file -- a card read that came back wrong is the likely cause, and that one
-// is retried.
+// Reads one piece of the section in flight, `comp` bytes at `off`, and decodes it
+// into `raw` bytes at `dst`: out of the read-ahead buffer when it is there, else a
+// stored piece straight there and a packed one through the scratch buffer. Returns
+// LOADER_ERR_*. A piece that does not decode counts as a read error, not a bad
+// file, so it is retried: a bad card read is the likely cause.
 static int arcReadPiece(Loader* L, u32 off, u8 codec, u32 comp, void* dst, u32 raw) {
 	if (!raw)
 		return comp ? LOADER_ERR_BAD : LOADER_ERR_NONE;
@@ -1757,9 +1560,9 @@ static int arcReadPiece(Loader* L, u32 off, u8 codec, u32 comp, void* dst, u32 r
 	return LOADER_ERR_NONE;
 }
 
-// LOADER_JOB_HDR from the archive, to the same two ends as from a loose file:
-// the header and tables in `tables`, for the main thread to build the model
-// from while LOADER_JOB_GEO's pieces wait, or the whole file in `blob`.
+// The LOADER_JOB_HDR work: leaves the header and tables in `tables`, for the main
+// thread to build the model from while the geometry waits for LOADER_JOB_GEO, or,
+// when the file cannot be streamed, the whole of it in `blob`.
 static void loaderArcHeader(Loader* L) {
 	const ArcSection* a = &L->arc;
 	if (!a->off) {
@@ -1797,8 +1600,8 @@ static void loaderArcHeader(Loader* L) {
 		}
 		free(t);
 	}
-	// The whole file, put back together: the pieces where they sit in it, and
-	// the indices' padding, which the archive leaves out, as the zeros it was.
+	// The whole file, put back together: the pieces where they sit in it, and the
+	// indices' padding, which the archive leaves out, as zeros.
 	u32 at[4] = { 0, 0, 0, 0 };
 	if (a->pieces == 4) {
 		at[1] = a->praw[0];
@@ -1831,9 +1634,9 @@ static void loaderArcHeader(Loader* L) {
 	L->ok       = true;
 }
 
-// LOADER_JOB_GEO from the archive: the vertices and indices decoded straight
-// into the pools, then the instance table, which as from a loose file is
-// zeroed rather than failing the load when it does not come in.
+// The LOADER_JOB_GEO work: decodes the vertices and indices straight into the
+// model's pools, then the instance table, which is zeroed rather than failing the
+// load when it does not come in.
 static void loaderArcGeometry(Loader* L) {
 	const ArcSection* a = &L->arc;
 	void* vd = model3d_vertex_dest(L->model);
@@ -1856,7 +1659,7 @@ static void loaderArcGeometry(Loader* L) {
 		memset(inst, 0, a->praw[3]);
 }
 
-// A texture's stored chain, already in memory at `src`, into its texture.
+// Decodes a texture's stored chain, already in memory at `src`, into its texture.
 static bool arcTexFromMemory(Loader* L, const TexFetch* t, const u8* src) {
 	if (t->skip > t->raw || t->bytes > t->raw - t->skip)
 		return false;
@@ -1879,12 +1682,10 @@ static bool arcTexFromMemory(Loader* L, const TexFetch* t, const u8* src) {
 	return ok;
 }
 
-// LOADER_JOB_TEX's reads from the archive, in the archive's order. The
-// textures a section is the first to use are stored right behind it in its
-// table's order, so they come in as a few long reads through the scratch
-// buffer, each as much of the run as it holds, and are decoded out of it.
-// The rest -- textures first used by a section that is not resident now --
-// are a seek each.
+// The LOADER_JOB_TEX work: reads and decodes the load's textures in the archive's
+// order. The ones this section is the first to use are stored right behind it, so
+// they come in as a few long reads through the scratch buffer; the rest are a seek
+// each.
 static void loaderArcTextures(Loader* L) {
 	int order[LOADER_MAX_TEX];
 	int n = 0;
@@ -1940,8 +1741,7 @@ static void loaderArcTextures(Loader* L) {
 	}
 }
 
-// One job of the section in flight, out of WORLD.NFSZ: the header and
-// tables, the geometry straight into its pools, or the textures.
+// Runs one job of the section in flight (LOADER_JOB_*), on the worker.
 static void loaderDoJob(Loader* L) {
 	if (L->job == LOADER_JOB_HDR) {
 		L->ok       = false;
@@ -1956,8 +1756,7 @@ static void loaderDoJob(Loader* L) {
 	}
 
 	if (L->job == LOADER_JOB_GEO) {
-		// Straight into the two pools the main thread allocated. This is the
-		// copy that used to land on the frame: ~1.5 MB on a street tile.
+		// Straight into the two pools the main thread allocated.
 		L->ok = false;
 		L->err = LOADER_ERR_READ;
 		L->errNo = 0;
@@ -1966,15 +1765,10 @@ static void loaderDoJob(Loader* L) {
 		return;
 	}
 
-	// The model's cull cells and physics grid first. Both are CPU work over
-	// memory nothing else can see yet, and both are several ms on the big
-	// sections (C4 is 30k triangles), which is a dropped frame on the main
-	// thread and free here: the worker runs below the main thread, in the time
-	// it spends parked on VBlank.
-	//
-	// Cells before the grid, and only in that order: building them sorts the
-	// index pool, and the grid lists triangles by their place in it
-	// (model3d_build_cull_cells refuses once the grid exists).
+	// The model's cull cells and physics grid first: several ms of CPU on a big
+	// section, over memory nothing else can see yet, so it belongs here and not on
+	// the main thread. Cells before the grid, and only in that order: building them
+	// sorts the index pool, and the grid lists triangles by their place in it.
 	const u64 c0 = svcGetSystemTick();
 	L->cellBytes = model3d_build_cull_cells(L->model);
 	L->cellTicks = svcGetSystemTick() - c0;
@@ -1982,23 +1776,17 @@ static void loaderDoJob(Loader* L) {
 	L->gridBytes = L->physGrid ? model3d_build_phys_grid(L->model) : 0;
 	L->gridTicks = svcGetSystemTick() - g0;
 
-	// Straight into the linear memory of the texture the main thread already
-	// allocated (bankBeginUpload): no staging buffer, and no copy afterwards.
-	// Nothing else can see that memory yet -- the record is `pending`, so the
-	// GPU is never told about it -- and the flush that does hand it over is
-	// back on the main thread.
-	//
-	// A read that does not complete is left with `read` false rather than
-	// failing the request: the main thread does that one texture itself, and
-	// the rest of the section is still ahead of where it would have been.
+	// Straight into the textures the main thread allocated (bankBeginUpload). They
+	// are `pending`, so nothing else touches them; the main thread flushes them for
+	// the GPU afterwards. A read that does not complete only leaves its `read` false,
+	// and the main thread does that one texture itself.
 	L->ok = true;
 	loaderArcTextures(L);
 }
 
-// loaderDoJob() with its time charged to the job (#270). A merged request
-// (#270 P6: the textures were queued at the header's hand-off) runs the
-// geometry job and goes straight on to the texture job, and comes back as the
-// latter -- or as the former, if the geometry failed.
+// loaderDoJob() with its time charged to the job. A merged request (the textures
+// were queued along with the geometry) runs the geometry job and goes straight on to
+// the texture job, and comes back as the latter, or as the former if it failed.
 static void loaderRunJob(Loader* L) {
 	for (;;) {
 		const int job = L->job;
@@ -2015,10 +1803,10 @@ static void loaderRunJob(Loader* L) {
 	}
 }
 
-// What to read ahead once this job is handed back (#270 P6): after a header,
-// the rest of the section's pieces; after a section's last job, the pieces of
-// the one the main thread expects next. Decided before `done`, which hands
-// every field it reads back to the main thread.
+// Works out what to read ahead once this job is handed back: after a header, the
+// rest of the section's pieces; after a section's last job, the pieces of the one the
+// main thread expects next. Must run before `done` is signalled, which hands every
+// field it reads back to the main thread.
 static bool loaderAheadPlan(const Loader* L, u32* off, u32* end) {
 	if (!L->pfBuf || !L->ok)
 		return false;
@@ -2045,11 +1833,9 @@ static bool loaderAheadPlan(const Loader* L, u32* off, u32* end) {
 	return true;
 }
 
-// The read-ahead itself, a chunk at a time until it is done or a request is
-// waiting: a wrong guess then costs that request at most one chunk. A range
-// that carries on from what is already in the buffer is added to it -- after
-// a hinted section's header that is all of it, read already -- and anything
-// else starts the buffer again.
+// Reads ahead a chunk at a time until it is done or a request is waiting, so a wrong
+// guess costs that request at most one chunk. A range that carries on from what is
+// already in the buffer is added to it; anything else starts the buffer again.
 #define RA_CHUNK (128u * 1024)
 static void loaderReadAhead(Loader* L, u32 off, u32 end) {
 	if (off < L->pfOff || off - L->pfOff > L->pfHave || end - L->pfOff > L->pfCap) {
@@ -2071,6 +1857,7 @@ static void loaderReadAhead(Loader* L, u32 off, u32 end) {
 	}
 }
 
+// The worker: waits for a request, runs it, hands it back, then reads ahead.
 static void loaderThread(void* ud) {
 	Loader* L = (Loader*)ud;
 	for (;;) {
@@ -2087,6 +1874,7 @@ static void loaderThread(void* ud) {
 	}
 }
 
+// Starts the worker. Without one, loads still work but block (submitJob()).
 static void loaderStart(World* w) {
 	Loader* L = &w->ld;
 	LightEvent_Init(&L->wake, RESET_ONESHOT);
@@ -2094,13 +1882,10 @@ static void loaderStart(World* w) {
 	L->hint = -1;
 	// arcOpen() has given the worker its handle on WORLD.NFSZ.
 	L->physGrid = (w->topo == NULL);
-	// On the New 3DS's core 2, which nothing else uses once the boot movies
-	// are over (#270 P6). The worker is not only blocked in reads: the cull
-	// cells, the physics grid and the GEO job's parse are CPU, and on the main
-	// thread's core every millisecond of drawing came out of them -- giving
-	// the loading screen a frame every 100 ms made a page-in 0.7 s slower.
-	// One step below the main thread's priority still, for when core 2 is
-	// refused and it lands back on this one.
+	// On the New 3DS's core 2, which nothing else uses once the boot movies are
+	// over: the worker does real CPU work as well as reads, and on the main thread's
+	// core that would come out of drawing. One priority step below the main thread
+	// for when core 2 is refused and it shares that core after all.
 	s32 prio = 0x30;
 	svcGetThreadPriority(&prio, CUR_THREAD_HANDLE);
 	prio += 1;
@@ -2115,6 +1900,7 @@ static void loaderStart(World* w) {
 		wlog("world: loader thread would not start -- paging will block");
 }
 
+// Stops the worker and frees whatever load it was in the middle of.
 static void loaderStop(World* w) {
 	Loader* L = &w->ld;
 	if (L->thread) {
@@ -2150,22 +1936,11 @@ static void loaderStop(World* w) {
 	L->pfCap = L->pfOff = L->pfHave = 0;
 }
 
-// Bind up to `budget` of the model's texture slots against what the worker
-// read. True once every slot is bound.
-//
-// This used to be the expensive thing left on the main thread once the
-// geometry read moved off it (#226): a street tile wants around thirty
-// textures, each one a linearAlloc plus a memcpy into it, and together they
-// were 4.4 ms of a 4.6 ms commit against a 128px bank -- four times that on
-// the shipped 256px one, which is the 43.9 ms the hardware log measured on
-// C29. Spreading it over frames was all that could be done about it.
-//
-// Since #230 the pixels are already in the texture when this runs: the
-// allocation happened in queueSectionTextures() and the worker read into it,
-// so a slot is a C3D_TexFlush and a refcount. The spread is kept because the
-// section still must not be published half-bound, but it is no longer what
-// stands between a commit and a dropped frame. Slots shared with a resident
-// section were taken when the load was queued and are passed over.
+// Binds up to `budget` of the model's texture slots against what the worker read.
+// True once every slot is bound. The pixels are already in place, so a slot is a
+// cache flush and a refcount; it is still spread over frames for the big sections.
+// Slots shared with a resident section were taken when the load was queued and are
+// passed over.
 static bool bindSectionTexturesStep(World* w, WorldSection* s, Model3D* model,
                                     int budget) {
 	Loader* L = &w->ld;
@@ -2195,8 +1970,8 @@ static bool bindSectionTexturesStep(World* w, WorldSection* s, Model3D* model,
 	}
 	if (L->bindIdx < n)
 		return false;
-	// What the bank has and could not hand over -- an allocation that failed
-	// -- as opposed to a hash it never had, which no amount of memory fixes.
+	// Count what the bank has but could not hand over because an allocation failed,
+	// as opposed to a hash it never had, which no amount of memory fixes.
 	s->texMissing = 0;
 	for (int i = 0; i < n; i++) {
 		if (s->texSlots[i])
@@ -2213,6 +1988,7 @@ static bool bindSectionTexturesStep(World* w, WorldSection* s, Model3D* model,
 	return true;
 }
 
+// Drops the section's hold on its bank textures. Needs s->model still in place.
 static void releaseSectionTextures(World* w, WorldSection* s) {
 	if (!s->texSlots)
 		return;
@@ -2276,8 +2052,7 @@ World* world_open(const char* dirPath) {
 	snprintf(w->dir, sizeof(w->dir), "%s", dirPath);
 	w->count  = (int)n;
 	// "No drivable section yet", which world_draw() reads as "draw everything
-	// resident". calloc's 0 would be a real index, and without L4RA.BUN there
-	// is no secVisible behind it: that was a NULL read on the first frame.
+	// resident". calloc's 0 would be a real index.
 	w->visCurrent = -1;
 	w->visPred = -1;
 	w->visAhead = -1;
@@ -2308,8 +2083,8 @@ World* world_open(const char* dirPath) {
 		    s->memBytes > w->runTarget)
 			w->runTarget = s->memBytes;
 	}
-	// A split section's first part carries its number; the parts after it
-	// follow it in and out.
+	// Only a split section's first part goes in the table; the other parts follow
+	// it through nextPart.
 	w->byNumber = (s16*)malloc(VIS_MAX_NUMBER * sizeof(s16));
 	if (w->byNumber) {
 		for (u32 i = 0; i < VIS_MAX_NUMBER; i++)
@@ -2320,8 +2095,8 @@ World* world_open(const char* dirPath) {
 				w->byNumber[num] = (s16)i;
 		}
 	}
-	// WORLD.NFSZ is the world's only source (#270, the user's call on
-	// 2026-10-26): without it there is nothing to draw or drive on.
+	// WORLD.NFSZ is the world's only source, so without it there is nothing to draw
+	// or drive on.
 	if (!arcOpen(w, hdr, recs)) {
 		free(recs);
 		free(w->byNumber);
@@ -2335,10 +2110,8 @@ World* world_open(const char* dirPath) {
 		w->bbmin[k] = rdf32(hdr, 0x10 + k * 4);
 		w->bbmax[k] = rdf32(hdr, 0x1c + k * 4);
 	}
-	// Each step's share of the open, for #270. Topology and scenery first:
-	// their 7 MB stay for as long as the world does, so the budget is what
-	// is left after them, not before (it was, until 2026-10-25, and the
-	// overlays' reserve paid for them).
+	// Topology and scenery before the budget is worked out: their 7 MB stay for as
+	// long as the world does. The ticks are each step's share of the open, for the log.
 	const u64 t0 = svcGetSystemTick();
 	w->topo = topo_open(dirPath);
 	const u64 t1 = svcGetSystemTick();
@@ -2483,8 +2256,9 @@ void world_set_groups(World* w, int trackId, int careerStage,
 	topo_set_groups(w->topo, trackId, careerStage);
 	scenery_set_groups(w->scenery, trackId, careerStage, hasCareerCar, reverse,
 		w->sceneryOn);
-	// ReflipAllSceneryOnBackwardsTrack; a section still loading is turned as
-	// it is handed over.
+	// Mirror the barriers' arrow panels for a reversed race, as retail's
+	// ReflipAllSceneryOnBackwardsTrack; a section still loading is turned as it is
+	// handed over.
 	const bool turn = w->backwards != reverse;
 	int verts = 0, secs = 0;
 	w->backwards = reverse;
@@ -2498,6 +2272,7 @@ void world_set_groups(World* w, int trackId, int careerStage,
 			reverse ? "mirrored for the reversed race" : "back to forwards", verts / 4, secs);
 }
 
+// Unloads a resident section: its textures, its model and its share of the counts.
 static void dropSection(World* w, int i) {
 	WorldSection* s = &w->secs[i];
 	if (!s->model)
@@ -2511,8 +2286,8 @@ static void dropSection(World* w, int i) {
 	if (!(s->flags & SECTION_FAR))
 		w->residentNear--;
 	w->residentBytes -= s->memBytes;
-	// Reported for the same reason the load is: it lands on a frame, and
-	// several sections can go in one of them.
+	// The time is logged because it lands on a frame, and several sections can go
+	// in one of them.
 	wlog("world: drop %s (%d resident, %u+%u KB) %.1f ms, %d slots",
 		s->name, w->resident,
 		w->residentBytes >> 10, w->bankBytes >> 10,
@@ -2520,27 +2295,18 @@ static void dropSection(World* w, int i) {
 		nTex);
 }
 
-// What a subset whose texture hash resolves to nothing is painted (TASKS.md
-// #136, #138). When this was written 36 hashes were missing, almost all the
-// `TRN_*_ROADA_*` road surface; the texture index has since found them all
-// (0xd1c901ef is RDP_LANEA_YS_AA_KT in section Y0's pack) and the world now
-// resolves 1596 of its 1602 hashes. The six left -- 0x496e7bdd, 0x5c790380,
-// 0x6dae9ac9, 0x7bd9c2fc, 0x828dcf0b, 0x931d03a3, 237 triangles on the
-// XB_TRAILORA / XB_FACTORYELEMENTG / XB_FACTORYDBUILDINGD / XB_POWER_TOWERA
-// props -- are in no pack retail loads either. Retail's lookup on a miss,
-// GetTextureInfo(hash, 1, 0) (GC 0x800CFE54), hands back its default
-// TextureInfo, a placeholder rather than art; the port draws that placeholder
-// as this flat grey, which suits the concrete and metal those props are.
+// What a subset whose texture is missing is painted, standing in for retail's default
+// placeholder texture (GetTextureInfo, GC 0x800CFE54). Six hashes are in no pack
+// retail loads either, all on concrete and metal props, which a flat grey suits. A
+// slot also shows this while texBackfill() retries it.
 //
-// Painted rather than left on vertex colour alone because the baked colour
-// is a mid grey around 0.6 and scene.v.pica's exposure lift is calibrated to
-// sit under a dark texture: with none to darken it the surface clips to 1.0
-// and reads white. Also what a slot shows while texBackfill() retries it.
+// Painted rather than left on vertex colour alone, because scene.v.pica's exposure
+// lift is calibrated for a dark texture: without one the surface clips to white.
 #define MISSING_TEXTURE_PAINT 0xFF56585C   // ABGR, so rgb(0x5c,0x58,0x56): flat, faintly warm grey
 
-// Hand the current request to the worker. With no worker -- threadCreate()
-// failed -- the job runs here and signals its own completion, so the state
-// machine above it is identical either way and simply never gets a frame off.
+// Hands the current request to the worker. With no worker (threadCreate() failed) the
+// job runs here and signals its own completion, so the state machine above it is the
+// same either way.
 static void submitJob(World* w) {
 	Loader* L = &w->ld;
 	L->busy = true;
@@ -2553,6 +2319,7 @@ static void submitJob(World* w) {
 	}
 }
 
+// Starts loading section `i`: resets the load's figures and asks for its header.
 static void submitSection(World* w, int i) {
 	Loader* L = &w->ld;
 	WorldSection* s = &w->secs[i];
@@ -2584,6 +2351,8 @@ static void submitSection(World* w, int i) {
 
 static void streamShrink(World* w, const char* why);
 
+// Gives up on the load in flight: frees everything it holds, then either marks the
+// section failed for good or sets it to be retried, depending on `err`.
 static void abandonLoad(World* w, WorldSection* s, int err) {
 	Loader* L = &w->ld;
 	free(L->blob);
@@ -2614,8 +2383,7 @@ static void abandonLoad(World* w, WorldSection* s, int err) {
 			loaderErrName(err), L->errNo);
 		return;
 	}
-	// The file is fine; the moment was not. What the heaps had left says
-	// which -- and it is only worth knowing here, where something failed.
+	// The file is fine; the moment was not. Log what the heaps had left.
 	s->retryFrame = w->frame + STREAM_RETRY_FRAMES;
 	wlog("world: %s did not load (%s, errno %d) -- linear %u KB free, %u KB largest, "
 		"heap %u KB free, world %u+%u of %u KB; trying again", s->name,
@@ -2630,8 +2398,8 @@ static void abandonLoad(World* w, WorldSection* s, int err) {
 		streamShrink(w, s->name);
 }
 
-// Publish a finished section: bind its textures and put it in the resident
-// set. Everything here is main-thread work and measures in single-digit ms.
+// Publishes a finished section: binds its textures and puts it in the resident set.
+// Main thread. Returns false while slots remain to bind on later frames.
 static bool commitSection(World* w) {
 	Loader* L = &w->ld;
 	WorldSection* s = &w->secs[L->sec];
@@ -2642,11 +2410,10 @@ static bool commitSection(World* w) {
 		L->bindTicks = 0;
 		L->binding   = true;
 	}
-	// The model is handed over only once every slot is bound. A section is
-	// drawable the moment s->model is set, so publishing it half-bound would
-	// flash the unbound half in MISSING_TEXTURE_PAINT -- and it would also put
-	// it in reach of dropSection(), which bails on a section with no model and
-	// would otherwise free what is being bound into.
+	// The model is handed over only once every slot is bound: a section is drawable
+	// the moment s->model is set, and the unbound half would flash in
+	// MISSING_TEXTURE_PAINT. It would also be in reach of dropSection() while
+	// being bound into.
 	const u64 b0 = svcGetSystemTick();
 	const bool bound =
 		bindSectionTexturesStep(w, s, L->model, BIND_PER_FRAME);
@@ -2671,29 +2438,25 @@ static bool commitSection(World* w) {
 
 	mainCost(L, svcGetSystemTick() - m0);
 	const u64 now = svcGetSystemTick();
-	// phys/total is the collision cutoff the blob parse arrived at. It is here
-	// rather than behind a debug flag because the two ways it can be wrong are
-	// both silent: too high and street signage stays solid (#183), too low and
-	// real geometry -- a guardrail, a wall -- quietly stops colliding.
+	// The rest is one long log line about the load. phys/total is the collision
+	// cutoff the blob parse arrived at: too high and signage stays solid, too low
+	// and real geometry quietly stops colliding.
 	int physIdx = 0, totalIdx = 0;
 	model3d_phys_span(s->model, &physIdx, &totalIdx);
 	int gw = 0, gh = 0, gRefs = 0;
 	float gCell = 0.0f;
 	model3d_phys_grid_info(s->model, &gw, &gh, &gCell, &gRefs);
-	// The cull table (#68) is reported for the same reason the physics grid is:
-	// both are built on the worker out of sight, both cost linear memory the
-	// budget has to hold, and a section that silently came back with no cells
-	// is drawn whole -- which looks exactly like the cull not helping.
+	// The cull table, because a section that came back with no cells is drawn whole
+	// with nothing else to show it.
 	int cCells = 0;
 	float cStep = 0.0f;
 	model3d_cull_info(s->model, &cCells, &cStep);
-	// A section packed with an instance table (#247) is culled by its
-	// instances instead, and reports those in place of cells.
+	// A section with an instance table is culled by its instances instead, and
+	// reports those in place of cells.
 	int nInst = 0, nRuns = 0, nBoxes = 0;
 	model3d_inst_info(s->model, &nInst, &nRuns, &nBoxes);
-	// How many of this section's textures the bank had to upload, as opposed
-	// to handing back one a resident section already paid for -- and how many
-	// of those the worker did not read, which on the card is a frame each.
+	// How many of this section's textures the bank had to upload, as opposed to
+	// handing back one already resident.
 	const int nBound = L->boundCount;
 	wlog("world: load %s (%d resident, %u+%u/%u KB) %.0f ms wall, %.1f ms on "
 		"the main thread, worst frame %.1f ms (%.1f ms binding %d "
@@ -2712,9 +2475,8 @@ static bool commitSection(World* w) {
 		cCells, (double)cStep, nInst, nRuns, nBoxes,
 		(unsigned)(L->cellBytes >> 10),
 		(double)L->cellTicks * 1000.0 / (double)SYSCLOCK_ARM11);
-	// And the wall time split by job (#270), on a line of its own because the
-	// one above is already at wlog()'s length. `idle` is whatever the worker
-	// was not running a job: the hand-offs, and the main thread's share.
+	// And the wall time split by job. `idle` is whatever the worker was not running a
+	// job: the hand-offs, and the main thread's share.
 	{
 		const double k = 1000.0 / (double)SYSCLOCK_ARM11;
 		const u64 busy = L->jobTicks[0] + L->jobTicks[1] + L->jobTicks[2] +
@@ -2722,10 +2484,9 @@ static bool commitSection(World* w) {
 		const u64 wall = now - L->submitTick;
 		const u32 bytes = L->jobBytes[0] + L->jobBytes[1] + L->jobBytes[2];
 		const u64 io = L->jobTicks[0] + L->jobTicks[1] + L->jobTicks[2];
-		// The KB are what came off the card; with an archive, `decode` is the
-		// share of the job time spent unpacking them into what they make.
-		// `ahead` is how many of the KB were read ahead, outside the jobs
-		// (#270 P6), and `ra` the read-ahead's running total, used or not.
+		// The KB are what came off the card and `decode` the share of the job time
+		// spent unpacking them. `ahead` is how many of the KB were read ahead,
+		// outside the jobs, and `ra` the read-ahead's running total, used or not.
 		wlog("world: io %s hdr %.0f ms %u KB, geo %.0f ms %u KB, tex %.0f ms %d reads "
 			"%u KB, %.2f MB/s, idle %.0f ms, decode %.0f ms %u KB, ahead %u KB, "
 			"ra %u KB %.0f ms",
@@ -2755,35 +2516,13 @@ static bool commitSection(World* w) {
 	return true;
 }
 
-// Allocate the textures this section needs and the bank does not already
-// hold, then hand the request on for the worker to read into them. Textures
-// shared with a section already resident cost nothing and are not queued --
-// on a typical street tile most of them are.
-//
-// Those shared ones are taken here, not at bind time. The pager drops
-// sections every frame, including the frames this load spends on the worker,
-// and a texture whose last other holder went in that window was freed under
-// the load: nothing had queued it, so the bind read it back synchronously.
-// That was every bind spike over 15 ms in the user's 10-23 card logs (Q28 at
-// 23.4 ms for two textures, P30 19.9, N29 17.5, P28 17.2; O34 37.9 and R7
-// 37.1 the run before), each one a 256px chain or two read off the card on
-// the main thread. A reference held from here on keeps the texture resident
-// until the section either commits or is closed with the world.
-//
-// The allocations are the main thread's share of #230 and all of it: the loop
-// is a C3D_TexInitWithParams per new texture, which is a linearAlloc and some
-// field setting. A hundred of them are charged to mainCost() below, so if that
-// ever stops being free the load line says so.
 static int streamVictim(const World* w, bool forWanted, const float pos[3]);
 
-// MakeSpaceInPool for a section's textures (#270): what its new ones will add
-// to the bank, made room for before any of them is allocated. The budget check
-// before the load could count only the geometry -- which textures a section
-// needs that the bank does not already hold is in its tables, read since --
-// and on 2026-10-25 C22 came in with 38 of its textures past the arena's edge
-// and drew them grey until texBackfill() caught up. Unwanted sections go
-// first, read-ahead ones too for a wanted section, as for its geometry. The
-// radius pager has no tiers to choose by and keeps its old behaviour.
+// Makes room in the budget for the textures a section is about to add to the bank,
+// before any of them is allocated (retail's MakeSpaceInPool). The check before the
+// load could count only the geometry; the section's tables say the rest. Unwanted
+// sections go first, then read-ahead ones if this section is wanted. Only for the
+// streaming order: the radius pager has no tiers to choose by.
 static void streamMakeTexRoom(World* w, const WorldSection* s, u32 newBytes) {
 	if (!w->vis || w->visCurrent < 0)
 		return;
@@ -2798,10 +2537,14 @@ static void streamMakeTexRoom(World* w, const WorldSection* s, u32 newBytes) {
 
 static int streamPick(const World* w, const float pos[3]);
 
-// `job` is the one to hand the request on as: LOADER_JOB_TEX once the model
-// has its geometry, or LOADER_JOB_GEO straight from the header, which the
-// worker then takes on to the textures without coming back first (#270 P6).
-// The tables say which textures a section needs before its vertices are in.
+// Allocates the textures the section needs and the bank does not hold, and hands the
+// request on for the worker to read into them. `job` is LOADER_JOB_TEX once the model
+// has its geometry, or LOADER_JOB_GEO straight from the header, which the worker then
+// takes on to the textures without coming back first.
+//
+// Textures that are resident already are referenced here, not at bind time: another
+// section dropping while this load is on the worker could otherwise free one, and the
+// bind would have to read it back on the main thread.
 static void queueSectionTextures(World* w, int job) {
 	Loader* L = &w->ld;
 	WorldSection* s = &w->secs[L->sec];
@@ -2853,19 +2596,15 @@ static void queueSectionTextures(World* w, int job) {
 			continue;
 		TexFetch* q = &L->tex[L->texCount];
 		q->hash = h;
-		// Allocating the texture here, rather than at bind time, is what lets
-		// the worker read into it instead of into a staging buffer (#230).
 		// One that will not allocate is simply not queued:
-		// bindSectionTexturesStep() reaches it anyway and tries again, which
-		// is where linear pressure was always handled.
+		// bindSectionTexturesStep() reaches it anyway and tries again.
 		if (!bankBeginUpload(w, t, q))
 			continue;
 		L->texCount++;
 	}
-	// This is the section's last job, so the worker is told what to read
-	// ahead after it: what the pager would ask for next if this one were in
-	// already (#270 P6). A different ask when the time comes -- the car moved
-	// on, or the pick does not fit -- costs the read-ahead and no more.
+	// This is the section's last job, so tell the worker what to read ahead after it:
+	// what the pager would ask for next if this one were in already. A wrong guess
+	// costs the read-ahead and no more.
 	L->hint = -1;
 	if (w->arcSec && L->pfBuf && w->retailPick) {
 		const int h = streamPick(w, w->lastPos);
@@ -2883,7 +2622,7 @@ static void queueSectionTextures(World* w, int job) {
 	submitJob(w);
 }
 
-// One completed request, taken one step forward.
+// Takes a completed request one step forward. True when a section was committed.
 static bool advanceLoad(World* w) {
 	Loader* L = &w->ld;
 	WorldSection* s = &w->secs[L->sec];
@@ -2940,12 +2679,11 @@ static bool advanceLoad(World* w) {
 	return commitSection(w);
 }
 
-// ---- Retail section visibility (TASKS.md #191) ------------------------------
+// ---- Retail section visibility ----------------------------------------------
 //
-// Which sections the engine draws is not a radius. L4RA.BUN's 0x80034150
-// chunk is the retail VisibleSectionManager's data, and it says, for each of
-// the track's 255 *drivable* sections, exactly which sections are visible
-// from inside it:
+// Which sections the engine draws is not a radius. L4RA.BUN's 0x80034150 chunk is the
+// retail VisibleSectionManager's data, and it says, for each of the track's 255
+// *drivable* sections, exactly which sections are visible from inside it:
 //
 //   0x00034152  boundaries, one variable-length record per section:
 //                 +0x08 u16 section number   (letter * 100 + n, C13 -> 313)
@@ -2957,24 +2695,13 @@ static bool advanceLoad(World* w) {
 //                 +0x10 u32 visible count (at most 72)
 //                 +0x14 u16 visible[count] -- section numbers
 //
-// The drivable sections are logical regions with no geometry of their own
-// (C13, the one around the C59 plaza, has no entry in the stream table at
-// all); their lists name the geometry sections to draw, plus the texture-only
-// X/Y sections, which this port has no use for.
+// The drivable sections are logical regions with no geometry of their own; their lists
+// name the geometry sections to draw, plus the texture-only X/Y sections, which this
+// port has no use for.
 //
-// This is what fixes #191's ground, and the user's "building in the middle of
-// the road". The port used to draw every pinned far-scenery section from
-// everywhere, on the reading that a skyline and distant-LOD shell is "meant
-// to be visible from anywhere". The retail lists say otherwise. A99, a
-// 3071-vertex low-detail shell of the whole city, is visible from 26 of the
-// 255 drivable sections; E98 from 103 and E99 from 65. Drawn from the C59
-// plaza, where none of the three is listed, A99's coarse ground lay over the
-// real road and washed it out to a smooth pale pink, and its block-out of
-// the next street stood in the middle of the road. C13's list has A98 and
-// G99 and none of those three.
-//
-// The pager is still distance-based: this decides what is *drawn* out of
-// what is resident, not what is loaded.
+// The far scenery has to follow the lists too. A low-detail shell of the whole city
+// drawn from where it is not listed lays its coarse ground over the real road and
+// stands its block-outs in the middle of it.
 #define VIS_GROUP_TAG     0x80034150u
 #define VIS_BOUNDARY_TAG  0x00034152u
 #define VIS_DRIVABLE_TAG  0x00034153u
@@ -3005,9 +2732,7 @@ static int sectionNumber(const char* name) {
 	return n > 99 ? -1 : (name[0] - 'A' + 1) * 100 + n;
 }
 
-// Whether two drivable sections' outlines come within STREAM_NEIGHBOUR_GAP of
-// each other: a corner of `a` near an edge of `b`. Called both ways round, at
-// load, for the pairs whose boxes already touch.
+// Squared distance from (px, py) to the segment a-b.
 static float segDistSq(float px, float py, float ax, float ay, float bx, float by) {
 	const float ex = bx - ax, ey = by - ay;
 	const float l = ex * ex + ey * ey;
@@ -3020,6 +2745,8 @@ static float segDistSq(float px, float py, float ax, float ay, float bx, float b
 	return dx * dx + dy * dy;
 }
 
+// Whether a corner of `a`'s outline comes within STREAM_NEIGHBOUR_GAP of `b`'s. Called
+// both ways round, at load, for the pairs whose boxes already touch.
 static bool outlineNear(const VisRegion* a, const VisRegion* b, const float* pts) {
 	const float g = STREAM_NEIGHBOUR_GAP;
 	const float* pa = pts + 2 * a->firstPoint;
@@ -3082,10 +2809,9 @@ bool world_load_visibility(World* w, const char* bunPath) {
 		return false;
 	}
 
-	// Index section by retail number, so a list entry resolves in one step.
-	// A split section's parts hang off the section itself (nextPart), so
-	// each list entry for it brings its parts along: before #270 they had no
-	// number, were loaded by the radius pager and then never drawn.
+	// Index section by retail number, so a list entry resolves in one step. A split
+	// section's parts hang off the section itself (nextPart), so each list entry for
+	// it brings its parts along.
 	u32 parts = 0;
 	for (int i = 0; i < w->count; i++)
 		if (strchr(w->secs[i].name, '.'))
@@ -3172,9 +2898,9 @@ bool world_load_visibility(World* w, const char* bunPath) {
 	free(byNumber);
 	free(d);
 
-	// Which drivable sections touch which, for the streamer to read their
-	// lists ahead (#270 P1). Retail has no use for it, so it is not in the
-	// file; it is worked out from the outlines once, here.
+	// Which drivable sections touch which, for the streamer to read their lists
+	// ahead. Retail has no use for it, so it is not in the file; it is worked out
+	// from the outlines once, here.
 	const float gap = STREAM_NEIGHBOUR_GAP;
 	u32 nNeigh = 0, capNeigh = nDrive * 8;
 	u16* neigh = (u16*)malloc(capNeigh * sizeof(u16));
@@ -3227,6 +2953,7 @@ bool world_load_visibility(World* w, const char* bunPath) {
 	return true;
 }
 
+// Whether (x, y) is inside a drivable section's outline (even-odd crossings).
 static bool visInside(const World* w, const VisRegion* g, float x, float y) {
 	if (!g->numPoints || x < g->bbmin[0] || x > g->bbmax[0] ||
 	    y < g->bbmin[1] || y > g->bbmax[1])
@@ -3242,10 +2969,10 @@ static bool visInside(const World* w, const VisRegion* g, float x, float y) {
 	return in;
 }
 
-// Which drivable section `pos` is in. The current one is tested first, since
-// that is the answer on almost every frame. Outside every outline -- airborne
-// over a gap, or briefly off the edge of the mapped road -- the last answer
-// stands, which is what keeps the city from blinking out mid-jump.
+// Updates which drivable section `pos` is in, and with it the visible flags. The
+// current one is tested first, since that is the answer on almost every frame.
+// Outside every outline, as when airborne over a gap, the last answer stands, which
+// keeps the city from blinking out mid-jump.
 static void visUpdate(World* w, const float pos[3]) {
 	if (!w->vis)
 		return;
@@ -3270,19 +2997,17 @@ static void visUpdate(World* w, const float pos[3]) {
 		'A' + n / 100 - 1, n % 100, g->numVisible);
 }
 
-// Section i is resident but not on the retail list for where the car is, so
-// retail would not have it streamed in. False before the first lookup has an
-// answer and whenever L4RA.BUN was not found: then everything resident counts.
+// Whether section i is off the retail list for where the car is, and so not drawn
+// even if resident. Always false without L4RA.BUN or before the first lookup.
 static bool visHidden(const World* w, int i) {
 	return w->visCurrent >= 0 && w->secVisible && !w->secVisible[i];
 }
 
-// The pager falling behind the car, measured (#270). A hole is any stretch of
-// frames in which a section on the current visible list, inside HOLE_RADIUS of
-// the car, has no model: that is road or building the player can be looking
-// at and see nothing where it should be. It is logged when it opens, with the
-// speed and what the loader was busy with, and again when it closes, with how
-// long it lasted -- which is the number the streaming work has to get to zero.
+// Logs the pager falling behind the car. A hole is any stretch of frames in which a
+// section on the current visible list, inside HOLE_RADIUS of the car, has no model:
+// road or building the player may see missing. It is logged when it opens, with the
+// speed and what the loader was busy with, and when it closes, with how long it lasted.
+// Also keeps the car's smoothed speed and last position.
 #define HOLE_RADIUS 150.0f
 
 static void holeTrack(World* w, const float pos[3]) {
@@ -3352,11 +3077,11 @@ static void holeTrack(World* w, const float pos[3]) {
 	}
 }
 
-// ---- The streaming order (TASKS.md #270 P1) ---------------------------------
+// ---- The streaming order ----------------------------------------------------
 //
-// See STREAM_* at the top and docs/retail_trackstreamer.md. Without visible
-// lists -- no L4RA.BUN -- or before the car has been found inside a drivable
-// section, the radius pager in world_update() runs instead, as it always did.
+// See STREAM_* at the top and docs/retail_trackstreamer.md. Without visible lists (no
+// L4RA.BUN), or before the car has been found inside a drivable section, the radius
+// pager in world_update() runs instead.
 
 // The drivable section a point is in, or -1. `hint` is tried first: a point
 // that moves a few metres a frame is nearly always still where it was.
@@ -3372,10 +3097,9 @@ static int visFind(const World* w, float x, float y, int hint) {
 int world_visible_loaded(const World* w, const float eye[3], u16* out, int max) {
 	if (!w || !w->vis || !eye || !out)
 		return 0;
-	// PORT: retail draws none of it while FindDrivableSection finds nothing,
-	// which the eye's outline gaps would turn into every lamp in the street
-	// blinking off for a frame as the camera swings over a kerb; the car's
-	// own drivable section stands in, as it does for the world's sections.
+	// PORT: retail draws no lamp flares while FindDrivableSection finds nothing. The
+	// eye passes through gaps between outlines, and every lamp in the street would
+	// blink off for a frame, so the car's own drivable section stands in.
 	int r = visFind(w, eye[0], eye[1], w->visCurrent);
 	if (r < 0)
 		r = w->visCurrent;
@@ -3395,12 +3119,11 @@ int world_visible_loaded(const World* w, const float eye[3], u16* out, int max) 
 	return n;
 }
 
-// AddCurrentStreamingSections (0x80205CE4): every section on `region`'s list
-// is wanted at `tier`, and a wanted one is stamped with this frame. PORT: a
-// listed section past DRAW_RADIUS is only read ahead. Retail loads the whole
-// list; the port draws nothing that far out but the far scenery, so loading
-// it as wanted would hold a loading screen up, or evict something on screen,
-// for geometry the fog has already turned to sky.
+// Marks every section on `region`'s list as wanted at `tier`, and stamps the wanted
+// ones with this frame (AddCurrentStreamingSections, 0x80205CE4). PORT: a listed
+// section past DRAW_RADIUS is only read ahead. Retail loads the whole list; the port
+// draws nothing that far out but the far scenery, so it is not worth holding up a
+// loading screen or evicting something on screen for.
 static void streamMark(World* w, int region, u8 tier, const float pos[3]) {
 	const VisRegion* g = &w->vis[region];
 	for (u32 k = 0; k < g->numVisible; k++) {
@@ -3416,17 +3139,18 @@ static void streamMark(World* w, int region, u8 tier, const float pos[3]) {
 	}
 }
 
+// Marks the lists of the drivable sections touching `region` for read-ahead.
 static void streamMarkNeighbours(World* w, int region, const float pos[3]) {
 	const VisRegion* g = &w->vis[region];
 	for (u32 k = 0; k < g->numNeigh; k++)
 		streamMark(w, w->visNeigh[g->firstNeigh + k], STREAM_PREFETCH, pos);
 }
 
-// DetermineStreamingSections (0x80205DF8), rebuilt every frame rather than on
-// a zone switch: the stamps are the LRU clock, and redoing the marks is a few
-// hundred byte writes. False when there is nothing to stream by -- no visible
-// lists, no drivable section found yet, or the car put down far from the last
-// one -- and the radius pager is to stand in.
+// Decides what every section is to the streamer this frame
+// (DetermineStreamingSections, 0x80205DF8). Redone every frame rather than on a zone
+// switch, because the stamps are the LRU clock and it is cheap. False when there is
+// nothing to stream by, and the radius pager is to stand in: no visible lists, no
+// drivable section found yet, or the car put down far from the last one.
 static bool streamTiers(World* w, const float pos[3], const float vel[3]) {
 	w->frame++;
 	w->vel[0] = vel ? vel[0] : 0.0f;
@@ -3439,12 +3163,10 @@ static bool streamTiers(World* w, const float pos[3], const float vel[3]) {
 	if (distSqToBoxXY(lo, hi, pos) > STREAM_STALE_M * STREAM_STALE_M)
 		return false;
 
-	// Far scenery is pinned once loaded, as it always was, so it is always
-	// worth reading: about 3 MB for all of it. The world animations' models
-	// (#239) are wanted outright: retail's are in the track's global bundle,
-	// there from the first frame, and as read-ahead WANIM's box -- the dummy
-	// spots the models are baked at -- would rank it by a meaningless
-	// distance, last of all from the south of the city.
+	// Far scenery is pinned once loaded, so it is always worth reading. The world
+	// animations' models are wanted outright, as retail has them from the first
+	// frame: WANIM's box is only the dummy spots the models are baked at, so ranking
+	// it by distance would be meaningless.
 	for (int i = 0; i < w->count; i++) {
 		WorldSection* s = &w->secs[i];
 		s->tier = (s->flags & SECTION_ANIM) ? STREAM_WANTED
@@ -3455,12 +3177,11 @@ static bool streamTiers(World* w, const float pos[3], const float vel[3]) {
 
 	const float vx = w->vel[0], vy = w->vel[1];
 	const float speed = sqrtf(vx * vx + vy * vy);
-	// GetPredictedZone. PORT: retail predicts only inside TrackPathManager
-	// zones of type 12 (TPZ_STREAMER_PREDICTION, trackpath.h), and takes the
-	// point only when its drivable section is one of that zone's own (up to
-	// four) and the line to it crosses none of the streamer's barrier lines.
-	// Neither field is decoded, so the port predicts everywhere -- which can
-	// only add to what is loaded, never take from it.
+	// GetPredictedZone: the drivable section 1.5 s ahead. PORT: retail predicts only
+	// inside TrackPathManager zones of type 12 (TPZ_STREAMER_PREDICTION,
+	// trackpath.h), and only to that zone's own sections with no streamer barrier line
+	// in the way. Neither field is decoded, so the port predicts everywhere, which can
+	// only add to what is loaded.
 	int pred = -1;
 	if (speed > 0.0f && speed <= STREAM_PREDICT_TOP) {
 		const float t = speed * STREAM_PREDICT_S > STREAM_PREDICT_CAP
@@ -3490,12 +3211,12 @@ static bool streamTiers(World* w, const float pos[3], const float vel[3]) {
 	return true;
 }
 
-// GetLoadingPriority (0x80206E74): the distance from the point 1 s ahead to
-// the section, discounted by up to STREAM_PRIO_DISCOUNT when the section lies
-// ahead and the car is fast, and that distance's 75 m bucket. Slower than
-// 1 m/s every section is bucket 0. PORT: retail measures to the section's
-// boundary outline and its centre; the port keeps outlines for the drivable
-// sections only, so it measures to the core box and the core box's centre.
+// A section's loading rank, lowest first (GetLoadingPriority, 0x80206E74): the
+// distance from the point 1 s ahead to the section, discounted by up to
+// STREAM_PRIO_DISCOUNT when it lies ahead and the car is fast. `bucket` gets that in
+// 75 m steps, 0..2; slower than 1 m/s every section is bucket 0. PORT: retail measures
+// to the section's outline and its centre; the port keeps outlines for the drivable
+// sections only, so it uses the core box and its centre.
 static float streamRank(const World* w, const WorldSection* s, const float pos[3],
 		int* bucket) {
 	const float vx = w->vel[0], vy = w->vel[1];
@@ -3534,11 +3255,11 @@ static float streamRank(const World* w, const WorldSection* s, const float pos[3
 	return r;
 }
 
-// AssignLoadingPriority (0x8020714C) and StartLoadingSections (0x80207208):
-// the wanted section with the lowest bucket x 100000 + tie-break goes first.
-// PORT: retail's tie-break (+0x20) is not decoded; the discounted distance
-// stands in. Read-ahead sections come after every wanted one, nearest first,
-// and not at all while world_prime() holds the loading screen up.
+// The next section to load, or -1: the wanted one with the lowest bucket x 100000 +
+// tie-break goes first (AssignLoadingPriority 0x8020714C, StartLoadingSections
+// 0x80207208). PORT: retail's tie-break (+0x20) is not decoded; the discounted distance
+// stands in. Read-ahead sections come after every wanted one, nearest first, and not
+// at all while world_prime() holds the loading screen up.
 static int streamPick(const World* w, const float pos[3]) {
 	int best = -1;
 	float bestKey = 0.0f;
@@ -3562,14 +3283,14 @@ static int streamPick(const World* w, const float pos[3]) {
 	return best;
 }
 
+// The most the world may hold with read-ahead and unwanted sections in it.
 static u32 streamCeiling(const World* w) {
 	return (u32)((u64)w->budget * STREAM_KEEP_PCT / 100);
 }
 
-// UnloadLeastRecentlyUsedSection (0x80205068): the resident section nobody
-// wants that was wanted longest ago. For a wanted load with none of those
-// left, the read-ahead section farthest away goes next. Far scenery and wanted
-// sections are never chosen; -1 when nothing can go.
+// Which section to evict, or -1: the resident one nobody wants that was wanted longest
+// ago (UnloadLeastRecentlyUsedSection, 0x80205068). For a wanted load with none of
+// those left, the read-ahead section farthest away. Never far scenery or a wanted one.
 static int streamVictim(const World* w, bool forWanted, const float pos[3]) {
 	int v = -1;
 	u32 oldest = 0;
@@ -3598,14 +3319,10 @@ static int streamVictim(const World* w, bool forWanted, const float pos[3]) {
 	return v;
 }
 
-// A load ran out of memory with the world inside its budget: the heap the
-// budget was sized from at world_open() has less in it now (a race's opponent
-// cars, its HUD), or is too broken up to give one pool the room the totals
-// promise. Either way what the world holds now is what memory turned out to
-// allow, so the budget comes down to just under it -- the wanted retry then
-// evicts what nobody wants to make room, and read-ahead stops short of the
-// line. Never below half of what world_open() sized, and world_retarget()
-// puts it back for the next place, whose heap is a different one.
+// Lowers the budget after a load ran out of memory while inside it, because the heap
+// it was sized from has less in it now, or is too broken up. It comes down to just
+// under what the world holds, so the retry evicts what nobody wants. Never below half
+// of what world_open() sized, and world_retarget() puts it back.
 static void streamShrink(World* w, const char* why) {
 	const u32 held = w->residentBytes + w->bankBytes;
 	u32 b = held - held / 16;
@@ -3619,10 +3336,9 @@ static void streamShrink(World* w, const char* why) {
 	w->streamFull = false;
 }
 
-// MakeSpaceInPool (0x802065E4), on the budget rather than on the largest free
-// block: room for section `best`, made by evicting. A wanted section may fill
-// the budget; a read-ahead one only STREAM_KEEP_PCT of it, and only by
-// evicting what nobody wants. False, with nothing loaded, when there is no
+// Makes room in the budget for section `best` by evicting (MakeSpaceInPool,
+// 0x802065E4). A wanted section may fill the budget; a read-ahead one only
+// STREAM_KEEP_PCT of it, and only by evicting what nobody wants. False when there is no
 // room to be had.
 static bool streamMakeRoom(World* w, int best, const float pos[3], bool* changed) {
 	const WorldSection* c = &w->secs[best];
@@ -3645,10 +3361,9 @@ static bool streamMakeRoom(World* w, int best, const float pos[3], bool* changed
 	return true;
 }
 
-// A resident section's empty texture slot (s->texMissing), filled once there
-// is memory for it: one texture a frame, between loads, read on this thread
-// the way bankAcquire() always could. The model holds the slot array itself,
-// so filling a slot is all it takes for the next frame to draw it.
+// Fills a resident section's empty texture slots (s->texMissing) once there is memory:
+// one texture a frame, between loads, read on this thread. The model holds the slot
+// array itself, so filling a slot is all it takes. True when it filled one.
 static bool texBackfill(World* w) {
 	for (int i = 0; i < w->count; i++) {
 		WorldSection* s = &w->secs[i];
@@ -3675,29 +3390,25 @@ static bool texBackfill(World* w) {
 	return false;
 }
 
-// ------------------------------------------------- arena compaction (#270)
+// ------------------------------------------------- arena compaction
 //
-// The arena breaks up however its two ends are kept apart: a race's sections
-// come and go in every size between 50 KB and 2.3 MB, and the textures with
-// them. On 2026-10-25 it held 12 MB free with no block over 1 MB, and C22 and
-// B26, wanted, would not fit. So blocks move (linarena.h): a resident
-// section's pools and a resident texture can each be copied somewhere else
-// between frames and repointed, which closes the gaps between them.
+// The arena breaks up as sections and textures of all sizes come and go, until a wanted
+// section does not fit although enough is free in total. So blocks move (linarena.h):
+// between frames a resident section's pools or a resident texture can be copied
+// somewhere else and repointed, which closes the gaps.
 //
-// What may move: a section's pools once it is published (s->model) -- the one
-// in flight is the loader's, its pools filled and walked by the worker -- and
-// a texture once it is valid; a pending one is the worker's to read into.
+// What may move: a section's pools once it is published (s->model), since the one in
+// flight is still being filled by the worker, and a texture once it is valid.
 
-// Bytes compaction may copy in one world_update(): for a wanted section that
-// does not fit, for a read-ahead one, and for keeping the run free between
-// loads. memcpy over the linear heap is in the hundreds of MB/s on the
-// console, so the first is a few ms, once, instead of a hole.
+// Bytes compaction may copy in one world_update(): for a wanted section that does not
+// fit, for a read-ahead one, and for keeping the run free between loads.
 #define COMPACT_WANTED_BYTES (2048u * 1024)
 #define COMPACT_AHEAD_BYTES  (512u * 1024)
 #define COMPACT_IDLE_BYTES   (256u * 1024)
 // streamTidy() rests this many frames after finding nothing it can move.
 #define TIDY_REST_FRAMES     60
 
+// Arena callback: whether the block at `p` may be moved now.
 static bool arenaCanMove(u32 tag, const void* p, void* user) {
 	World* w = (World*)user;
 	const u32 i = tag & ~TAG_KIND;
@@ -3716,6 +3427,7 @@ static bool arenaCanMove(u32 tag, const void* p, void* user) {
 	return false;
 }
 
+// Arena callback: repoints the owner of a block that has been copied.
 static void arenaMoved(u32 tag, void* from, void* to, void* user) {
 	World* w = (World*)user;
 	const u32 i = tag & ~TAG_KIND;
@@ -3725,6 +3437,7 @@ static void arenaMoved(u32 tag, void* from, void* to, void* user) {
 		model3d_relocate(w->secs[i].model, from, to);
 }
 
+// Moves blocks until there is a free run of `need` bytes, or `maxBytes` are copied.
 static ArenaRun streamCompact(World* w, u32 need, u32 maxBytes, u32* moved) {
 	const ArenaMover mv = { arenaCanMove, arenaMoved, w };
 	const ArenaRun r = arena_make_run(need, maxBytes, &mv, moved);
@@ -3735,9 +3448,9 @@ static ArenaRun streamCompact(World* w, u32 need, u32 maxBytes, u32* moved) {
 	return r;
 }
 
-// Between loads, the run put back before anything needs it: one step of at
-// most COMPACT_IDLE_BYTES a frame while the arena's largest free block is
-// short of runTarget and there is enough free in all to make one.
+// Puts the free run back between loads, before anything needs it: one step of at most
+// COMPACT_IDLE_BYTES a frame while the arena's largest free block is short of
+// runTarget and there is enough free in all to make one.
 static void streamTidy(World* w) {
 	if (!arena_active() || !w->runTarget || (s32)(w->frame - w->tidyWait) < 0)
 		return;
@@ -3765,15 +3478,12 @@ static void streamTidy(World* w) {
 		w->tidyWait = w->frame + TIDY_REST_FRAMES;
 }
 
-// MakeSpaceInPool's other half: the budget says there is room, and the arena
-// has to agree that the section's two pools will each find a block. When they
-// will not: an unwanted section whose eviction alone opens the room goes;
-// failing that, blocks move until there is a run for both pools (retail's
-// hole filling); failing that -- not enough free in all -- the section whose
-// eviction opens the longest run goes, among those streamVictim() would
-// allow. `mayEvict` is false for the radius pager, whose sections carry no
-// tiers to judge by. False, with nothing loaded, when this frame makes no
-// room, which it may still be making.
+// Makes the arena able to hold section `best`'s two pools, once the budget says there is
+// room. In order: evict an unwanted section whose going alone opens the room; move
+// blocks until there is a run for both pools (retail's hole filling); evict whichever
+// allowed section opens the longest run. `mayEvict` is false for the radius pager,
+// whose sections carry no tiers to judge by. False when this frame makes no room; it
+// may still be making it.
 static bool streamMakeFit(World* w, int best, bool mayEvict, bool* changed) {
 	if (!arena_active())
 		return true;
@@ -3862,10 +3572,9 @@ static bool streamMakeFit(World* w, int best, bool mayEvict, bool* changed) {
 	return true;
 }
 
-// A header the worker read ahead comes back in well under a millisecond, and
-// waiting that long for it here takes the section on to its geometry and
-// textures this frame instead of the next (#270 P6). Driving, every load
-// waited a frame at each of its three hand-offs: 40 ms of a median 100 ms.
+// Waits a moment for a header that was read ahead, which comes back in well under a
+// millisecond, so the section goes on to its geometry and textures this frame instead of
+// the next.
 #define LOADER_QUICK_POLLS 4
 #define LOADER_QUICK_NS    100000LL   // 0.1 ms
 static bool loaderQuick(World* w) {
@@ -3922,9 +3631,8 @@ bool world_update(World* w, const float pos[3], const float vel[3]) {
 		}
 	}
 
-	// A request in flight is either still reading -- in which case this frame
-	// does nothing more, which is the whole point of #176 -- or it has just
-	// come back and gets taken one step forward.
+	// A request in flight is either still reading, in which case this frame does
+	// nothing more, or it has just come back and gets taken one step forward.
 	Loader* L = &w->ld;
 	if (L->busy) {
 		if (!LightEvent_TryWait(&L->done)) {
@@ -3979,13 +3687,10 @@ bool world_update(World* w, const float pos[3], const float vel[3]) {
 		return changed;
 	}
 
-	// Budget. When the candidate does not fit, the farthest resident section
-	// makes way for it -- but only if it really is farther, otherwise a full
-	// world would evict the ground under the car to load a backdrop.
-	// The bank's uploaded pixels are linear memory the sections caused to be
-	// spent, so they belong in the same budget the section blobs are checked
-	// against -- otherwise a world whose geometry is small but whose art is
-	// not would sail past the cap.
+	// Budget. When the candidate does not fit, the farthest resident section makes way
+	// for it, but only if it really is farther, otherwise a full world would evict the
+	// ground under the car to load a backdrop. The bank's uploaded pixels count too:
+	// they are linear memory the sections caused to be spent.
 	while ((!(w->secs[best].flags & SECTION_FAR) &&
 	        w->residentNear >= WORLD_MAX_RESIDENT) ||
 	       w->residentBytes + w->bankBytes + w->secs[best].memBytes > w->budget) {
@@ -4012,17 +3717,10 @@ bool world_update(World* w, const float pos[3], const float vel[3]) {
 	return changed;
 }
 
-// The blocking form, for entering the world. There is nothing to keep smooth
-// behind the loading screen, and a first frame showing a single tile of a city
-// looks like a bug -- so here the request is waited out rather than left in
-// flight.
-//
-// What it waits on can be a 300 ms read, and the loading screen it sits behind
-// is animated -- so while it waits it draws that screen's next frame every
-// 100 ms through the hook main.c sets (#270 P4). A frame of it costs
-// about 9 ms on Azahar, and the worker is parked in the read meanwhile.
-// While the load pump is armed (loadpump.h, #303) the pump draws instead, as
-// often as its spacing allows.
+// The blocking form of world_update(), for behind a loading screen: the request is
+// waited out rather than left in flight. While it waits it keeps that screen animated,
+// one frame every 100 ms through the hook main.c sets, or as often as the load pump
+// allows while that is armed (loadpump.h).
 #define PRIME_TICK_TICKS ((u64)SYSCLOCK_ARM11 / 10)   // 100 ms
 #define PRIME_POLL_NS    1000000LL                     // 1 ms
 static void (*s_primeTick)(void*) = NULL;
@@ -4039,11 +3737,9 @@ bool world_prime(World* w, const float pos[3]) {
 	w->holeMute = true;
 	w->priming = true;
 	w->submitted = false;
-	// A section already in flight when the switch began -- free roam's last
-	// pick -- can finish inside this one world_update(), which then asks for
-	// nothing new. That is not "nothing left": the destination was not looked
-	// at yet. On 2026-10-25 it ended the race switch's page-in after C48, and
-	// D45, 118 m from the grid, was a hole on the first frame.
+	// A section already in flight when the switch began can finish inside this one
+	// world_update(), which then asks for nothing new. That is not "nothing left":
+	// the destination has not been looked at yet.
 	const bool inFlight = w->ld.busy || w->ld.binding;
 	const bool changed = world_update(w, pos, NULL);
 	w->holeMute = false;
@@ -4056,8 +3752,8 @@ bool world_prime(World* w, const float pos[3]) {
 	while (w->ld.busy || w->ld.binding) {
 		if (w->ld.busy) {
 			if (s_primeTick) {
-				// Polled rather than LightEvent_WaitTimeout(): on Azahar a
-				// timed wait woke 7 ms late per hand-off, 20 ms a section.
+				// Polled rather than LightEvent_WaitTimeout(), whose timed wait wakes
+				// several ms late on Azahar.
 				u64 last = svcGetSystemTick();
 				while (!LightEvent_TryWait(&w->ld.done)) {
 					// Under the load pump its own spacing decides (loadpump.h).
@@ -4080,11 +3776,11 @@ bool world_prime(World* w, const float pos[3]) {
 			commitSection(w);
 		}
 	}
-	// Not before: the read-ahead hint the loop above leaves is a wanted
-	// section too, as the next call will ask for.
+	// Not before the loop: streamPick() also chooses the read-ahead hint there, and
+	// it should be a wanted section too.
 	w->priming = false;
-	// Nothing left to ask for should mean nothing wanted is missing: a
-	// wanted section left out here is a hole on the first frame (#270).
+	// Nothing left to ask for should mean nothing wanted is missing; log it if one is,
+	// since it will be a hole on the first frame.
 	if (!more) {
 		int n = 0;
 		for (int i = 0; i < w->count; i++) {
@@ -4137,20 +3833,10 @@ void world_retarget(World* w, const float pos[3]) {
 
 // ------------------------------------------------------------- the frustum
 //
-// Until now drawing culled by distance alone, which on a 520 m radius means
-// every resident section around the car -- including the ten or so directly
-// behind the camera, and every far-scenery shell in the index unconditionally.
-// That is most of a frame's triangles submitted for nothing, and this GPU was
-// fill-bound on it: the frame's own submission cost measured 12 ms while
-// C3D_FrameEnd returned immediately and C3D_FrameBegin blocked for the rest of
-// a 33 ms frame, which is what being a frame behind the GPU looks like.
-//
-// The four side planes come straight out of the view-projection matrix: a point
-// is inside the clip volume when x+w, w-x, y+w and w-y are all >= 0, and each
-// of those is a row sum of the matrix. Near and far are left to the existing
-// distance test, which is what actually bounds the draw radius. The screen's
-// 90-degree rotation is already in the matrix, so nothing here has to know
-// about it.
+// The four side planes of the view, straight out of the view-projection matrix: a point
+// is inside when x+w, w-x, y+w and w-y are all >= 0, and each of those is a row sum of
+// the matrix. Near and far are left to the draw radius. The screen's 90-degree
+// rotation is already in the matrix.
 typedef struct {
 	float p[4][4];
 } Frustum;
@@ -4181,10 +3867,9 @@ static bool aabbOutside(const Frustum* f, const float lo[3], const float hi[3]) 
 	return false;
 }
 
-// How many sections the last world_draw() actually submitted, for the in-game
-// status overlay -- the resident count alone says nothing about frame cost.
+// How many sections the last world_draw() submitted, for the status overlay.
 static int s_drawnSections = 0;
-// Scenery instances drawn at their A and at their B model (#247).
+// Scenery instances the last world_draw() drew at their A and at their B model.
 static u32 s_drawnLodA = 0;
 static u32 s_drawnLodB = 0;
 // The view the instances' levels are picked from: world_set_lod_view().
@@ -4192,13 +3877,9 @@ static bool  s_lodViewSet = false;
 static float s_lodViewEye[3];
 static float s_lodViewFwd[3];
 static float s_lodViewH = 0.0f;
-// And what those sections cost once the sub-section cull (#68) has had its say.
-// The section count cannot show that any more: a section cut down to two of its
-// cells and one drawn whole both count as one section, so the only honest
-// measure of what the cull did is the calls and triangles that reached the GPU.
-// Snapshotted around world_draw()'s own loop rather than read from model3d.c
-// directly, so the car, the shadow and the skydome -- drawn outside it, with
-// the cull off -- stay out of the world's number.
+// Draw calls and triangles the last world_draw() sent the GPU. A snapshot of
+// model3d.c's counters taken there, so the car, the shadow and the skydome, which are
+// drawn elsewhere, are not in it.
 static u32 s_drawnCalls = 0;
 static u32 s_drawnTris = 0;
 
@@ -4213,10 +3894,10 @@ void world_drawn_lod(const World* w, u32* outA, u32* outB) {
 	if (outB) *outB = s_drawnLodB;
 }
 
-// CalculateH (Speed.elf 0x801d8bf8): 256 / tan(fov / 2), with the angle in the
-// game's 16-bit units and halved as an integer, and 10 if the tangent is 0.
-// The GameCube camera hands it +0xc4 (CreateViewMatricies), the same field
-// g_chase.fov carries.
+// Sets the view the levels of detail are picked from. s_lodViewH is retail's H, the
+// view distance in pixels (CalculateH, Speed.elf 0x801d8bf8): 256 / tan(fov / 2), with
+// the angle in the game's 16-bit units and halved as an integer, and 10 if the tangent
+// is 0.
 void world_set_lod_view(const World* w, const float eye[3], const float fwd[3],
 		float fovU16) {
 	(void)w;
@@ -4232,16 +3913,11 @@ void world_set_lod_view(const World* w, const float eye[3], const float fwd[3],
 	s_lodViewSet = true;
 }
 
-// CarRenderInfo::Render (Speed.elf 0x80239018) sizes the car with
-// eView::GetPixelSize (0x800cd580) at a radius of 3 m, returns before drawing
-// anything at 3 pixels or fewer, and otherwise steps down from its minimum
-// level while the size is under that level's CarBodyLodSwapSize (0x8033f0a0:
-// 120, 45, 20, 0). GetPixelSize: nothing behind the camera by more than the
-// radius; past half a radius in front of the sphere, radius * H over the
-// distance to it, and 2H closer than that. The wheels' clamp to C is in the
-// model (carkit.c), the airborne car's D to C is main.c's carAirLod, and the
-// split-screen 0.7 scale has no screen to apply to.
+// A car's size on screen in pixels, from a sphere of CAR_LOD_RADIUS (eView::GetPixelSize,
+// Speed.elf 0x800cd580): 0 when it is behind the camera by more than the radius, else
+// radius * H over the distance to the sphere, and 2H when closer than half a radius.
 #define CAR_LOD_RADIUS 3.0f
+// The size a car must keep to stay at levels A..D (CarBodyLodSwapSize, 0x8033f0a0).
 static const int kCarLodSwap[4] = { 120, 45, 20, 0 };
 int world_car_pixels(const World* w, const float pos[3]) {
 	(void)w;
@@ -4262,6 +3938,8 @@ int world_car_pixels(const World* w, const float pos[3]) {
 	return P;
 }
 
+// A car's level of detail: steps down from `minLod` while it is under that level's swap
+// size, and -1 (not drawn) at 3 pixels or fewer (CarRenderInfo::Render, 0x80239018).
 int world_car_lod(const World* w, const float pos[3], int minLod) {
 	if (!s_lodViewSet || s_dbgNearLod || !pos)
 		return minLod;
@@ -4274,6 +3952,7 @@ int world_car_lod(const World* w, const float pos[3], int minLod) {
 	return lod;
 }
 
+// PORT: traffic's own swap sizes, each one step further out than retail's.
 static const int kTrafficLodSwap[4] = { 45, 20, 8, 0 };
 int world_traffic_lod(const World* w, const float pos[3], int minLod) {
 	if (!s_lodViewSet || s_dbgNearLod || !pos)
@@ -4305,61 +3984,32 @@ void world_drawn_submitted(const World* w, u32* outCalls, u32* outTris) {
 
 // ---------------------------------------------------------------- GPU kicks
 //
-// TASKS.md #68. citro3d does not start the GPU on a frame until C3D_FrameEnd(),
-// and C3D_FrameBegin() waits for the GPU to finish before the next frame is
-// recorded, since there is one command buffer. So the CPU's build and the
-// GPU's draw add up instead of overlapping: in the card's densest views a
-// 4-6 ms build, then 13-15 ms of GPU, for 18-21 ms a frame. world_draw()
-// hands the GPU what has been recorded so far every KICK_TICKS of recording
-// instead. C3D_FrameSplit() closes the list off and queues it, which citro3d's
-// own C3D_SyncDisplayTransfer() also does mid-frame, and gxCmdQueueRun()
-// starts the queue on it rather than leaving that to C3D_FrameEnd(). The GPU
-// then works through the sky and the first sections while the CPU is still
-// recording the rest, and the frame costs about the larger of the two rather
-// than their sum.
+// Starts the GPU on a frame while the CPU is still recording it. citro3d on its own
+// starts the GPU only at C3D_FrameEnd(), and C3D_FrameBegin() waits for it to finish, so
+// the CPU's build and the GPU's draw add up. With kicks, world_draw() closes the command
+// list every KICK_TICKS of recording (C3D_FrameSplit) and runs the queue on it, so the
+// two overlap and the frame costs about the larger of them.
 //
-// C3D_FrameEnd(0) flushes the whole linear heap out of the CPU's cache before
-// it runs the queue, so the first kick does that flush, before the GPU reads
-// anything: a section committed this frame, its cull cells' index rewrite, a
-// sky swapped in -- nothing written to the heap since the last frame has been
-// flushed yet.
+// Cache: C3D_FrameEnd(0) flushes the whole linear heap before it runs the queue. The
+// first kick has to do that instead, before the GPU reads anything written since the
+// last frame.
 //
-// C3D_FrameEnd() itself has to find the queue stopped, as it always did.
-// It queues the last list, then the display transfers, then sets the flags
-// its queue-finished callback reads -- swap the screens, stop the GPU timer
-// -- and only then runs the queue. A queue already running starts each entry
-// the moment it is queued, and one that runs dry before the flags are set
-// finishes the frame without them: the swap waits for the next frame's first
-// kick, a frame late. On Azahar, whose GPU is all but instant, that was every
-// frame. So world_gpu_frame_end() waits for the kicked lists to finish and
-// stops the queue (libctru's gxCmdQueueStop() on an idle queue just
-// deactivates it), and C3D_FrameEnd() then queues and runs the rest exactly as
-// before. The CPU's wait there is time it would spend in C3D_FrameBegin()'s
-// wait anyway, and the heap flush for what was drawn after world_draw()
-// (citro2d's vertices, above all) is done first, while the GPU is still busy,
-// rather than inside C3D_FrameEnd() while it sits idle.
+// End of frame: C3D_FrameEnd() must find the queue stopped. It queues the last list and
+// the display transfers, then sets the flags its queue-finished callback reads (swap the
+// screens, stop the GPU timer), then runs the queue. On a queue already running, the
+// entries could finish before the flags are set and the swap would come a frame late. So
+// world_gpu_frame_end() flushes, waits for the kicked lists and stops the queue first.
+// Between kicks the queue running dry is harmless, since the flags are not set yet.
 //
-// Between kicks the queue running dry does nothing: the callback's flags are
-// not set until C3D_FrameEnd(). The queue holds 32 entries a frame
-// (C3D_Init()'s; one more is a svcBreak), and the clears, KICK_MAX kicks, the
-// last list and the two display transfers are well inside that.
-// #349: the env map kicks after each face and after its fold
-// (world_gpu_kick_clean()), so the GPU draws them while the CPU records the
-// next face and the road's reflection. KICK_MAX counts those too: three faces
-// and the fold on an ordinary frame, hence 12 and not 8. The queue then holds
-// at most the clears, 12 kicks, world_draw()'s first kick for each eye, the
-// last list and the transfers -- still well inside 32.
-// #521 round 3: the road's reflection kicks twice as it is recorded
-// (world_gpu_kick_early()), so 14: the queue then holds at most the clears,
-// 14 kicks, world_draw()'s first for each eye, the light trails' and the
-// smear's copies, the last list and the transfers -- about 24, inside 32.
+// KICK_MAX: the queue holds 32 entries a frame (C3D_Init()'s; one more is a svcBreak).
+// The clears, KICK_MAX kicks (the env map's and the reflection's count too),
+// world_draw()'s first for each eye, the light trails' and the smear's copies, the last
+// list and the transfers come to about 24.
 #define KICK_TICKS (SYSCLOCK_ARM11 / 2000)   // 0.5 ms of recording a list
 #define KICK_MAX   14
 
-// citro3d's context (citro3d's internal.h). Its first member is the
-// gxCmdQueue_s that C3D_Init() binds to GX, and that member is what citro3d's
-// own C3D_FrameBegin() and C3D_SyncDisplayTransfer() pass to libctru's
-// gxCmdQueue calls, so it is all a kick needs.
+// citro3d's context (its internal.h). The first member is the gxCmdQueue_s that
+// C3D_Init() binds to GX, which is all a kick needs.
 extern gxCmdQueue_s __C3D_Context;
 extern u32 __ctru_linear_heap;
 extern u32 __ctru_linear_heap_size;
@@ -4369,19 +4019,15 @@ static int  s_kicks;        // this frame's, until world_gpu_frame_end()
 static u64  s_kickFirst;    // the first one's tick
 static u64  s_kickLast;     // the last one's
 
-// #345: what the whole-heap cache flushes below cost the CPU, read (and
-// cleared) by the profiler. Azahar has no data cache to clean, so only a
-// console run says anything here.
+// What the whole-heap cache flushes below cost the CPU, read and cleared by the
+// profiler. Azahar has no data cache, so only a console gives real numbers.
 static u64 s_flushTicks;
 static u32 s_flushes;
-// #352: the GPU only needs the CPU's dirty lines written back, so the heap is
-// cleaned (svcStoreProcessDataCache, straight to the kernel), not cleaned and
-// invalidated through GSP's IPC (GSPGPU_FlushDataCache). The invalidate threw
-// away every cached line just before the batch walk ran, so the walk started
-// cold -- and the walk's tables are not even in the linear heap. Every place
-// the CPU reads what the GPU or a DMA wrote invalidates its own range already
-// (the shot grabs, the reflection and stereo reads, mvd_player).
-// DbgGspFlush=1 goes back to the GSP flush; a refused svc falls back to it too.
+// Writes the CPU's cached lines of the linear heap back for the GPU to read. It only
+// cleans the cache (svcStoreProcessDataCache): the GSP flush also invalidates it, which
+// would make the batch walk that follows start cold. Code that reads what the GPU or a
+// DMA wrote must therefore invalidate its own range. DbgGspFlush=1, or the svc being
+// refused, uses the GSP flush.
 static bool s_gspFlush = false;
 void world_set_gsp_flush(bool on) {
 	s_gspFlush = on;
@@ -4406,9 +4052,9 @@ void world_flush_stats(u64* ticks, u32* count) {
 	s_flushes = 0;
 }
 
-// #553: the GPU's idle stretches inside a frame -- a kick that finds the
-// queue already drained waited on the CPU since the queue's last list ended.
-// citro3d's own queue callback (the swap) is chained, not replaced.
+// The GPU's idle time inside a frame: a kick that finds the queue already drained means
+// the GPU has been waiting on the CPU since its last list ended. citro3d's own queue
+// callback (the screen swap) is chained, not replaced.
 static void (*s_qcbNext)(gxCmdQueue_s*);
 static volatile u64 s_qDrainedAt;
 static u64 s_gpuIdleTicks;
@@ -4423,6 +4069,7 @@ u64 world_gpu_idle_take(void) {
 	return t;
 }
 
+// Closes the command list recorded so far and starts the GPU on it.
 static void gpuKick(void) {
 	const u64 now = svcGetSystemTick();
 	if (__C3D_Context.callback != queueDrained) {
@@ -4445,9 +4092,8 @@ void world_set_gpu_kicks(bool on) {
 	s_gpuKicks = on;
 }
 
-// Unlike world_draw()'s, this one's list can hold draws of vertices the CPU
-// wrote after the frame's first kick -- the shadows, the lights, the neon --
-// so it flushes the heap every time, not only on the first.
+// Flushes the heap every time, not only on the frame's first kick: this list can hold
+// draws of vertices the CPU wrote since then (the shadows, the lights, the neon).
 void world_gpu_kick(void) {
 	if (!s_gpuKicks)
 		return;
@@ -4487,22 +4133,18 @@ void world_draw(const World* w, const C3D_Mtx* vp, const float pos[3],
 		float ambient, float gain, float invGamma) {
 	if (!w)
 		return;
-	// The sky and the clears are already down: the GPU can start on those.
-	// A kick before this one (the env map's, #349, or the left eye's walk)
-	// has run lists while the CPU went on writing the heap -- the reflection's
-	// and the cars' vertices, the shadows -- so this one flushes again.
+	// The sky and the clears are already recorded, so the GPU can start on those. An
+	// earlier kick (the env map's, or the left eye's) may have run while the CPU went on
+	// writing vertices, so this one flushes again.
 	if (s_gpuKicks)
 		world_gpu_kick();
 	Frustum fr;
 	frustumFromVp(vp, &fr);
-	// The same four planes the section test below uses, handed down to the
-	// per-batch and per-cell tests inside each section (TASKS.md #68). They are
-	// world-space, which is only true for geometry that is already in world
-	// space -- so they are cleared again at the end of the loop, before the
-	// shadow, the car or anything else drawn through a model matrix of its own
-	// gets to model3d.c with boxes in model space.
+	// The same four planes the section test below uses, handed down to the per-batch and
+	// per-cell tests inside each section. They are in world space, so they are cleared
+	// again before anything with a model matrix of its own is drawn.
 	model3d_set_cull_planes(s_dbgNoCull ? NULL : fr.p);
-	// DbgNearLod draws every instance at its A model, as before #247.
+	// DbgNearLod draws every instance at its A model.
 	if (s_lodViewSet && !s_dbgNearLod)
 		model3d_set_lod_view(s_lodViewEye, s_lodViewFwd, s_lodViewH);
 	else
@@ -4513,27 +4155,20 @@ void world_draw(const World* w, const C3D_Mtx* vp, const float pos[3],
 	s_instLooks = WORLD_INST_LOOKS;
 	model3d_reset_draw_stats();
 	int drawn = 0;
-	// Two visits over the draw list, not one over each section (TASKS.md
-	// #245). model3d.h's Model3DPhase says why: a section is one model, so
-	// per-model opaque-then-blended still lets section A's neon race barriers
-	// blend before section B's buildings are in the depth buffer, and the
-	// barriers then glow through them. Every section's opaque geometry goes
-	// down first, then every section's blended geometry, which is the same
-	// split the batch loop already did, widened to the whole world.
+	// Two visits over the draw list: every section's opaque geometry first, then every
+	// section's blended geometry. Going section by section would blend one section's neon
+	// barriers before the next one's buildings are in the depth buffer, and they would
+	// glow through them (model3d.h, Model3DPhase). The visibility tests simply run
+	// twice; they are far cheaper than the draws they gate.
 	//
-	// The visibility tests run twice rather than being cached in a list: they
-	// are a vis lookup, a box distance and four plane tests over at most
-	// WORLD_MAX_RESIDENT sections plus the pinned far scenery, which is far
-	// cheaper than the draw they gate and keeps the two visits provably
-	// identical.
-	// The sections' positions relative to the camera (model3d.h, #376).
+	// Section positions are taken relative to the camera (model3d.h).
 	model3d_set_world_origin(s_lodViewSet ? s_lodViewEye : pos);
-	model3d_beam_defer(true);   // #412
+	model3d_beam_defer(true);
 	for (int phase = 0; phase < 2; phase++) {
 		const Model3DPhase ph = phase == 0 ? MODEL3D_PHASE_OPAQUE
 			: MODEL3D_PHASE_BLENDED;
-		// The beam queued over the opaque phase goes down before anything
-		// blends over it (#412).
+		// The beam queued during the opaque phase goes down before anything blends
+		// over it.
 		if (ph == MODEL3D_PHASE_BLENDED)
 			model3d_beam_flush(vp);
 		for (int i = 0; i < w->count; i++) {
@@ -4553,14 +4188,11 @@ void world_draw(const World* w, const C3D_Mtx* vp, const float pos[3],
 				continue;
 			if (aabbOutside(&fr, s->bbmin, s->bbmax))
 				continue;
-			// Only read for a pack with no instance table (see the note at
-			// the top): its pinned far-scenery sections take their B models,
-			// its street tiles their A. A section with a table picks per
-			// instance and ignores this.
+			// Only read for a section with no instance table: far scenery takes its B
+			// models, street tiles their A. With a table the level is picked per
+			// instance and this is ignored.
 			const bool farLod = (s->flags & SECTION_FAR) != 0;
-			// A wholly opaque section has nothing for the second visit, which
-			// is most of them -- skipping saves the shader bind and the
-			// uniform writes that a draw of nothing would still cost.
+			// Most sections are wholly opaque and have nothing for the second visit.
 			if (ph == MODEL3D_PHASE_BLENDED && !model3d_has_blended(s->model))
 				continue;
 			model3d_draw_scene_lod_phase(s->model, vp, ambient, gain, invGamma,
@@ -4575,9 +4207,8 @@ void world_draw(const World* w, const C3D_Mtx* vp, const float pos[3],
 	}
 	model3d_beam_flush(vp);   // no-op when the blended phase flushed it
 	model3d_set_world_origin(NULL);
-	// The props a car knocked loose (#318), each through a matrix of its own,
-	// so with the world-space planes off. The LOD view stays: each picks its
-	// level where it is now.
+	// The props a car knocked loose, each through a matrix of its own, so with the
+	// world-space planes off. The LOD view stays, for each to pick its level.
 	model3d_set_cull_planes(NULL);
 	if (s_propDraw)
 		s_propDraw(w, vp, ambient, gain, invGamma, s_propDrawUd);
@@ -4587,14 +4218,11 @@ void world_draw(const World* w, const C3D_Mtx* vp, const float pos[3],
 	s_drawnSections = drawn;
 }
 
-// One face of the car's env map (TASKS.md #166). The GameCube's env pass
-// (elRenderEnvMapFaces) renders each face through its own eView, and
-// DrawAScenery's 0x1000 mask then draws an instance only when it has flag
-// 0x40 and not 0x10, at its Z model (B with 0x400) and at P >= 32 with the
-// face camera's H, 256 at 90 degrees: model3d.c's env view. The sections are
-// the player view's, the car's vis list and DRAW_RADIUS around the eye, cut
-// to the face's frustum; nothing but scenery with an env table goes in.
-// Returns the triangles submitted.
+// Draws the scenery for one face of the car's env map and returns the triangles
+// submitted. The sections are the player view's, cut to the face's frustum, and only
+// those with an env table. Which instances draw, and at which model, is model3d.c's env
+// view: retail's 0x1000 mask with the face camera's H, 256 at 90 degrees
+// (elRenderEnvMapFaces, DrawAScenery).
 u32 world_draw_env(const World* w, const C3D_Mtx* vp, const float eye[3],
 		const float fwd[3], float ambient, float gain, float invGamma) {
 	if (!w)
@@ -4640,15 +4268,11 @@ u32 world_draw_env(const World* w, const C3D_Mtx* vp, const float eye[3],
 	return tris1 - tris0;
 }
 
-// The scenery of the road's reflection (#296, reflection.h). eDisplayFrame's
-// views 4 and 5 are culled through SetupSceneryCullInfo(view, 0x800) with the
-// player camera's frustum and H, and DrawAScenery under 0x800 draws the env
-// set (0x40 and not 0x10, at the Z model) through each instance's matrix with
-// its row 2 negated -- each prop upside down about its own origin's plane --
-// less the 0x400 terrain StuffScenery's 8 leaves out. So the sections are
-// world_draw()'s, the culling is the real boxes' in the real frustum, and
-// model3d.c's reflection view does the rest. `vp` is the player's. Returns
-// the triangles submitted; `outMirrors` the mirror changes they took.
+// Draws the scenery of the road's reflection (reflection.h) and returns the triangles
+// submitted; `outMirrors` gets the mirror changes they took. The sections are
+// world_draw()'s, culled by their real boxes in the player's frustum `vp`. model3d.c's
+// reflection view then draws the env set less the terrain, each instance upside down
+// about its own origin's plane (eDisplayFrame's views 4 and 5, DrawAScenery under 0x800).
 u32 world_draw_reflection(const World* w, const C3D_Mtx* vp, const float pos[3],
 		float ambient, float gain, float invGamma, u32* outMirrors) {
 	if (outMirrors)
@@ -4754,12 +4378,9 @@ void world_set_draw_debug(bool noFarScenery, bool nearLod, bool noCull) {
 bool world_spawn(const World* w, float out[3], float* outYaw) {
 	if (!w || !w->count)
 		return false;
-	// The densest street tile wins -- most vertices per square metre of
-	// footprint. That is a downtown block with buildings and props on it
-	// rather than an empty ramp or a stretch of freeway, so the car starts
-	// somewhere that looks like the city instead of somewhere technically
-	// valid. Far-scenery sections are skipped outright: their centre is out
-	// over the rooftops, not on a road.
+	// The densest street tile wins, by vertices per square metre of footprint: a
+	// downtown block rather than an empty ramp or a stretch of freeway. Far scenery is
+	// skipped, since its centre is out over the rooftops.
 	int best = -1;
 	float bestDensity = -1.0f;
 	for (int i = 0; i < w->count; i++) {
@@ -4781,16 +4402,11 @@ bool world_spawn(const World* w, float out[3], float* outYaw) {
 	const WorldSection* s = &w->secs[best];
 	out[0] = (s->coremin[0] + s->coremax[0]) * 0.5f;
 	out[1] = (s->coremin[1] + s->coremax[1]) * 0.5f;
-	// Z is the section's floor, not its middle: the box's top is roof height.
-	// It is not necessarily the street either -- a section that carries an
-	// underpass has its floor down in the tunnel -- but picking the surface
-	// under a given point is ground clamping, which is TASKS.md #3.
+	// Z is the section's floor, since the box's top is roof height. It is not always the
+	// street: a section with an underpass has its floor down in the tunnel.
 	out[2] = s->bbmin[2];
 
-	// Face the middle of the world. With the whole track converted this is no
-	// longer load-bearing the way it was when only a corner of L4RA existed
-	// and yaw 0 drove straight off the edge of the data, but it still beats
-	// picking an axis: from a tile near the edge of Bayview it points inland.
+	// Face the middle of the world, so that a tile near the edge points inland.
 	if (outYaw) {
 		float cx = (w->bbmin[0] + w->bbmax[0]) * 0.5f - out[0];
 		float cy = (w->bbmin[1] + w->bbmax[1]) * 0.5f - out[1];
@@ -4801,25 +4417,23 @@ bool world_spawn(const World* w, float out[3], float* outYaw) {
 	return true;
 }
 
-// world_ground_z() for either of topology's coordinates: the car's, or the
-// camera's for the ground under the eye (#238).
+// The ground height under `pos` for either topology coordinate: the car's, or the
+// camera's for the ground under the eye.
 static bool groundZ(const World* w, int coord, const float pos[3], float headroom,
 	float* outZ)
 {
 	if (!w)
 		return false;
-	// Every resident section whose box covers the point gets asked, not just
-	// the smallest one: section boxes overlap along their seams, and at a
-	// seam the road under the car belongs to whichever tile happens to own
-	// that triangle. Taking the highest answer also picks the overpass deck
-	// over the street beneath it once the car is up on the deck, because the
-	// street is then below `zMax` too and the deck is the higher of the two.
+	// Every resident section whose box covers the point is asked, because boxes overlap
+	// along their seams and the road there belongs to whichever tile owns the triangle.
+	// Taking the highest answer below `zMax` also picks an overpass deck over the street
+	// beneath it once the car is on the deck.
 	bool hit = false;
 	float best = 0.0f;
 	const float zMax = pos[2] + headroom;
 
-	// With topology there is one answer and it does not depend on what is
-	// paged in, so the section loop is gone: see world_ground_probe().
+	// The topology gives one answer whatever is paged in; the section loop below is the
+	// fallback for a pack without it.
 	if (w->topo) {
 		const float xy[2] = { pos[0], pos[1] };
 		if (topo_ground_probe(w->topo, coord, xy, 1, zMax, &best, &hit, NULL, NULL) &&
@@ -4853,12 +4467,9 @@ bool world_ground_z(const World* w, const float pos[3], float headroom, float* o
 	return groundZ(w, TOPO_COORD_CAR, pos, headroom, outZ);
 }
 
-// Batched sibling of world_ground_z(). Same rule about which sections get
-// asked, but the points are handed to each section together, so four wheel
-// contacts cost one pass over its triangles instead of four.
-//
-// outZ/outHit are initialised here and then accumulated across sections, so a
-// car straddling a seam gets the highest surface from either side per wheel.
+// Batched world_ground_z(): the points are handed to each section together, so four
+// wheel contacts cost one pass over its triangles instead of four. Results accumulate
+// across sections, so a car straddling a seam gets the highest surface per wheel.
 // Returns how many of the points found ground.
 int world_ground_probe(const World* w, const float* xy, int n, float zMax,
 	float* outZ, bool* outHit, float* outN)
@@ -4866,6 +4477,7 @@ int world_ground_probe(const World* w, const float* xy, int n, float zMax,
 	return world_ground_probe_coord(w, TOPO_COORD_CAR, xy, n, zMax, outZ, outHit, outN, NULL);
 }
 
+// world_ground_probe() for any topology coordinate, with the terrain types as well.
 int world_ground_probe_coord(const World* w, int coord, const float* xy, int n,
 	float zMax, float* outZ, bool* outHit, float* outN, signed char* outTerrain)
 {
@@ -4893,13 +4505,10 @@ int world_ground_probe_coord(const World* w, int coord, const float* xy, int n,
 		if (py < yLo) yLo = py; else if (py > yHi) yHi = py;
 	}
 
-	// #236. Retail does not stand the car on the mesh it draws; it stands it
-	// on the TopologyTree, which marks which surfaces are road and which are
-	// only there for the solver -- roof tops, verges behind fences, the
-	// insides of buildings. The drawn mesh carries no such distinction, so
-	// the two are never mixed: letting the old scan contribute anywhere would
-	// put the car back on the geometry this replaced, and it is resident in
-	// full, so there is no seam for it to fall through either.
+	// Retail stands the car on the TopologyTree, not on the mesh it draws. The tree
+	// marks which surfaces are road and which are only there for the solver (roof tops,
+	// verges behind fences, the insides of buildings), and the drawn mesh does not, so
+	// the two are never mixed.
 	if (w->topo) {
 		topo_ground_probe(w->topo, coord, xy, n, zMax, outZ, outHit, outN, outTerrain);
 	} else {
@@ -4923,23 +4532,14 @@ int world_ground_probe_coord(const World* w, int coord, const float* xy, int n,
 
 // ------------------------------------------------------------- wall collision
 //
-// One gather, then a resolve (TASKS.md #137, #141). The gather is the
-// expensive half -- a scan of every resident section the car is over -- so it
-// runs once per frame over a radius wide enough to cover the whole of that
-// frame's travel, and the resolve then walks the move in substeps against the
-// handful of segments that came back. Doing it the other way round, gathering
-// per substep, is the same scan four to sixteen times for the same answer.
+// One gather, then a resolve. The gather is the expensive half, so it runs once per
+// frame over a radius that covers the whole of that frame's travel. The resolve then
+// walks the move in substeps against the few segments that came back; without substeps a
+// fast car, which covers more than its own width in a frame, would pass through a wall.
 //
-// The car is resolved as its own oriented footprint rather than as a circle.
-// A circle the size of a car cannot fit down a lane between two parked cars
-// and cannot be parallel-parked against a kerb, and it hits a wall with the
-// same nose-on normal no matter how obliquely it was travelling, so glancing
-// blows were as expensive as head-on ones. The box is the real body box out of
-// the car record, so a Hummer does not fit where a Miata does.
-//
-// Substepping is not optional: at speed the car covers more than its own width
-// in a frame, and a single test at the destination would put it straight
-// through a facade without ever being inside one.
+// The car is its own oriented footprint, from the body box in the car record, rather
+// than a circle: a circle would not fit between two parked cars, and would hit every wall
+// nose-on however shallow the angle.
 #define COLLIDE_MAX_WALLS   192
 #define COLLIDE_MAX_STEPS    16
 #define COLLIDE_ITERATIONS    4
@@ -4947,14 +4547,10 @@ int world_ground_probe_coord(const World* w, int coord, const float* xy, int n,
 
 static Model3DWall s_walls[COLLIDE_MAX_WALLS];
 
-// One separating-axis test between the car's oriented footprint and one wall
-// segment (TASKS.md #141). In 2D the only candidate axes are the box's two and
-// the segment's own normal, and the axis with the least overlap gives both the
-// shortest way out and the direction the wall faces -- which is why this one
-// routine can feed the resolver its push and the physics its contact normal.
-//
-// Returns false when the two are apart, which is the common case, and bails on
-// the first separating axis it finds rather than scoring all three.
+// Separating-axis test between the car's oriented footprint and one wall segment. In 2D
+// the candidate axes are the box's two and the segment's normal, and the one with the
+// least overlap gives the shortest way out, returned in outPx/outPy. False when the two
+// are apart.
 static bool boxSegPush(float cx, float cy, float fx, float fy,
 	float halfL, float halfW, const Model3DWall* seg,
 	float* outPx, float* outPy)
@@ -4977,9 +4573,7 @@ static bool boxSegPush(float cx, float cy, float fx, float fy,
 	float bestDepth = 1e30f, bestX = 0.0f, bestY = 0.0f;
 	for (int i = 0; i < naxes; i++) {
 		float ux = axu[i], uy = axv[i];
-		// The box projects to a symmetric interval whose half-width is the sum
-		// of its extents projected on the axis; the segment projects to the
-		// span of its two ends.
+		// The box projects to a symmetric interval, the segment to the span of its ends.
 		float r = halfL * fabsf(fx * ux + fy * uy) +
 		          halfW * fabsf(rx * ux + ry * uy);
 		float cp = cx * ux + cy * uy;
@@ -4988,9 +4582,8 @@ static bool boxSegPush(float cx, float cy, float fx, float fy,
 		float lo = pa < pb ? pa : pb;
 		float hi = pa < pb ? pb : pa;
 
-		// How far the box would have to move along +u, and along -u, to clear
-		// the segment on this axis. Either being non-positive means the axis
-		// already separates them, and then nothing else needs testing.
+		// How far the box would have to move along +u, and along -u, to clear the
+		// segment. Either being non-positive means this axis separates them.
 		float dPos = hi - (cp - r);
 		float dNeg = (cp + r) - lo;
 		if (dPos <= 0.0f || dNeg <= 0.0f)
@@ -5010,18 +4603,14 @@ static bool boxSegPush(float cx, float cy, float fx, float fy,
 	return true;
 }
 
-// Where on the footprint a segment it overlaps is touching it, as an offset from
-// the footprint's centre (TASKS.md #150). Retail applies its wall impulse at the
-// contact point (Contact::CollisionImpulse, Speed.elf 0x801b24f4), and the lever
-// arm is what turns a car that clips a wall nose-first back along it; an impulse
-// through the centre only ever slows it.
+// Where on the footprint an overlapping segment touches it, as an offset from the
+// footprint's centre. Retail applies its wall impulse at the contact point
+// (Contact::CollisionImpulse, Speed.elf 0x801b24f4), and that lever arm is what turns a
+// car clipping a wall nose-first back along it.
 //
-// The point is the average of the box corners that are through the wall's line
-// within the segment's span and the segment ends that are inside the box. Flat
-// against a wall that is two corners and so the middle of that side; a corner
-// into a wall is the corner; the end of a wall poking into a door is the end.
-// Called only for a push that is being kept, so the cost is per hit, not per
-// segment tested.
+// The point is the average of the box corners that are through the wall's line within
+// the segment's span, and the segment ends that are inside the box. Flat against a wall
+// that comes to the middle of that side.
 static void boxSegContact(float cx, float cy, float fx, float fy,
 	float halfL, float halfW, const Model3DWall* seg, float px, float py,
 	float* outAx, float* outAy)
@@ -5064,27 +4653,22 @@ static void boxSegContact(float cx, float cy, float fx, float fy,
 		*outAy = sy / (float)k - cy;
 		return;
 	}
-	// Nothing qualified, which only a grazing touch at an end can manage: the
-	// corner furthest into the push is as good an answer as any.
+	// Nothing qualified, which only a grazing touch at an end can manage: use the corner
+	// furthest into the push.
 	float sl = (fx * px + fy * py) > 0.0f ? -halfL : halfL;
 	float sw = (rx * px + ry * py) > 0.0f ? -halfW : halfW;
 	*outAx = fx * sl + rx * sw;
 	*outAy = fy * sl + ry * sw;
 }
 
-// Pushes the footprint out of every segment it overlaps, repeatedly, because
-// clearing one wall of a corner usually buries the car in the other. The push
-// is along the shortest way out, so the part of the motion running parallel to
-// the wall survives it -- that is the slide.
+// Pushes the footprint out of every segment it overlaps, repeatedly, because clearing
+// one wall of a corner usually buries the car in the other. Each push is along the
+// shortest way out, so the motion parallel to the wall survives: that is the slide.
 //
-// Reports the direction of the DEEPEST push as the contact normal: that is the
-// wall the car actually drove into, as opposed to a kerb it was already
-// brushing, and it is what carsim uses to decide how much speed the hit costs.
-// The same push's contact point goes with it, as an arm from the centre.
-//
-// A wall stops the box only where its face stands in the body band [zRef,
-// zHi] at the contact (TASKS.md #280): its band at each end, along the wall
-// to where the push meets it.
+// The deepest push's direction is reported as the contact normal, since that is the wall
+// the car drove into rather than one it was already brushing, with its contact point as
+// an arm from the centre. A sloping wall only stops the box where its face stands in the
+// body band [zRef, zHi] at the point of contact.
 static bool resolveBox(const Model3DWall* walls, int n, float fx, float fy,
 	float halfL, float halfW, float* x, float* y, float zRef, float zHi,
 	float* deepest, float* outNx, float* outNy, float* outArm,
@@ -5136,6 +4720,7 @@ static bool resolveBox(const Model3DWall* walls, int n, float fx, float fy,
 	return pushed;
 }
 
+// The player car's collision: world_collide_coord() on TOPO_COORD_CAR.
 bool world_collide(const World* w, const float from[3], float to[3],
 	float yaw, float halfLength, float halfWidth, float zLo, float zHi,
 	float outNormal[2], float outArm[2], WorldCollideInfo* info)
@@ -5144,6 +4729,7 @@ bool world_collide(const World* w, const float from[3], float to[3],
 		zLo, zHi, outNormal, outArm, info);
 }
 
+// Moves a footprint from `from` to `to`, correcting `to` where walls are in the way.
 bool world_collide_coord(const World* w, int coord, const float from[3], float to[3],
 	float yaw, float halfLength, float halfWidth, float zLo, float zHi,
 	float outNormal[2], float outArm[2], WorldCollideInfo* info)
@@ -5171,31 +4757,15 @@ bool world_collide_coord(const World* w, int coord, const float from[3], float t
 	if (gather > COLLIDE_MAX_GATHER)
 		gather = COLLIDE_MAX_GATHER;
 
-	// Same rule as the ground probe about which sections get asked: every
-	// resident one whose box covers the query, widened here by the gather
-	// radius so a wall just over a seam is not missed, and never the far
-	// scenery -- a skyline plate is painted on, not something to crash into.
-	// Not stopped when the buffer fills: model3d_walls_near() keeps the
-	// nearest walls rather than the first ones, so every section still has to
-	// be asked or a wall one tile over stays invisible to the car.
-	//
-	// Nor a section off the retail list for where the car is (#203). The x9x
-	// district shells -- E94, E97, G97 and the like, low-detail stand-ins for
-	// whole districts that are not flagged far -- are resident across most of
-	// the city, and since #200 world_draw() leaves them out wherever retail
-	// does. Colliding with them anyway was a wall the player cannot see: in F19
-	// the car stopped dead on an open road against two E94 triangles. What is
-	// not drawn is not hit. The ground queries keep asking them: a shell's
-	// floor is metres under the real road (E97 sits at z 0-3 under F39's 17),
-	// so it never wins there, and it still catches a car that finds a gap.
-	//
-	// All of which is about the drawn geometry, and none of it applies once
-	// the pack has topology (#236). Retail authors 39,487 solid polygons for
-	// the whole of L4RA and the car is stopped by those and nothing else, so
-	// there is no steepness threshold to get wrong, no district shell to
-	// collide with by accident, and no section list to walk: the data is
-	// resident in full, and the walls come from the tree of the drivable
-	// section the car is in (#238).
+	// With topology the walls come from the tree of the drivable section the car is in,
+	// which holds only what retail authored as solid. The section loop is the fallback
+	// for a pack without it, on the drawn mesh:
+	//  - Boxes are widened by the gather radius, so a wall just over a seam counts.
+	//  - The loop goes on when the buffer is full, since model3d_walls_near() keeps the
+	//    nearest walls rather than the first ones.
+	//  - Far scenery and sections off the retail visible list are skipped. The list
+	//    leaves out low-detail stand-ins for whole districts, which are resident in much
+	//    of the city and would be walls the player cannot see.
 	int n = 0;
 	if (w->topo) {
 		n = topo_walls_near(w->topo, coord, from[0], from[1], gather,
@@ -5217,8 +4787,8 @@ bool world_collide_coord(const World* w, int coord, const float from[3], float t
 	if (!n)
 		return false;
 
-	// The substep bound is half the SHORT half-extent, because sideways is the
-	// thin direction a wall can slip through between two tests.
+	// A substep is at most half the short half-extent, because sideways is the thin
+	// direction a wall can slip through between two tests.
 	float thin = halfLength < halfWidth ? halfLength : halfWidth;
 	int steps = 1;
 	if (thin > 0.0f && travel > thin * 0.5f) {
@@ -5248,6 +4818,7 @@ bool world_collide_coord(const World* w, int coord, const float from[3], float t
 	return pushed;
 }
 
+// The solid walls near a point, from the topology only.
 int world_walls_near_coord(const World* w, int coord, float x, float y, float radius,
 	float zLo, float zHi, Model3DWall* out, int max)
 {
@@ -5256,6 +4827,7 @@ int world_walls_near_coord(const World* w, int coord, float x, float y, float ra
 	return topo_walls_near(w->topo, coord, x, y, radius, zLo, zHi, out, 0, max);
 }
 
+// The collision polygons in a box, and one polygon by id, from the topology.
 int world_track_polys_coord(const World* w, int coord, const float box[4], u32* ids,
 	float* boxes, int max)
 {
@@ -5271,29 +4843,19 @@ bool world_track_poly(const World* w, u32 id, TrackPoly* out)
 
 // ------------------------------------------------------------ camera wall gap
 //
-// TASKS.md #211. Retail keeps its outside cameras (CubicCameraMover::Update,
-// Speed.elf 0x80072638, for the POVs OutsidePOV 0x80070ed8 accepts) out of the
-// walls with CameraMover::MinGapTopology (0x8006b318), which works on the eye
-// point after the follow has placed it:
+// Keeps the outside cameras out of the walls, working on the eye point after the follow
+// has placed it (CameraMover::MinGapTopology, Speed.elf 0x8006b318):
 //
-//   1. TopologyCoordinate::ConstrainToTopology (0x801f20d0), type 1, two-sided:
-//      the segment from the car's middle to the eye is tested against every
-//      track polygon (TrackPolygon::TestSegmentToPoly 0x801f0b50), and if one
-//      cuts it the eye comes in to MinDistToWall (0.7 m, 0x8006a8f4) short of
-//      the nearest cut.
-//   2. CameraMover::EnforceMinGapToWalls (0x8006a900): up to three passes in
-//      which every polygon whose shaft the eye stands in -- inside the prism
-//      the polygon sweeps along its normal, on its front side
-//      (TrackPolygon::PointInShaft 0x801f0828) -- and nearer than 0.7 m pushes
-//      it out along the normal to 0.7 m, the pushes of one pass averaged.
+//   1. If a wall cuts the line from the car's middle to the eye, the eye comes in to
+//      CAM_MIN_GAP short of the nearest cut (ConstrainToTopology, 0x801f20d0).
+//   2. Up to three passes in which every wall the eye faces and is nearer to than the
+//      gap pushes it out along the wall's normal, the pushes of one pass averaged
+//      (EnforceMinGapToWalls, 0x8006a900).
 //
-// The polygons here are the port's wall segments, so a wall the car cannot
-// pass the camera cannot either, plus the ground under the eye for the road
-// polygons retail also counts in step 2 (pushed straight up: the probe gives a
-// height, not a normal). Not carried over: step 2 skips polygons whose terrain
-// type sets TerrainTypeInfoTable+0xd, which is undecoded and which the port's
-// walls do not carry; and a segment has no front face, so "front" is the side
-// the car is on -- the side step 1 has just put the eye on.
+// PORT: retail tests track polygons; this uses the same wall segments the car collides
+// with, plus the ground under the eye in step 2, pushed straight up. A segment has no
+// front face, so "front" is the side the car is on. Retail's step 2 also skips polygons
+// whose terrain type sets TerrainTypeInfoTable+0xd, which is not decoded.
 #define CAM_MIN_GAP     0.7f   // CameraMover::MinDistToWall
 #define CAM_GAP_PASSES  3
 
@@ -5304,9 +4866,9 @@ bool world_camera_gap(const World* w, const float target[3], float eye[3])
 	float dx = eye[0] - target[0], dy = eye[1] - target[1], dz = eye[2] - target[2];
 	float len = sqrtf(dx * dx + dy * dy + dz * dz);
 
-	// Retail's interest box (SetInterestBBox) is centred between the two
-	// points with half-size (distance + 1) / 2. Widened by the gap here: a
-	// segment's distance test is tighter than retail's box-overlap test.
+	// Retail's interest box (SetInterestBBox) is centred between the two points with
+	// half-size (distance + 1) / 2. It is widened by the gap because a segment's
+	// distance test is tighter than retail's box overlap.
 	float mx = (eye[0] + target[0]) * 0.5f, my = (eye[1] + target[1]) * 0.5f;
 	float radius = (len + 1.0f) * 0.5f + CAM_MIN_GAP;
 	float zLo = (eye[2] < target[2] ? eye[2] : target[2]) - CAM_MIN_GAP;
@@ -5353,8 +4915,8 @@ bool world_camera_gap(const World* w, const float target[3], float eye[3])
 			}
 		}
 		if (cut) {
-			// Retail's bNormalize to (hit - gap): a cut nearer than the gap
-			// puts the eye on the far side of the car, as retail does.
+			// A cut nearer than the gap puts the eye on the far side of the car, as
+			// retail does.
 			float k = (hit - CAM_MIN_GAP) / len;
 			eye[0] = target[0] + dx * k;
 			eye[1] = target[1] + dy * k;
@@ -5418,9 +4980,7 @@ int world_resident_count(const World* w) {
 }
 
 u32 world_resident_bytes(const World* w) {
-	// Section blobs plus the bank pixels they are holding resident -- the two
-	// halves of what the world is actually costing, and what the budget in
-	// world_update() is checked against.
+	// The sections plus the bank textures: what the budget is checked against.
 	return w ? w->residentBytes + w->bankBytes : 0;
 }
 

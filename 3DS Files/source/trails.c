@@ -1,70 +1,35 @@
-// Light Trails (TASKS.md #326): SPEED2.EXE's g_LightStreaksEnable
-// (DAT_00870ce0, the display block's +0x30, "Light Trails" in the options).
-// See trails.h.
+// Light Trails, Over Bright and Depth of Field (SPEED2.EXE's g_LightStreaksEnable,
+// g_OverBrightEnable and g_DepthOfFieldEnable). See trails.h; Depth of Field has its own
+// notes further down.
 //
-// What the PC does (FUN_005caad0, the in-game view's passes): with Light
-// Glow (DAT_00870ce4) off no flare pass runs; with it on and the trails off
-// the flare pass draws on the back buffer -- FUN_00491860 and FUN_00494270
-// (the world's lamps and the props' flare pool), FUN_0061ae90 (RenderFlares:
-// every car's flares and their nitrous streak), FUN_0061ace0, and
-// FUN_0061b1f0 / FUN_0061ac90 (the cars' headlight light on the road). With
-// both on, FUN_005cbb00 draws that same pass into a buffer of its own
-// (DAT_0086ff70, the screen's size, on the scene's depth-stencil) instead:
+// Light Trails (FUN_005cbb00). With Light Glow also on, the flares are drawn into a buffer of
+// their own instead of the screen:
+//   1. fade the buffer: each channel keeps the fraction in kKeep, so a light leaves a trail
+//      that turns blue as it fades;
+//   2. draw the flares into it, depth tested against the scene;
+//   3. add the buffer to the screen.
+// The buffer is never cleared, so a light that holds still builds up to its flare over
+// (1 - keep).
 //
-//   1. the buffer faded: a quad of WHITE16X16_NOALPHA over it blended
-//      ZERO / BLENDFACTOR with D3DRS_BLENDFACTOR 0xFF785AAA -- each frame
-//      the buffer keeps 0x78/255 of its red, 0x5A/255 of its green and
-//      0xAA/255 of its blue, so a light leaves a trail that fades through
-//      blue as the camera moves past it;
-//   2. the flare pass into it, as it draws on the screen;
-//   3. the buffer added to the back buffer, ONE / ONE (FUN_005c6be0's
-//      blend 1, 2, 2) -- straight away with Over Bright off (DAT_00870cfc),
-//      in the visual treatment's composite with it on (DAT_008707ce, which
-//      Over Bright, Light Glow and Light Trails set together).
-//
-// The buffer is never cleared: a light that holds still settles at its
-// flare over (1 - keep), up to 2.9 times as bright in blue.
+// Over Bright (FUN_005cc8b0, FUN_005cca00). Needs both options above. Step 3 then waits for
+// the end of the view, after the frame's own glow has gone into the buffer:
+//   C       the frame, at half size
+//   A       (a l)^2, with a = sat(4 (C - threshold / 2)) and l the luminance of a
+//   A       blurred along x then y, twice: 1/3 at +-1 texel, 1/6 at +-3
+//   A       -= C x OB_SUB
+//   buffer  += A x OB_ADD
 //
 // PORT:
-// - One buffer per eye (the right eye's only with the 3-D on), 240x400
-//   RGBA8, in VRAM when it has room (FCRAM otherwise), on the eye's own
-//   depth buffer (stereo.c shares the left eye's with the right): the flares
-//   test against the street the eye drew, as they do on the screen.
-// - The fade is the PC's per frame at 60 frames a second, so a trail lasts
-//   as long at any frame rate: keep^(60 dt).
-// - A buffer not drawn into last frame (the trails off, the world shut, a
-//   cut to the frontend) is cleared by the same quad at keep 0 instead of
-//   carrying stale light.
-// - The composite samples a copy: the buffer TextureCopied into the speed
-//   smear's capture texture (smear.h), which the smear only takes after.
-//
-// Over Bright (#326): g_OverBrightEnable (DAT_00870cfc, +0x4C), which counts
-// only with Light Glow and Light Trails on (DAT_008707ce). Then the buffer is
-// not added over the screen after the flare pass but at the end of the view
-// (the visual treatment, FUN_005cc8b0 / FUN_005cca00), after the PC has put
-// the frame's own glow into it:
-//
-//   C    the frame, boxed down to half the screen (StretchRect to 0x86ffa8,
-//        copied to 0x86ffb0)
-//   A    the overbright ps (0x4407d0) over C: (a l)^2, a = sat(4 (C - o)),
-//        l = GreyScale . a, o = [0x7ff10c] / 255 / 2
-//   A    blurred along x then y, twice ([0x7ff110] = 2): 1/3 at +-1 texel,
-//        1/6 at +-3 (0x7ff1cc, 0x7ff19c)
-//   A    -= C x BLENDFACTOR (D3DBLENDOP_REVSUBTRACT): 0xb0 in a race or free
-//        roam (gameflow 6), 0xa0 in the frontend
-//   buf  += A x BLENDFACTOR [0x7ff114]
-//
-// [0x7ff10c] and [0x7ff114] are FUN_005bc100's, once a view (FUN_005d2850 ->
-// FUN_005bc180): s eases 0.2 a frame toward 0.2 + 0.8 x, x the view's
-// camera's +0x1e0 when its +0x3c is set and 0 otherwise in the world (0.45
-// in the frontend), and the threshold is 216 + (62 - 216) s, the add
-// 10 + (72 - 10) s, both truncated. With no camera asking otherwise s
-// settles at 0.2: a threshold of 185, an add of 22. The port takes those
-// settled values; no camera here sets +0x3c.
-//
-// PORT: the glow is 120x200, half the panel's 240x400, as the PC's is half
-// its 640x480 (fe_post.c's glowDiv 2, whose passes these are), and the blur's
-// taps are spaced to the PC's 320 across the screen's long axis.
+// - One buffer per eye, RGBA8, in VRAM only, with its own copy of the eye's depth.
+// - The fade is the PC's per frame at 60 frames a second, so a trail lasts as long at any
+//   frame rate.
+// - A buffer not drawn last frame is cleared rather than showing stale light.
+// - To add a buffer to the screen it is first copied into the speed smear's capture texture
+//   (smear.h).
+// - The PC eases Over Bright's threshold and add with the camera; these are the values it
+//   settles at in the world.
+// - The glow is 120x200, half the panel, with the blur's taps spaced to the PC's 320 texels
+//   across the screen.
 #include "trails.h"
 
 #include <math.h>
@@ -80,13 +45,13 @@
 #define TEX_W      256
 #define TEX_H      512
 #define TRAIL_EYES 2
-#define PC_FPS     60.0f
+#define PC_FPS     60.0f   // the frame rate kKeep is for
 
-// D3DRS_BLENDFACTOR 0xFF785AAA: what the fade keeps of red, green and blue.
+// What the fade keeps of red, green and blue each frame (D3DRS_BLENDFACTOR 0xFF785AAA).
 static const float kKeep[3] = { 0x78 / 255.0f, 0x5A / 255.0f, 0xAA / 255.0f };
 
-// Over Bright's glow: half the panel, in buffers a texture's width wide and
-// 8 rows past the glow, left black for the blur to read past its edge.
+// The glow's size, and its buffers': a texture's width, and 8 rows more than the glow, left
+// black for the blur to read past the edge.
 #define GLOW_W     120
 #define GLOW_H     200
 #define GLOW_BUF_W 128
@@ -94,16 +59,17 @@ static const float kKeep[3] = { 0x78 / 255.0f, 0x5A / 255.0f, 0xAA / 255.0f };
 #define GLOW_TEX_H 256
 #define PC_GLOW_W  320   // the PC's glow across its screen, half of 640
 
-// SPEED2.EXE's in-world constants (see above), as the TEV's 8-bit greys.
+// Over Bright's in-world constants, as 8-bit greys for the TEV.
 #define OB_THRESHOLD 185  // [0x7ff10c], settled
-#define OB_OFF  (OB_THRESHOLD / 2)  // the ps halves it
+#define OB_OFF  (OB_THRESHOLD / 2)  // the pixel shader halves it
 #define OB_GREY 75        // GreyScale, 150 halved (fe_post.c has why)
 #define BLUR_1  85        // 1/3, at -1 and +1
 #define BLUR_3A 43        // 1/6, at -3 ...
 #define BLUR_3B 42        // ... and +3: the four make 255
-#define OB_SUB  0xB0      // the reverse subtract's BLENDFACTOR in the world
+#define OB_SUB  0xB0      // how much of the frame is subtracted from the glow
 #define OB_ADD  22        // [0x7ff114], settled
 
+// One of the glow's two buffers, as a target and as a texture.
 typedef struct {
 	C3D_RenderTarget target;   // not linked, no depth
 	C3D_Tex tex;               // a view of its colour buffer; owns nothing
@@ -116,6 +82,7 @@ typedef struct {
 	float u, v;   // 0..1 across the screen
 } TrailVert;
 
+// One eye's trail buffer.
 typedef struct {
 	C3D_RenderTarget target;   // not linked: never shown, never transferred
 	void* buf;
@@ -126,10 +93,10 @@ typedef struct {
 	bool failed;
 	u16 width;                 // the eye target's, 240
 	u16 rows;                  // the eye target's: 400, or 800 wide (stereo.h)
-	u16 cap;                   // the rows the buffers hold
-	u16 failedRows;            // the rows no VRAM was found for
-	bool alias;                // eye 1 in eye 0's 800-row buffers' last 400 rows
-	u32 drawn;                 // the frame it was last drawn into
+	u16 cap;                   // the rows the buffers have room for
+	u16 failedRows;            // a height that found no VRAM, not tried again
+	bool alias;                // eye 1 only: uses the last 400 rows of eye 0's 800
+	u32 drawn;                 // s.frame when last drawn into
 } TrailEye;
 
 static struct {
@@ -142,8 +109,8 @@ static struct {
 	TrailEye eye[TRAIL_EYES];
 	u32 frame;
 	bool on;
-	bool post;                 // Over Bright: the composite at the view's end
-	u32 keep;                  // the fade's colour, 0xAABBGGRR
+	bool post;                 // Over Bright: the buffer is added at the end of the view
+	u32 keep;                  // this frame's fade colour, 0xAABBGGRR
 	GlowBuf glow[2];
 	bool glowFailed, glowCleared;
 } s;
@@ -155,6 +122,7 @@ static void say(const char* m) {
 		s.log(m);
 }
 
+// Loads the shader and makes the quad on first use; a failure is remembered.
 static bool init(void) {
 	if (s.tried)
 		return s.ready;
@@ -175,9 +143,8 @@ static bool init(void) {
 		say("trails: no linear memory for the quad -- no light trails");
 		return false;
 	}
-	// The whole screen, as a strip: (left, top) (right, top) (left, bottom)
-	// (right, bottom) in the top screen's 400x240, through Mtx_OrthoTilt's
-	// map (smear.c's toClip); each corner shows its own corner of the buffer.
+	// The whole screen as a strip in the target's clip space, which is turned like the panel
+	// (smear.c's toClip()). Each corner shows its own corner of the buffer.
 	static const float kClip[4][2] = { { 1, 1 }, { 1, -1 }, { -1, 1 }, { -1, -1 } };
 	for (int k = 0; k < 4; k++) {
 		s.quad[k].x = kClip[k][0];
@@ -196,6 +163,7 @@ void trails_frame(bool on, bool overBright, float dt) {
 	s.post = on && overBright;
 	if (!on)
 		return;
+	// The PC's fade raised to the 60 fps frames that passed.
 	float f = dt * PC_FPS;
 	if (f < 1.0f) f = 1.0f;
 	if (f > 15.0f) f = 15.0f;
@@ -223,12 +191,12 @@ static void freeEye(TrailEye* e) {
 		freeMem(e->depth, e->depthVram);
 	}
 	memset(e, 0, sizeof(*e));
-	// Eye 1 may be a view of eye 0's buffers (makeEye()).
+	// Eye 1 may be using eye 0's buffers (aliasEye()).
 	if (e == &s.eye[0] && s.eye[1].alias)
 		memset(&s.eye[1], 0, sizeof(s.eye[1]));
 }
 
-// The largest block one bank would give now (16 KB steps), for the log.
+// The largest block a VRAM bank could give now, to 16 KB. For the log.
 static u32 largestBlock(vramAllocPos bank) {
 	u32 lo = 0, hi = 3u << 20;
 	while (hi - lo > 16u << 10) {
@@ -244,23 +212,8 @@ static u32 largestBlock(vramAllocPos bank) {
 	return lo;
 }
 
-// `width` and `depthFmt` the eye target's: the buffer's depth is a copy of
-// that target's, so it is made again, cleared, when either changes.
-//
-// The buffer once drew on the eye's own depth buffer, bound under its own
-// colour buffer mid-frame, and the 3DS's GPU froze on the first world frame
-// with it (a tester's log, 2026-11-09: "light trails NOT done after 1000 ms",
-// level 3, which turns Light Trails on). Azahar drew it. Every target the
-// port has drawn on hardware is laid out as C3D_RenderTargetCreate() lays
-// one out -- a colour buffer and a depth buffer of its own, in opposite VRAM
-// banks where they fit -- so this one now is too, and trails_begin() copies
-// the eye's depth into it (a TextureCopy, as smear_capture() copies colour).
-//
-// PORT, the 800-wide top screen (stereo.h): the eye target is then 800 rows
-// tall and so is the buffer. Buffers made for 800 rows (trails_world_buffer()
-// with Resolution Auto) serve 400 as they are, as the top target's do; a
-// switch either way starts the trails afresh. Where 800 rows find no VRAM the
-// 400-row buffers stay, and the wide frames go without trails.
+// Changes how many of its rows a buffer uses, within what it has room for. The trails start
+// afresh. The 800-wide top screen (stereo.h) needs 800 rows.
 static void eyeRows(TrailEye* e, u16 rows) {
 	if (e->rows == rows)
 		return;
@@ -268,13 +221,12 @@ static void eyeRows(TrailEye* e, u16 rows) {
 	C3D_FrameBufAttrib(&e->target.frameBuf, e->width, rows, false);
 	e->drawn = 0;
 	if (e == &s.eye[0])
-		s.eye[1].drawn = 0;   // a wide frame drew over the view eye 1 may be
+		s.eye[1].drawn = 0;   // eye 1 may share the rows a wide frame drew over
 }
 
-// The stereo pair with eye 0's buffers made for 800 rows: eye 1 is their last
-// 400 (colour and depth), as the top target packs its right eye (stereo.c).
-// The hardware has no stereo in the 800-wide mode, so the two never draw in
-// the same frame at 800, and in a stereo frame eye 0 takes only its first 400.
+// Lets eye 1 use the last 400 rows of eye 0's buffers when those were made for 800, as
+// stereo.c packs the right eye. The 800-wide mode has no stereo, so the two never clash.
+// False when eye 1 needs buffers of its own.
 static bool aliasEye(u16 width, u16 rows, GPU_DEPTHBUF depthFmt) {
 	const TrailEye* l = &s.eye[0];
 	TrailEye* e = &s.eye[1];
@@ -285,7 +237,7 @@ static bool aliasEye(u16 width, u16 rows, GPU_DEPTHBUF depthFmt) {
 		return false;
 	}
 	if (e->alias) {
-		if (e->depthFmt != depthFmt) {   // #553: eye 0's format changed in place
+		if (e->depthFmt != depthFmt) {   // eye 0's format changed in place
 			e->depthFmt = depthFmt;
 			e->depth = (u8*)l->depth + C3D_CalcDepthBufSize(width, PANEL_H, depthFmt);
 			C3D_FrameBufDepth(&e->target.frameBuf, e->depth, depthFmt);
@@ -308,6 +260,12 @@ static bool aliasEye(u16 width, u16 rows, GPU_DEPTHBUF depthFmt) {
 	return true;
 }
 
+// Gives eye `i` a colour and depth buffer of `rows` rows matching the eye target's width and
+// depth format, reusing what it has when that fits. False when there is no VRAM; it is not
+// tried again until the size changes.
+//
+// PORT: the buffer has its own depth, with the eye's copied in (copyDepth()). Binding the
+// eye's own depth buffer under a second colour buffer mid-frame hangs a real 3DS's GPU.
 static bool makeEye(int i, u16 width, u16 rows, GPU_DEPTHBUF depthFmt) {
 	if (i == 1 && aliasEye(width, rows, depthFmt))
 		return true;
@@ -315,8 +273,7 @@ static bool makeEye(int i, u16 width, u16 rows, GPU_DEPTHBUF depthFmt) {
 	if (e->width != width)
 		freeEye(e);
 	else if (e->buf && e->depthFmt != depthFmt) {
-		// #553: the buffer is sized for D24S8, the largest the eye uses, so a
-		// change of format is made in place and the trails start afresh.
+		// The memory is sized for D24S8, the largest format, so a change is made in place.
 		e->depthFmt = depthFmt;
 		C3D_FrameBufDepth(&e->target.frameBuf, e->depth, depthFmt);
 		e->drawn = 0;
@@ -335,14 +292,11 @@ static bool makeEye(int i, u16 width, u16 rows, GPU_DEPTHBUF depthFmt) {
 		e->vram = e->depthVram = false;
 	}
 	const u32 bytes = (u32)width * rows * 4;
-	// #553: sized for D24S8 whatever the format now, so the eye's format can
-	// change in place (makeEye's top).
+	// Sized for D24S8 whatever the format is now, so it can change in place.
 	const u32 dbytes = C3D_CalcDepthBufSize(width, rows, GPU_RB_DEPTH24_STENCIL8);
-	// VRAM only, as citro3d's targets: no target with its buffers in linear
-	// memory has been drawn on on hardware, so none is risked here.
-	// Every placement of the pair, opposite banks first (citro3d's
-	// preference): the free VRAM can be in pieces, and the first colour
-	// placement can leave no room for the depth where a second would.
+	// VRAM only: drawing to a target in linear memory is unproven on hardware. Try every
+	// placement of the pair, opposite banks first as citro3d prefers, since the free VRAM
+	// can be in pieces.
 	static const vramAllocPos pairs[4][2] = {
 		{VRAM_ALLOC_A, VRAM_ALLOC_B}, {VRAM_ALLOC_B, VRAM_ALLOC_A},
 		{VRAM_ALLOC_A, VRAM_ALLOC_A}, {VRAM_ALLOC_B, VRAM_ALLOC_B},
@@ -410,20 +364,19 @@ void trails_world_buffer(bool want, u16 width, u16 rows, GPU_DEPTHBUF depthFmt) 
 		makeEye(0, width, PANEL_H, depthFmt);
 }
 
-// The eye's depth so far into the buffer's own, a tile row at a time
-// (smear.c's capture()), queued after the commands so far.
+// Copies the eye's depth so far into the buffer's own.
 static void copyDepth(const C3D_RenderTarget* eyeTarget, TrailEye* e) {
 	const u32 dbytes = C3D_CalcDepthBufSize(e->width, e->rows, e->depthFmt);
 	const u32 line = dbytes / (e->rows / 8u);
-	// #481: the copy submits the draws so far itself, unflushed; on the 3DS
-	// a running queue then reads the list before the cache has written it.
+	// The split must flush: the copy submits the draws so far without flushing them, and a
+	// real 3DS can then read the command list before the cache is written back.
 	C3D_FrameSplit(GX_CMDLIST_FLUSH);
 	C3D_SyncTextureCopy((u32*)eyeTarget->frameBuf.depthBuf, GX_BUFFER_DIM(line >> 4, 0),
 		(u32*)e->depth, GX_BUFFER_DIM(line >> 4, 0), dbytes, GX_TRANSFER_RAW_COPY(1));
 }
 
-// The quad's program, vertices and screen-to-texture map bound, culling,
-// the alpha test and the depth test off.
+// Sets up the full-screen quad: its program, vertices and texture map, with culling and the
+// alpha and depth tests off.
 static void bindQuad(void) {
 	C3D_BindProgram(&s.prog);
 	C3D_AttrInfo* ai = C3D_GetAttrInfo();
@@ -433,17 +386,17 @@ static void bindQuad(void) {
 	C3D_BufInfo* bi = C3D_GetBufInfo();
 	BufInfo_Init(bi);
 	BufInfo_Add(bi, s.quad, sizeof(TrailVert), 2, 0x10);
-	// The screen's place in the capture: its 240 columns of 256 and its 400
-	// rows of 512 at the top (smear.c's map; wide, 800 of 1024, the same).
+	// The screen's part of the capture: 240 of its 256 columns and the top 400 of its 512
+	// rows. 800 of 1024 is the same share.
 	C3D_FVUnifSet(GPU_VERTEX_SHADER, s.uMap0, (float)PANEL_W / TEX_W, (float)PANEL_H / TEX_H,
 		0.0f, 1.0f - (float)PANEL_H / TEX_H);
 	C3D_CullFace(GPU_CULL_NONE);
 	C3D_AlphaTest(false, GPU_ALWAYS, 0);
 	C3D_DepthTest(false, GPU_ALWAYS, GPU_WRITE_COLOR);
-	model3d_post_pass_prime();   // #486: no fog on these quads, on hardware too
+	model3d_post_pass_prime();   // keeps the world's fog off these quads on real hardware
 }
 
-// The world's passes' state again, as smear_draw() leaves it.
+// Puts back the TEV, blend and depth test the world's passes expect.
 static void restore(void) {
 	for (int i = 0; i < 6; i++)
 		C3D_TexEnvInit(C3D_GetTexEnv(i));
@@ -455,8 +408,7 @@ static void restore(void) {
 bool trails_begin(C3D_RenderTarget* eyeTarget, int eye) {
 	if (!s.on || eye < 0 || eye >= TRAIL_EYES || !eyeTarget || !eyeTarget->frameBuf.depthBuf)
 		return false;
-	// The composite needs the smear's capture; without it the flares stay
-	// on the screen.
+	// Without the smear's capture the buffer could not be added to the screen.
 	if (!init() || !smear_texture() ||
 			!makeEye(eye, eyeTarget->frameBuf.width, eyeTarget->frameBuf.height,
 				eyeTarget->frameBuf.depthFmt))
@@ -467,8 +419,8 @@ bool trails_begin(C3D_RenderTarget* eyeTarget, int eye) {
 	e->drawn = s.frame;
 	C3D_FrameDrawOn(&e->target);
 
-	// The fade: dst *= keep (ZERO / BLENDFACTOR; here the quad's colour as
-	// SRC_COLOR), alpha left. Fresh, keep 0: cleared.
+	// Fade: multiply the buffer by the quad's colour, leaving its alpha. A stale buffer is
+	// multiplied by 0.
 	bindQuad();
 	C3D_TexEnv* env = C3D_GetTexEnv(0);
 	C3D_TexEnvInit(env);
@@ -483,8 +435,7 @@ bool trails_begin(C3D_RenderTarget* eyeTarget, int eye) {
 	return true;
 }
 
-// The buffer added over the eye, ONE / ONE, its alpha left; `eyeTarget`
-// bound after.
+// Adds the eye's buffer over `eyeTarget`, leaving its alpha, and leaves `eyeTarget` bound.
 static void composite(C3D_RenderTarget* eyeTarget, TrailEye* e) {
 	const C3D_Tex* tex = e->buf ? smear_capture(&e->target, false) : NULL;
 	C3D_FrameDrawOn(eyeTarget);
@@ -517,6 +468,7 @@ void trails_end(C3D_RenderTarget* eyeTarget, int eye) {
 
 // ---- Over Bright -------------------------------------------------------
 
+// Makes the glow's two buffers on first use; a failure is remembered until release.
 static bool makeGlow(void) {
 	if (s.glow[1].buf)
 		return true;
@@ -526,7 +478,7 @@ static bool makeGlow(void) {
 	for (int i = 0; i < 2; i++) {
 		GlowBuf* g = &s.glow[i];
 		g->buf = vramAlloc(bytes);
-		g->vram = g->buf != NULL;   // VRAM only, as the trail buffers
+		g->vram = g->buf != NULL;   // VRAM only, like the trail buffers
 		if (!g->buf) {
 			s.glowFailed = true;
 			say("trails: no memory for Over Bright's glow -- the trails go on without it");
@@ -554,13 +506,13 @@ static bool makeGlow(void) {
 	return true;
 }
 
-// Unit `unit` reads through `m`, moved by (du, dv): the filter's tap.
+// Points texture unit `unit` through map `m`, moved by (du, dv): one tap of the filter.
 static void unitMap(int unit, const float m[4], float du, float dv) {
 	C3D_FVUnifSet(GPU_VERTEX_SHADER, s.uMap[unit], m[0], m[1], m[2] + du, m[3] + dv);
 }
 
-// The frame's place in the capture (smear.c's map) and the glow's in its
-// buffer: the first 240 or 120 columns and the first 400 or 200 rows.
+// Where the frame sits in the capture texture and the glow in its buffer, as scale and
+// offset: the first columns and the top rows.
 static const float kSceneMap[4] = {
 	(float)PANEL_W / TEX_W, (float)PANEL_H / TEX_H, 0.0f, 1.0f - (float)PANEL_H / TEX_H,
 };
@@ -568,8 +520,8 @@ static const float kGlowMap[4] = {
 	(float)GLOW_W / GLOW_BUF_W, (float)GLOW_H / GLOW_TEX_H, 0.0f, 1.0f - (float)GLOW_H / GLOW_TEX_H,
 };
 
-// TEV stage `id`: `func` over (a, b, c) for the colour, its constant the grey
-// `grey`/255, the alpha an opaque constant (fe_post.c's).
+// Sets TEV stage `id` to `func` over (a, b, c) for the colour, with a constant of
+// `grey`/255 and an opaque alpha.
 static C3D_TexEnv* stage(int id, GPU_COMBINEFUNC func, GPU_TEVSRC a, GPU_TEVSRC b,
 	GPU_TEVSRC c, u8 grey) {
 	C3D_TexEnv* env = C3D_GetTexEnv(id);
@@ -582,7 +534,7 @@ static C3D_TexEnv* stage(int id, GPU_COMBINEFUNC func, GPU_TEVSRC a, GPU_TEVSRC 
 	return env;
 }
 
-// The quad, no blending, every stage passing the previous one through.
+// Starts a pass: the quad, no blending, and every TEV stage passing the last one through.
 static void passSetup(void) {
 	bindQuad();
 	C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_ONE, GPU_ZERO, GPU_ONE, GPU_ZERO);
@@ -591,15 +543,15 @@ static void passSetup(void) {
 		C3D_TexEnvInit(C3D_GetTexEnv(i));
 }
 
-// Glow buffer `i` bound, drawing into the glow's 120x200 (a viewport counts
-// its y from the buffer's last row).
+// Binds glow buffer `i` for drawing into its 120x200 (the viewport's y counts from the
+// buffer's last row).
 static void glowOn(int i) {
 	C3D_FrameDrawOn(&s.glow[i].target);
 	C3D_SetViewport(0, GLOW_BUF_H - GLOW_H, GLOW_W, GLOW_H);
 }
 
-// One blur pass along the panel's 400 (the textures' t) or its 240: -3, -1
-// and +1 in one draw, +3 added over them, in the PC's texels.
+// Blurs glow `src` into `dst` along the panel's 400 side (the textures' t) or its 240. There
+// are three texture units, so it takes two draws: taps -3, -1 and +1, then +3 added.
 static void blur(int dst, int src, bool along400) {
 	const float k = (float)GLOW_H / PC_GLOW_W;
 	const float du = along400 ? 0.0f : k / GLOW_BUF_W;
@@ -623,10 +575,8 @@ static void blur(int dst, int src, bool along400) {
 	C3D_DrawArrays(GPU_TRIANGLE_STRIP, 0, 4);
 }
 
-// The frame's glow into the eye's buffer (see the top): `scene` is the
-// eye's frame as a texture.
-// Once, all of each buffer: the passes write only the glow's 120x200, and
-// the blur and the bilinear reads take the black past it.
+// Clears both glow buffers once. The passes only write the glow's 120x200, and the blur
+// reads the black past it.
 static void clearGlow(void) {
 	if (s.glowCleared)
 		return;
@@ -639,10 +589,12 @@ static void clearGlow(void) {
 	s.glowCleared = true;
 }
 
+// Adds the frame's glow to the eye's trail buffer; the steps are listed at the top of the
+// file. `scene` is the eye's frame as a texture.
 static void overBright(TrailEye* e, const C3D_Tex* scene) {
 	clearGlow();
-	// A: the overbright ps. Stage 0 a, kept in the combiner buffer; stages
-	// 1-3 the halved l; 4 a l / 2; 5 x4 its square, which is (a l)^2.
+	// A, the bright parts. Stage 0 makes a and keeps it in the combiner buffer, 1-3 make
+	// half its luminance l, 4 makes a l / 2, and 5 squares that times 4: (a l)^2.
 	glowOn(0);
 	passSetup();
 	unitMap(0, kSceneMap, 0.0f, 0.0f);
@@ -665,7 +617,7 @@ static void overBright(TrailEye* e, const C3D_Tex* scene) {
 		blur(1, 0, true);
 		blur(0, 1, false);
 	}
-	// A -= C x 0xb0, into glow 1.
+	// A -= C x OB_SUB, into glow 1.
 	glowOn(1);
 	passSetup();
 	unitMap(0, kSceneMap, 0.0f, 0.0f);
@@ -675,7 +627,7 @@ static void overBright(TrailEye* e, const C3D_Tex* scene) {
 	stage(0, GPU_MODULATE, GPU_TEXTURE0, GPU_CONSTANT, GPU_PRIMARY_COLOR, OB_SUB);
 	stage(1, GPU_SUBTRACT, GPU_TEXTURE1, GPU_PREVIOUS, GPU_PRIMARY_COLOR, 0);
 	C3D_DrawArrays(GPU_TRIANGLE_STRIP, 0, 4);
-	// The buffer += A x [0x7ff114], ONE / ONE, over all of it.
+	// Add A x OB_ADD to the whole trail buffer.
 	C3D_FrameDrawOn(&e->target);
 	passSetup();
 	unitMap(0, kGlowMap, 0.0f, 0.0f);
@@ -706,36 +658,19 @@ bool trails_post(C3D_RenderTarget* eyeTarget, int eye) {
 
 // ---- Depth of Field ------------------------------------------------------
 //
-// g_DepthOfFieldEnable (DAT_00870cf0, the display block's +0x40), which
-// counts (DAT_008707cc) only while the view's camera has a focus: camera
-// +0xB4 (the middle of the sharp span, metres) or +0xB8 (its length) not 0.
-// Only an NIS camera's keys ever open the aperture (nis_dof()); the garage's,
-// the photo shoot's and the magazines' records all leave both at 0.
+// Counts only while the camera has a focus: the middle of its sharp span and the span's
+// length, in metres (camera +0xB4 and +0xB8). Only NIS cameras set them (nis_dof()).
 //
-// What the PC does: every world shader writes the view depth times
-// FocalRange (1/1024) into the frame's alpha; FUN_005cc8b0 copies the frame
-// and boxes it down to half the screen, FUN_005cc9a0 blurs that as Over
-// Bright's blur does (twice along x then y, 1/3 at +-1 texel and 1/6 at
-// +-3), and FUN_005cccd0 lays the blurred copy over the frame through the
-// DOF ps (FUN_005c6be0 technique 5), per pixel:
+// The PC writes view depth into the frame's alpha, blurs a half-size copy as Over Bright
+// does, and blends that copy over the frame with a weight per pixel (FUN_005cccd0). The
+// weight is 0 inside the sharp span and ramps up by 0.05 / span a metre beyond either end,
+// to 0.8 at most.
 //
-//   w = sat08(a F + O1) + sat08(O2 - a F)     sat08: clamped to 0..0.8
-//   F = 51.2 / span, O1 = -(focus / 1024 + span / 2048) F,
-//   O2 = (focus / 1024 - span / 2048) F
-//   out = lerp(frame, blurred, w)
-//
-// a the alpha, so with z the pixel's depth: w ramps up 0.05 / span a metre
-// past the far end of the sharp span (focus + span / 2) and short of its near
-// end (focus - span / 2), to 0.8 at most.
-//
-// PORT: no world shader here writes its depth anywhere a pass can read it,
-// but the depth buffer holds it: the blurred copy goes over the frame in
-// bands, a quad for each 0.05 of w, at the depth where w crosses halfway to
-// it (C3D_DepthMap's zero scale puts a quad at any depth) and depth tested
-// against the frame -- GREATER for the far side (every pixel behind it),
-// LESS for the near -- each quad's alpha what takes the pixels it covers
-// from the weight before to its own. The weight is so within 0.025 of the
-// PC's; the PC's own steps 4 m (its 8-bit alpha) of depth at a time.
+// PORT: no pass here can read depth, but it can be tested. The blurred copy is laid over the
+// frame in bands, one quad per 0.05 of weight. Each quad sits at the depth where the weight
+// is halfway to its own and is depth tested against the frame: GREATER beyond the span, LESS
+// before it. Its alpha takes the pixels it covers from the last band's weight to its own, so
+// the result is within 0.025 of the PC's.
 #define DOF_LEVELS 16
 #define DOF_MAX    0.8f
 
@@ -749,8 +684,7 @@ bool trails_dof(C3D_RenderTarget* eyeTarget, float focus, float span, float near
 	if (!scene)
 		return false;
 	clearGlow();
-	// The frame boxed down: each glow texel's one bilinear tap falls between
-	// four of the frame's.
+	// Halve the frame: each glow texel's bilinear tap falls between four of its pixels.
 	glowOn(0);
 	passSetup();
 	unitMap(0, kSceneMap, 0.0f, 0.0f);
@@ -761,7 +695,7 @@ bool trails_dof(C3D_RenderTarget* eyeTarget, float focus, float span, float near
 		blur(1, 0, true);
 		blur(0, 1, false);
 	}
-	// The bands over the eye, on its depth.
+	// Lay the bands over the eye, tested against its depth.
 	C3D_FrameDrawOn(eyeTarget);
 	passSetup();
 	unitMap(0, kGlowMap, 0.0f, 0.0f);
@@ -775,6 +709,7 @@ bool trails_dof(C3D_RenderTarget* eyeTarget, float focus, float span, float near
 	C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_SRC_ALPHA, GPU_ONE_MINUS_SRC_ALPHA,
 		GPU_ZERO, GPU_ONE);
 	const float perM = 0.05f / span;
+	// perM is the weight gained per metre outside the span.
 	int bands = 0;
 	for (int side = 0; side < 2; side++) {
 		const bool far = side == 0;
@@ -787,6 +722,7 @@ bool trails_dof(C3D_RenderTarget* eyeTarget, float focus, float span, float near
 			if (!far && z <= nearZ)
 				break;
 			if (far && z > farZ)
+			// A zero scale in the depth map puts the whole quad at depthAt(z).
 				z = farZ;   // only the sky (cleared to 0) is behind it
 			const float a = 1.0f - (1.0f - w) / (1.0f - before);
 			before = w;
@@ -800,7 +736,7 @@ bool trails_dof(C3D_RenderTarget* eyeTarget, float focus, float span, float near
 		}
 	}
 	C3D_DepthMap(true, -1.0f, 0.0f);
-	// Units 1 and 2 still hold the blur's last source; unit 0 the glow.
+	// Units 1 and 2 still hold a glow buffer; the world's passes expect them off.
 	model3d_tex_unit_off(1, &s.glow[1].tex);
 	model3d_tex_unit_off(2, &s.glow[1].tex);
 	restore();

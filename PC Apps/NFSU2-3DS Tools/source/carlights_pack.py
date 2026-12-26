@@ -141,6 +141,7 @@ def load_textures(pc_root, verbose=False):
 
 
 def pack_lights(table, textures):
+    """Serialise CARLIGHTS.nfsl (layout above)."""
     bulbs = bytearray()
     for h in sorted(table):
         _n, r, g, b, level = table[h]

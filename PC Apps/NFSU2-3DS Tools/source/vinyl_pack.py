@@ -68,19 +68,23 @@ import paint_pack as pp  # noqa: E402
 from scan_texture_formats import iter_table_entries  # noqa: E402
 from track_pack import bstring_hash  # noqa: E402
 
+# Sizes in bytes of the header, a texture record and a part record.
 NFSV_MAGIC = b"NFSV"
 NFSV_VERSION = 1
 NFSV_HDR = 0x30
 NFSV_TEX = 20
 NFSV_PART = 12
+# Swatch count, and the most texels one can have.
 SWATCHES = 7
 SWATCH_MAX = 16
 
+# Texture record kinds: ARGB image, paletted image, mask (green plane only).
 KIND_ARGB, KIND_P8, KIND_G8 = 0, 1, 2
 
 D3DFMT_A8R8G8B8 = 21
 D3DFMT_P8 = 0x29
 
+# bStringHash of the skin texture in CARS/TEXTURES.BIN that marks the swatches.
 DUMMY_SKIN1 = 0x530B82B0
 # CompositeSkin32's swatch colours, compared as floats there (-1.9921875 is
 # 0xBFFF0000 and so on); index i takes region colour i.
@@ -97,6 +101,7 @@ KEY_REMAP = bstring_hash("REMAP")
 # ------------------------------------------------------------------ reading
 
 def decompress(data, off, csize, hd):
+    """One JDLZ or HUFF block's bytes, or None if it is neither."""
     magic = data[off:off + 4]
     if magic == b"JDLZ":
         return jdlz.decompress(data, off)[0]
@@ -147,6 +152,7 @@ def g_plane(w, h, fmt, px, pal):
 
 
 def image_record(w, h, fmt, px, pal):
+    """(kind, bytes to compress) for a layer image, in the .nfsv layout above."""
     if fmt == D3DFMT_P8:
         return KIND_P8, bytes(pal[:1024]) + bytes(px[:w * h])
     if fmt == D3DFMT_A8R8G8B8:
@@ -193,6 +199,8 @@ def vinyl_parts(pc_root):
 # ------------------------------------------------------------------ packing
 
 def pack_car(pc_root, car, swatches, parts):
+    """Build one car's .nfsv: (bytes, texture count, vinyl parts with art,
+    vinyl parts in all)."""
     exe = os.path.join(pc_root, "SPEED2.EXE")
     hd = huff.HuffDecompressor(exe)
     cars = os.path.join(pc_root, "CARS")
@@ -247,6 +255,7 @@ def pack_car(pc_root, car, swatches, parts):
 
 
 def _pack_one(args):
+    """Process-pool worker: packs one car to disk and returns a line to print."""
     pc_root, out_dir, car, swatches, parts = args
     blob, ntex, found, nparts = pack_car(pc_root, car, swatches, parts)
     if not ntex:
@@ -269,8 +278,11 @@ def player_cars(pc_root):
 
 
 # ---------------------------------------------------------------- reference
+#
+# A numpy composite of a packed skin (--render), to compare carskin.c against.
 
 class Nfsv:
+    """A loaded .nfsv: swatches, textures and vinyl parts."""
     def __init__(self, path):
         d = open(path, "rb").read()
         if d[:4] != NFSV_MAGIC:
@@ -291,6 +303,7 @@ class Nfsv:
             self.parts[ph] = (th, numc, remap)
 
     def argb(self, th):
+        """Layer image `th` as a flat array of 0xAARRGGBB."""
         import numpy as np
         w, h, kind, z = self.tex[th]
         raw = zlib.decompress(z)
@@ -302,6 +315,7 @@ class Nfsv:
         raise SystemExit("0x%08x is a mask" % th)
 
     def g(self, th):
+        """Mask `th` as a flat array of bytes."""
         import numpy as np
         w, h, kind, z = self.tex[th]
         if kind != KIND_G8:
@@ -328,7 +342,9 @@ def compose(nfsv, base, regions, layers):
     skin = np.full(nfsv.w * nfsv.h, base, dtype=np.uint32)
     for th, remap in layers:
         img = nfsv.argb(th)
+        # A mask of 0x80 or more replaces the skin's texel, a lower one blends.
         m = nfsv.g(kp.ext(th, "_MASK")).astype(np.int32)
+        # Remapped vinyls: the image's R, G and B weight three paint colours.
         if remap:
             sel = m != 0
             c = [(img[sel] >> s) & 0xFF for s in (16, 8, 0)]    # R, G, B weights
@@ -368,6 +384,8 @@ def argb_of(table, part, fallback):
 
 
 def render(args):
+    """--render: composite one car's skin with the given paint, vinyls and
+    doorline, and save it as a PNG."""
     import numpy as np
     from PIL import Image
     nfsv = Nfsv(args.nfsv)

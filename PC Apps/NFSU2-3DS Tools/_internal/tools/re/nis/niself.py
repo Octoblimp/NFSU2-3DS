@@ -1,6 +1,12 @@
+# Lists the ELF objects inside a NIS file's skeleton (0x00E34009) and animation
+# bank (0x00E34010) chunks: their sections, symbols and relocations. The other
+# scripts here import chunks() from it.
+#
+# Usage: python niself.py <file>
 import struct, sys
 
 def chunks(b, off, end, depth, out):
+    """Append (depth, chunk id, offset, size) for every chunk, containers included."""
     while off + 8 <= end:
         cid, size = struct.unpack_from("<II", b, off)
         out.append((depth, cid, off, size))
@@ -9,6 +15,7 @@ def chunks(b, off, end, depth, out):
         off += 8 + size
 
 def elf(b, base, size):
+    """Print the sections, symbols and relocations of the ELF in one chunk payload."""
     # skip 0x11 padding
     p = base
     while b[p] == 0x11 and p < base + size:
@@ -29,6 +36,7 @@ def elf(b, base, size):
     print("  ELF at 0x%X, %d bytes" % (p, len(e)))
     for i, s in enumerate(secs):
         print("   sec %d %-10s type %d off 0x%X size %d link %d info %d" % (i, sname(s[0]), s[1], s[2], s[3], s[4], s[5]))
+    # Section type 2 is the symbol table, 9 the relocations.
     symtab = [s for s in secs if s[1] == 2]
     if symtab:
         st = symtab[0]

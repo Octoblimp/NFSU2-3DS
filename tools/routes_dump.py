@@ -80,6 +80,8 @@ def chunks(data):
 
 
 class Point:
+    """One TrackRoutePoint; layout in the module docstring. Fields named by offset
+    (w08, b20 ...) are not decoded."""
     __slots__ = ('x', 'y', 'w08', 'bits', 'length', 'w12', 'widthA', 'widthB',
                  'dirX', 'dirY', 'w1c', 'w1e', 'b20', 'slope', 'offsets',
                  'speeds', 'b36', 'b37')
@@ -151,6 +153,8 @@ class Point:
 
 
 class Route:
+    """One TrackRoute and its points. Only the name and point count are known; the
+    rest are named by offset."""
     __slots__ = ('hdr', 'name', 'numPoints', 'points', 'u00', 'u04', 'u08',
                  'u0a', 'u0c', 'u30', 'u36', 'f38', 'f3c', 'f40', 'u54',
                  'u70', 'v60', 'v68', 'h44', 'h4c', 'h76', 'u78', 'h7e',
@@ -185,6 +189,8 @@ class Route:
 
 
 def load(path):
+    """(routes, raw 0x34122 records, raw 0x34123 records); the last two are None
+    when the file has no such chunk."""
     data = open(path, 'rb').read()
     routes, pts34122, recs34123 = [], None, None
     for typ, base, size in chunks(data):

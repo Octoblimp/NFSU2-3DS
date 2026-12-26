@@ -1,3 +1,10 @@
+// Loads .nfsc models and draws them with citro3d: cars, frontend rooms, world
+// sections, the sky and the props. See model3d.h for the interface.
+//
+// In file order: texture sharing, the file format, UV scroll and texture
+// animation, loading, the physics grid and its ground / wall scans, the cull
+// cells and per-instance LOD, then the draw paths (baked rooms and world, the
+// headlight beam and road reflection, the lit cars).
 #include "model3d.h"
 
 #include <stdio.h>
@@ -12,16 +19,16 @@
 #include "lightmat.h"
 #include "shaders.h"
 
-// Textures model3d_load_mem could not allocate (C3D_TexInitWithParams on a
-// linear heap with no run that big), and their size, since boot (#413).
+// Textures a model load could not allocate (C3D_TexInitWithParams on a
+// linear heap with no run that big), and their size, since boot.
 static u32 s_texAllocFails = 0;
 static u32 s_texAllocFailKB = 0;
 
-// TASKS.md #436: textures shared between models by their pixels. An entry
+// Textures shared between models by their pixels. An entry
 // holds the texture every borrower copies (a C3D_Tex is a handle: the copies
 // point at the same pixels) and how many borrow it; the last one frees it.
 // The key is two hashes over the format, size and every byte of the chain,
-// so equal keys are equal art. A full table just stops sharing.
+// so equal keys are taken as equal art. A full table just stops sharing.
 #define SHARE_MAX 384
 typedef struct {
 	u32     key[2];
@@ -62,9 +69,9 @@ void model3d_share_stats(u32* hits, u32* hitKB, u32* liveTex, u32* liveKB) {
 	if (liveKB) *liveKB = kb;
 }
 
-// FNV-1a and a second, differently seeded multiply-rotate pass, a word at a
-// time; `bytes` is a whole number of words for every chain the packers write
-// (8 x 8 texels and up), and any tail is folded in byte-wise.
+// Hashes a texture's pixels: FNV-1a and a second, differently seeded
+// multiply-rotate pass, a word at a time. `bytes` is a whole number of words for
+// every chain the packers write (8 x 8 texels and up); any tail goes byte-wise.
 static void shareKey(const u8* src, u32 bytes, u32 dim, u32 fld, u32 key[2]) {
 	u32 a = 2166136261u ^ dim, b = 0x9E3779B9u ^ (fld * 0x85EBCA6Bu);
 	const u32 words = bytes >> 2;
@@ -117,6 +124,7 @@ static int shareAdd(const u32 key[2], u32 bytes, const C3D_Tex* t) {
 	return slot;
 }
 
+// Gives back one reference to entry `i`; the last one frees the texture.
 static void shareRelease(int i) {
 	if (i < 0 || i >= SHARE_MAX)
 		return;
@@ -133,14 +141,10 @@ static void shareRelease(int i) {
 }
 
 #define NFSC_MAGIC   0x4353464e   // 'NFSC' little-endian
-// Versions 2 and 3 are both read. 3 added maxLevel in bits 8-11 of a
-// TexEntry's fmt field, making that texture's run in the blob its whole mip
-// chain instead of level 0 alone. A v2 file goes down the v3 path unchanged --
-// its fmt field only ever held 0-2, so the level bits read 0 and the chain is
-// one level long. Checked rather than assumed: over the 18998 TexEntry fields
-// in every shipped .nfsc (cars, world sections, skydome, shadow, rooms) the
-// high byte of that field is zero in all of them. Accepting both is what lets
-// a repack of one packer's output land without invalidating the others'.
+// Versions 2 and 3 are both read. 3 added maxLevel in bits 8-11 of a TexEntry's
+// fmt field, making that texture's run in the blob its whole mip chain. Those
+// bits are always 0 in a v2 file, which reads as a chain one level long, so both
+// take the same path.
 #define NFSC_VERSION_MIN 2
 #define NFSC_VERSION     3
 #define NFSC_HDR     0x40
@@ -155,8 +159,7 @@ _Static_assert(VERTEX_SIZE == MODEL3D_VERTEX_BYTES, "model3d.h states the vertex
 #define TEXFMT_LEVEL(f) (((f) >> 8) & 0xf)
 #define TEXFMT_RGB565 0
 #define TEXFMT_RGBA4  1
-// 32bpp. No .nfsc carries it now: the car body's pack-time paint split, which
-// did, gave way to the composited skin below (TASKS.md #296).
+// 32bpp. No shipped .nfsc uses it: the composited skin below took its place.
 #define TEXFMT_RGBA8 2
 // The car's skin (carskin.h): an RGBA8 entry with a size and a mip count but
 // no pixels, which model3d_set_skin() fills once carskin.c has composited
@@ -171,11 +174,6 @@ _Static_assert(VERTEX_SIZE == MODEL3D_VERTEX_BYTES, "model3d.h states the vertex
 // tools/track_pack.py's texture_material() into the u16 at TexEntry +0x0a.
 // tools/extract_global_textures.py documents where each field comes from in
 // the retail data and what its values mean.
-//
-// Before this the port drew every batch with one blend state, which is why
-// OBJ_TRACKBARRIERB_NEON_ -- a red neon chevron on solid black that the retail
-// renderer adds rather than blends -- came out as an opaque black square, and
-// the hanging string lights with it.
 #define MAT_BLEND(m)   ((m) & 3)        // 0 opaque, 1 normal blend, 2 additive
 
 // Batch flag: draw this geometry, never collide with it. Set by
@@ -186,52 +184,42 @@ _Static_assert(VERTEX_SIZE == MODEL3D_VERTEX_BYTES, "model3d.h states the vertex
 // which tools/scene_pack.py tags and model3d_draw_scene_turned() turns with
 // the car.
 #define BATCH_TURNTABLE 0x40000000u
-// Batch flag on a frontend room (tools/scene_pack.py BATCH_FE_VALPHA, #105):
-// the batch's colour slot carries its vertex alpha, which retail multiplies
-// into the texture's -- the disc shadow SHD_SHADOWTILE_A, fading out to its
-// rim. Honoured only on the room draw (s_feX2): on a car the same bit is the
-// paint slot below, on a section a scenery-set bit.
+// Batch flag on a frontend room (tools/scene_pack.py BATCH_FE_VALPHA): the
+// batch's colour slot carries its vertex alpha, which retail multiplies into the
+// texture's: the disc shadow SHD_SHADOWTILE_A, fading out to its rim. Honoured
+// only on the room draw (s_feX2): on a car the same bit is the paint slot below,
+// on a section a scenery-set bit.
 #define BATCH_FE_VALPHA 0x04000000u
 // Batch flags bits 24-26: which of a car's paint materials the batch takes
-// (carkit.h CARKIT_PAINT_*), 0 being the body. Only carkit.c writes it -- the
-// retail flags kit_pack.py copies through never use those bits -- so every
-// other model reads 0 and is painted exactly as before. Bit 27 is
-// MODEL3D_BATCH_PART_COND (#372 step 7).
+// (carkit.h CARKIT_PAINT_*), 0 being the body. Only carkit.c writes it; the
+// retail flags kit_pack.py copies through never use those bits, so every other
+// model reads 0. Bit 27 is MODEL3D_BATCH_PART_COND.
 #define BATCH_PAINT_SLOT(f) (((f) >> 24) & 0x7u)
 // Batch flags bits 16-27 on a world section: the scenery set the batch's
-// instances share, 0 for always drawn (TASKS.md #237, scenery.h). Read only
-// on a model given a set table (model3d_set_scenery), because on a car the
-// same bits are the paint slot above.
+// instances share, 0 for always drawn (scenery.h). Read only on a model given a
+// set table (model3d_set_scenery), because on a car the same bits are the paint
+// slot above.
 #define BATCH_SCENERY_SET(f) (((f) >> 16) & 0xFFFu)
-// Batch flag on a world section: retail's sub-mesh flag 0x40, carried through
-// untouched (track_pack.py BATCH_NO_COLLIDE) -- the wet road, which
-// eDataRender::Render draws with ps_Model(2) and the reflection views' capture
-// (#296, model3d_set_reflection). 5090 of L4RA's 28,018 sub-meshes.
+// Batch flag on a world section: retail's sub-mesh flag 0x40, the wet road,
+// which eDataRender::Render draws with ps_Model(2) and the reflection views'
+// capture (model3d_set_reflection).
 #define BATCH_REFLECTIVE 0x40u
 #define MAT_USAGE(m)  (((m) >> 2) & 3) // 0 unused, 1 punchthrough, 2 real alpha
 #define MAT_USAGE_NONE         0
 #define MAT_USAGE_PUNCHTHROUGH 1
 #define MAT_USAGE_REAL_ALPHA   2
 #define MAT_DEPTH(m)   (((m) >> 4) & 1)
-// A world texture's scrollType (TASKS.md #269): 0 none, 1 smooth, 2 stepped,
+// A world texture's scrollType: 0 none, 1 smooth, 2 stepped,
 // 3 a fixed offset. See model3d_scroll_add().
 #define MAT_SCROLL(m)  (((m) >> 8) & 3)
 #define MAT_BLEND_OPAQUE   0
 #define MAT_BLEND_NORMAL   1
 #define MAT_BLEND_ADDITIVE 2
 
-// Fallback body paint, for a car with no profile behind it, and the colour a
-// car batch with no texture is shaded with.
-//
-// A car that *does* have a profile behind it gets its real colour instead: the
-// save's BASE_PAINT slot names a part, the part carries RED/GREEN/BLUE in
-// GLOBALB's car-parts database, and paint_pack.py bakes that lookup into
-// PAINT.nfsp. The body itself is the composited skin (carskin.c), which holds
-// that colour already; this is left for the batches whose slot resolved to
-// nothing.
-//
-// It has to stay in step with carskin.c's FALLBACK_PAINT, the same promo blue.
-// TEV constant colours are 0xAABBGGRR.
+// Fallback body paint, NFSU2's promo blue: for a car with no profile behind it,
+// and for car batches with no texture. A car with a profile gets its real colour
+// from model3d_set_car_paint(). Has to match carskin.c's FALLBACK_PAINT. TEV
+// constant colours are 0xAABBGGRR.
 #define CAR_PAINT_COLOR 0xFF96461C
 
 // The colour every car drawn through drawCarWith() is painted with, set by
@@ -256,17 +244,16 @@ static bool s_carSlotPaintAny = false;
 #define CAR_DIFFUSE    0.55f
 
 typedef struct {
+	// One draw's worth of the index pool: a retail material subset.
 	u32 firstIndex;
 	u32 indexCount;
 	s32 texIndex;
 	u32 flags;
-	// See model3d_build_cull_cells(). cellCount is 0 until it has run, and
-	// stays 0 for every model nobody asks it of, which the draw loop reads as
-	// "no cull, draw the whole batch" -- so a car, a room and the skydome are
-	// untouched by any of this.
+	// cells[cellFirst .. cellFirst + cellCount), see model3d_build_cull_cells().
+	// cellCount 0 (a car, a room, the skydome) means no cull: draw it whole.
 	u32 cellFirst;
 	u32 cellCount;
-	// A world section with an instance table (#247) has runs instead of
+	// A world section with an instance table has runs instead of
 	// cells: runs[runFirst .. runFirst + runCount).
 	u32 runFirst;
 	u32 runCount;
@@ -283,7 +270,7 @@ typedef struct {
 	u32   count;
 } CullCell;
 
-// One instance of a world section's scenery (TASKS.md #247), exactly as
+// One instance of a world section's scenery, exactly as
 // tools/track_pack.py's pack_instance_block() writes it: what Speed.elf's
 // DrawAScenery (0x80208fa4) picks the instance's level of detail from, every
 // frame. See instancePick().
@@ -327,7 +314,7 @@ typedef struct {
 #define INST_DRAW_A    0x01u
 #define INST_DRAW_B    0x02u
 #define INST_STRADDLE  0x04u
-// And a fourth tier after the far one, the env faces' own models (#166):
+// And a fourth tier after the far one, the env faces' own models:
 // drawn only in an env view, for the instances whose env model is there.
 #define INST_DRAW_E    0x08u
 
@@ -339,7 +326,7 @@ typedef struct {
 #define INST_ENV_REUSE 0x1u
 #define INST_ENV_OWN   0x2u
 #define INST_ENV_ONLY  0x4u
-// And how the reflection views draw it (#296, track_pack.py's mirror_row):
+// And how the reflection views draw it (track_pack.py's mirror_row):
 // not at all (the terrain), as it is (no matrix to mirror), or mirrored --
 // about its translation's height when upright, else by row N of the NFSR
 // table, N in the top 24 bits.
@@ -348,7 +335,7 @@ typedef struct {
 #define INST_ENV_ROW_SHIFT 8
 #define REFL_TABLE_MAGIC   0x5253464e   // 'NFSR' little-endian
 
-// See model3d_build_phys_grid().
+// XY buckets over the collidable triangles, see model3d_build_phys_grid().
 typedef struct PhysGrid {
 	float x0, y0;     // the physics triangles' XY box min: cell (0,0)'s corner
 	float cell;       // cell edge, m
@@ -370,59 +357,42 @@ struct Model3D {
 	bool*    texValid;
 	u32*     texHashes;   // per slot, so a caller can resolve them elsewhere
 	u16*     texMat;      // per slot: MAT_BLEND / MAT_USAGE / MAT_DEPTH
-	// per slot: a texture animation's frame (#326), (anim << 8) | frame, or
+	// per slot: a texture animation's frame, (anim << 8) | frame, or
 	// 0xFFFF; NULL on a model none of whose textures animate.
 	u16*     texAnim;
 	// per slot: a TEXFMT_SKIN placeholder model3d_set_skin() uploads into.
 	// Kept as its own array rather than read back off the record, because the
 	// draw loop has the slot index and not the record.
 	bool*    texSkin;
-	// per slot: the share entry (#436) this slot's texture is borrowed from,
+	// per slot: the share entry this slot's texture is borrowed from,
 	// or -1 when the model owns it. NULL when nothing was shared.
 	s16*     texShare;
 	bool     anyBlended;  // true if any slot's MAT_BLEND is not opaque
-	// True when this file carries real per-texture TPK render state, i.e. when
-	// any slot's material word is non-zero. tools/track_pack.py fills it in,
-	// and since TASKS.md #205 so do tools/car_pack.py and tools/kit_pack.py;
-	// tools/scene_pack.py and the sky and shadow packers pass five-field
-	// texture entries and get material 0 for every slot, so a zero everywhere
-	// is indistinguishable from "opaque, no alpha, no depth write" and must not
-	// be read as if the packer had asserted it. A car packed before #205 is
-	// material 0 throughout and is drawn exactly as it was then.
+	// True when any slot's material word is non-zero, i.e. the file carries real
+	// TPK render state. The room, sky and shadow packers (and old car packs) write
+	// 0 everywhere, which must not be read as "opaque, no alpha, no depth write".
 	bool     hasMaterials;
 	// Batch indices sorted into the two passes drawBatches() runs: the opaque
-	// ones first, then the blended ones, with numOpaque the boundary. Built
-	// once at load so neither pass walks batches belonging to the other -- a
-	// section of several hundred batches with one neon sign in it was
-	// otherwise scanned end to end twice per frame, and there are twenty-odd
-	// resident sections. NULL when the model carries no material data, and
-	// then both passes walk the whole list as before.
+	// ones first, then the blended ones, with numOpaque the boundary. Built once
+	// at load so neither pass walks the other's batches. NULL when the model has
+	// no material data, and then both passes walk the whole list.
 	u16*     passOrder;
 	int      numOpaque;
-	// The LOD split, read from the header's lodSplit field: the batch index
-	// the near-detail run starts at, and the one the far-detail run starts at
-	// (tools/track_pack.py bakes a world section's scenery at both levels and
-	// lays the batch list out as base / near / far, each run contiguous). A
-	// near draw is [0, lodFarFirst), a far one is [0, lodNearFirst) plus
-	// [lodFarFirst, numBatches).
-	//
-	// A blob with no split -- every car, every room, the skydome, the shadow,
-	// and any world blob built before track_pack.py wrote the field -- gets
-	// both boundaries set to numBatches, which makes both of those ranges the
-	// whole list. So nothing else has to know whether a model has LODs.
+	// The LOD split, from the header's lodSplit field. The batch list is laid out
+	// base / near / far (tools/track_pack.py); these are the batch indices the
+	// near-detail run and the far-detail run start at. A near draw is
+	// [0, lodFarFirst), a far one [0, lodNearFirst) plus [lodFarFirst,
+	// numBatches). Both are numBatches when there is no split, which makes both
+	// ranges the whole list.
 	int      lodNearFirst;
 	int      lodFarFirst;
-	// Where the env tier starts (#166), from the instance block's header:
+	// Where the env tier starts, from the instance block's header:
 	// the batches from here on are the env faces' models and nothing else
 	// draws them. numBatches when there are none.
 	int      envFirst;
-	// Indices the ground and wall scans are allowed to look at: the far-detail
-	// run is a second copy of geometry that is already in the near run, so
-	// letting the car collide with it would mean colliding with every prop
-	// twice, against a model authored to be looked at from 200 m rather than
-	// driven into. The three runs are contiguous in the index pool in the same
-	// order as in the batch list, so "everything but the far run" is simply a
-	// shorter pool. numIndices when there is no split.
+	// How many indices, from the start of the pool, the ground and wall scans may
+	// look at: everything before the no-collide signage and the far-detail run,
+	// which is a second copy of the props. numIndices when the blob has neither.
 	int      physIndices;
 	// Where in XY each of those triangles lies, so the ground and wall scans
 	// can visit the few near the car instead of all of them. Built off the
@@ -434,11 +404,10 @@ struct Model3D {
 	CullCell* cells;
 	u32       numCells;
 	float     cullStep;   // the grid square it settled on, m, for reporting
-	// The instance table (#247), for a world section packed with one: the
-	// instances, this frame's INST_* state for each, and the runs every batch
-	// is drawn as. NULL for everything else, which then draws as it always
-	// has. `instBlock` is the block as read from the file; buildInstanced()
-	// turns it into the rest and frees it.
+	// The instance table, for a world section packed with one: the instances,
+	// this frame's INST_* state for each, and the runs every batch is drawn as.
+	// NULL for everything else. `instBlock` is the block as read from the file;
+	// buildInstanced() turns it into the rest and frees it.
 	ModelInstance* insts;
 	u32       numInsts;
 	u8*       instState;
@@ -447,12 +416,12 @@ struct Model3D {
 	// The same for the env view being drawn (model3d_set_env_view), kept
 	// apart so a face cannot leave the player view a state it did not pick.
 	// NULL when no instance is in a reflection.
-	u8*       envState;   // numInsts this face's, then numInsts the eye's (#432)
+	u8*       envState;   // numInsts for this face, then numInsts for the eye
 	u32       envFrame;
 	u8        envAny;
 	u32       envDistGen; // s_envDistGen when the eye's half was worked out
 	u8        envDistAny;
-	// A bit per instance the smokeable props (smokeable.c, #318) have taken
+	// A bit per instance the smokeable props (smokeable.c) have taken
 	// out of the baked draw, in both views: a crash barrel a car knocked loose
 	// is drawn where it is now, by model3d_draw_instance(). NULL until one is.
 	u8*       hidden;
@@ -472,9 +441,9 @@ struct Model3D {
 	u32       numRunBoxes;
 	u8*       instBlock;
 	u32       instBlockBytes;
-	// A car's own paints (TASKS.md #296): an AI car's body and component
+	// A car's own paints: an AI car's body and component
 	// colours, set by model3d_set_model_paints() and used in place of the
-	// player's globals below when `ownPaint` is set.
+	// player's globals when `ownPaint` is set.
 	bool      ownPaint;
 	// Its batches carry the car LODs they are drawn at (model3d_set_car_lods).
 	bool      carLods;
@@ -491,11 +460,11 @@ struct Model3D {
 	u8        turnState;
 	float     turnPivot[2];
 	// One light material per batch (lightmat_index), or NULL: what the
-	// in-world car is lit with (#166, model3d_set_light_mats).
+	// in-world car is lit with (model3d_set_light_mats).
 	u8*       lightMat;
-	// The car's glass (TASKS.md #324, model3d_set_glass): each window batch,
-	// the window it is (0..5), the texture it was built with, and the three
-	// cracked panes; glassLevel is what each window shows now.
+	// The car's glass (model3d_set_glass): each window batch, the window it is
+	// (0..5), the texture it was built with, and the three cracked panes;
+	// glassLevel is what each window shows now.
 	int       numGlass;
 	u16*      glassBatch;
 	u8*       glassWin;
@@ -505,12 +474,9 @@ struct Model3D {
 	bool      ownSlotPaintAny;
 	u32       ownPaintBody;
 	u32       ownSlotPaint[MODEL3D_CAR_PAINT_SLOTS];
-	// A world section carries a texture *table* but no pixels: they live in
-	// the shared WORLD.NFSB bank, because the same road and brick art is
-	// referenced by a dozen sections and paging each one in should not
-	// re-upload art a neighbouring resident section already has. When set,
-	// this is world.c's array of bank textures for this section's slots --
-	// borrowed, not owned, and it wins over `textures`.
+	// A world section's textures: world.c's array of pointers into the shared
+	// WORLD.NFSB bank, one per slot. Borrowed, not owned, and it wins over
+	// `textures`. NULL for a model that carries its own pixels.
 	C3D_Tex* const* extTextures;
 	// What a batch whose texture never resolved is painted with (see
 	// model3d_set_untextured_paint). White by default, which is a no-op.
@@ -533,11 +499,11 @@ struct Model3D {
 
 // ----------------------------------------------------------------- shaders
 //
-// Two programs, one per `shading` mode, initialised on first use and never
-// torn down (there is one car and one room, and each DVLB is a few hundred
-// bytes).
+// The two basic programs, one per `shading` mode, initialised on first use and
+// never torn down. The specialised ones (beam, reflection, car light) are
+// further down.
 typedef struct {
-	DVLE_s*         dvle;     // the shared blob's (shaders.h, #352)
+	DVLE_s*         dvle;     // the shared blob's (shaders.h)
 	shaderProgram_s program;
 	bool            ready;
 	int             uMvp, uNormalMtx, uLightDir, uShade;
@@ -549,6 +515,7 @@ static ModelShader s_carShader;
 static ModelShader s_sceneShader;
 
 static bool initShader(ModelShader* sh, ShaderId id, bool lit) {
+	// `lit` is car.v.pica's uniforms, otherwise scene.v.pica's.
 	if (sh->ready)
 		return true;
 	sh->dvle = shaders_get(id);
@@ -576,11 +543,10 @@ static bool initShader(ModelShader* sh, ShaderId id, bool lit) {
 	return true;
 }
 
-// ------------------------------------------------ texture UV scroll (#269)
+// ------------------------------------------------------- texture UV scroll
 //
-// The textures that scroll, and this frame's offset for each. A handful at
-// most -- 22 in the whole of Bayview, one of them the barriers' chevrons --
-// so a batch that needs one finds it by a straight walk.
+// The textures that scroll, and this frame's offset for each. There are only a
+// couple of dozen in the whole city, so a plain walk finds them.
 #define SCROLL_MAX 64
 typedef struct {
 	u32   hash;
@@ -630,15 +596,13 @@ static float getScroll(float time, float speed, int type, float step) {
 	return x - (float)(int)x;
 }
 
-// The texture animations (TASKS.md #326): the TextureAnimPacks the world's
-// bank carries (tools/track_pack.py). UpdateTextureAnimations (Speed.elf
-// 0x800cf2a4) gives entry i of an n-frame animation the pixels of entry
-// (i + frame) mod n, frame = int(frames60 * fps / 60) mod n, on the world
-// clock for timeBase 0 (every one the PC data ships). The PC only does it
-// while g_AnimatedTextureEnable is on (FUN_005b9730); off, every texture
-// keeps its own art. A section carries every frame of an animation it names
-// as an extra slot (track_pack.py), so the swap is from one slot to another
-// of the same model.
+// The texture animations: the TextureAnimPacks the world's bank carries
+// (tools/track_pack.py). Entry i of an n-frame animation shows the pixels of
+// entry (i + frame) mod n, frame = int(time * fps) mod n, on the world clock
+// (UpdateTextureAnimations, Speed.elf 0x800cf2a4). The PC only does it while
+// g_AnimatedTextureEnable is on (FUN_005b9730); off, every texture keeps its own
+// art. A section carries every frame of an animation it names as an extra slot,
+// so the swap is from one slot to another of the same model.
 #define ANIM_MAX        16
 #define ANIM_FRAMES_MAX 32
 typedef struct {
@@ -670,7 +634,7 @@ void model3d_set_world_timer(u32 ticks) {
 		e->s = s;
 		e->t = -t;
 	}
-	// The texture animations (#326) run on the same clock: WorldTimeFrames,
+	// The texture animations run on the same clock: WorldTimeFrames,
 	// which holds under the pause menu as this does.
 	for (int i = 0; i < s_animCount; i++) {
 		TexAnim* a = &s_anim[i];
@@ -714,6 +678,7 @@ void model3d_anim_stats(u32* draws, u32* swaps) {
 	s_animDraws = s_animSwaps = 0;
 }
 
+// Which animation, and which frame of it, a texture hash belongs to.
 static bool animFor(u32 hash, int* anim, int* frame) {
 	for (int i = 0; i < s_animCount; i++)
 		for (int f = 0; f < s_anim[i].n; f++)
@@ -725,7 +690,7 @@ static bool animFor(u32 hash, int* anim, int* frame) {
 	return false;
 }
 
-// The slot whose art entry `ti` shows this frame, or NULL for its own.
+// The texture slot `ti` borrows this frame, or NULL to keep its own.
 static const C3D_Tex* animBind(const Model3D* m, s32 ti) {
 	const int ai = m->texAnim[ti] >> 8, f = m->texAnim[ti] & 0xFF;
 	if (ai >= s_animCount || f >= s_anim[ai].n || !m->texHashes)
@@ -762,15 +727,7 @@ static bool isPow2(u32 v) {
 	return v && !(v & (v - 1));
 }
 
-// Reading the bytes and turning them into a Model3D are separate because they
-// cost wildly different amounts. Measured on the world's sections (#176): the
-// parse, the allocations and the two memcpys below come to under 10 ms even on
-// the largest section in L4RA, while the read that used to sit in front of
-// them came to 400. world.c does the read on its loader thread and calls this
-// on the main one, which is why this takes bytes and not a path.
-//
-// The buffer belongs to the caller and is not referenced after this returns:
-// everything the GPU will touch is copied onto the linear heap here.
+// Checks the header and works out where everything in the file is (model3d.h).
 bool model3d_plan(const void* hdr, size_t hdrBytes, long fileSize,
                   Model3DPlan* p) {
 	const u8* raw = (const u8*)hdr;
@@ -802,7 +759,7 @@ bool model3d_plan(const void* hdr, size_t hdrBytes, long fileSize,
 	p->tableBytes = p->oVert - NFSC_HDR;
 	p->vertBytes  = p->nVert * VERTEX_SIZE;
 	p->idxBytes   = p->nIdx * 2;
-	// A world section's instance table (#247) sits after the index pool's
+	// A world section's instance table sits after the index pool's
 	// padding and runs up to the texture blob; everything else has the blob
 	// straight after the padding, and so none.
 	p->instOff   = (idxEnd + 3u) & ~3u;
@@ -812,7 +769,7 @@ bool model3d_plan(const void* hdr, size_t hdrBytes, long fileSize,
 	return true;
 }
 
-// g_TextureFiltering (#326, model3d_set_tex_filter): the filter a model's
+// g_TextureFiltering (model3d_set_tex_filter): the filter a model's
 // textures are built with.
 static GPU_TEXTURE_FILTER_PARAM s_texFilter = GPU_LINEAR;
 
@@ -821,11 +778,12 @@ void model3d_set_tex_filter(bool linear)
 	s_texFilter = linear ? GPU_LINEAR : GPU_NEAREST;
 }
 
-// The shared builder. `raw` holds at least the file's first p->oVert bytes --
-// the header and the two tables -- and, when `whole` is set, the rest of the
-// file as well, which is what lets the vertices, indices and any embedded
-// pixels be taken from it directly. With `whole` clear the two GPU pools come
-// back allocated but unwritten, for the caller to read into.
+// The builder both load paths share. `raw` holds at least the file's first
+// p->oVert bytes (the header and the two tables) and, when `whole` is set, the
+// rest of the file as well, so the vertices, indices and any embedded pixels are
+// copied from it; `raw` is not referenced after this returns. With `whole` clear
+// the two GPU pools come back allocated but unwritten, for the caller to read
+// into.
 static Model3D* buildModel(const u8* raw, long fileSize, const Model3DPlan* p,
                            bool whole) {
 	const u32 nTex     = p->nTex;
@@ -917,20 +875,14 @@ static Model3D* buildModel(const u8* raw, long fileSize, const Model3DPlan* p,
 		}
 	}
 
-	// Street signage is drawn but never collided with (#183): the car is meant
-	// to knock a road sign over, and with every prop baked into the same merged
-	// geometry the scans read, "never collided with" is the closest this port
-	// can get to it. track_pack.py keeps those batches as a contiguous run at
-	// the END of the near run and marks each one BATCH_NO_COLLIDE, so honouring
-	// them costs one more integer cutoff rather than a per-batch test inside
-	// three scans that are already the most expensive thing on the frame.
+	// Street signage is drawn but never collided with: the car is meant to knock a
+	// sign over, and it is baked into the same merged geometry the scans read.
+	// track_pack.py keeps those batches as one run at the END of the near run,
+	// each marked BATCH_NO_COLLIDE, so leaving them out is just a lower cutoff.
 	//
-	// Checked rather than trusted, because the failure is silent and one-way:
-	// if the run is not contiguous, an unmarked batch after the cutoff would
-	// quietly stop colliding, and a guardrail you can drive through is a worse
-	// bug than a sign you cannot. So find the first marked batch, require
-	// every batch from there to the far run to be marked too, and fall back to
-	// the old cutoff -- everything collides -- if that does not hold.
+	// The run is checked to be contiguous: an unmarked batch after the cutoff
+	// would silently stop colliding, and a guardrail you can drive through is
+	// worse than a sign you cannot. If it is not, everything collides.
 	for (int i = 0; i < m->lodFarFirst; i++) {
 		if (!(m->batches[i].flags & BATCH_NO_COLLIDE))
 			continue;
@@ -964,7 +916,7 @@ static Model3D* buildModel(const u8* raw, long fileSize, const Model3DPlan* p,
 			model3d_free(m);
 			return NULL;
 		}
-		// #436: only a whole file has its pixels here to key on.
+		// Only a whole file has its pixels here to key on.
 		if (s_shareOn && whole && texSize) {
 			m->texShare = (s16*)malloc(nTex * sizeof(s16));
 			for (u32 i = 0; m->texShare && i < nTex; i++)
@@ -978,14 +930,14 @@ static Model3D* buildModel(const u8* raw, long fileSize, const Model3DPlan* p,
 				m->anyBlended = true;
 			if (m->texMat[i])
 				m->hasMaterials = true;
-			// A bank texture that scrolls (#269) is in the registry by hash,
+			// A bank texture that scrolls is in the registry by hash,
 			// which also covers a section packed before the scroll bits.
 			if (!MAT_SCROLL(m->texMat[i])) {
 				const TexScroll* e = scrollFor(m->texHashes[i]);
 				if (e)
 					m->texMat[i] |= (u16)(e->type << 8);
 			}
-			// A frame of a texture animation (#326).
+			// A frame of a texture animation.
 			int ai, af;
 			if (animFor(m->texHashes[i], &ai, &af)) {
 				if (!m->texAnim && (m->texAnim = (u16*)malloc(nTex * sizeof(u16))) != NULL)
@@ -1027,7 +979,7 @@ static Model3D* buildModel(const u8* raw, long fileSize, const Model3DPlan* p,
 				continue;
 			GPU_TEXCOLOR gfmt = rgba8 || skin ? GPU_RGBA8
 			                  : (fmt == TEXFMT_RGB565) ? GPU_RGB565 : GPU_RGBA4;
-			// #436: the same pixels already up for a live model are borrowed.
+			// The same pixels already up for a live model are borrowed.
 			// The copy's own filter follows the setting as it is now.
 			u32 shareK[2] = { 0, 0 };
 			const bool tryShare = m->texShare && !skin;
@@ -1045,7 +997,7 @@ static Model3D* buildModel(const u8* raw, long fileSize, const Model3DPlan* p,
 			C3D_TexInitParams tp = { w, h, (u8)mlvl, gfmt, GPU_TEX_2D, false };
 			if (!C3D_TexInitWithParams(&m->textures[i], NULL, tp)) {
 				// The linear heap had no run this big: the batches on it draw
-				// untextured (#413). Counted for the callers' logs.
+				// untextured. Counted for the callers' logs.
 				s_texAllocFails++;
 				s_texAllocFailKB += bytes / 1024u;
 				continue;
@@ -1071,10 +1023,8 @@ static Model3D* buildModel(const u8* raw, long fileSize, const Model3DPlan* p,
 			}
 			C3D_TexFlush(&m->textures[i]);
 			C3D_TexSetFilter(&m->textures[i], s_texFilter, s_texFilter);
-			// Minification interpolates between two levels instead of taking
-			// one bilinear tap out of a full-size texture. The car is drawn
-			// from 512px art (TASKS.md #188) and its panels turn away from the
-			// camera, which is exactly where one tap crawls.
+			// Minification blends between two levels: the car's 512px art on
+			// panels turned away from the camera crawls with a single tap.
 			if (mlvl)
 				C3D_TexSetFilterMipmap(&m->textures[i], GPU_LINEAR);
 			// The retail UVs tile (tyre treads, trim strips, brick courses),
@@ -1174,9 +1124,9 @@ const void* model3d_extra(const Model3D* m, u32* bytes) {
 	return *bytes ? m->instBlock : NULL;
 }
 
-// Kept for every caller that is not the world pager -- cars, rooms, the
-// skydome, the shadow. All of those load once behind a screen that is allowed
-// to pause, so reading on the calling thread is fine for them.
+// For everything but the world pager (cars, rooms, the skydome, the shadow):
+// those load behind a screen that is allowed to pause, so reading on the calling
+// thread is fine.
 Model3D* model3d_load(const char* path) {
 	FILE* f = fopen(path, "rb");
 	if (!f)
@@ -1273,78 +1223,43 @@ void model3d_set_textures(Model3D* m, C3D_Tex* const* textures) {
 
 // -------------------------------------------------------------------- draw
 
-// Shared GPU state for both models: they are drawn back to back into the same
-// target through the same camera, so nothing here differs between them.
-//
-// GPU_GREATER against a depth buffer cleared to 0 is citro3d's convention and
-// matches what C2D_TargetClear() leaves behind.
-//
-// Culling is off. The retail winding is D3D's; a car body is closed, and a
-// room is a one-sided diorama whose backdrop shells are only ever seen from
-// inside -- so culling would buy back a few thousand triangles at the risk of
-// an inside-out model or a missing wall. Not worth it on the first pass.
 // ------------------------------------------------------------ distance fog
 //
-// One LUT and one colour for the whole world pass. The LUT is rebuilt only
-// when the terms change -- FogLut_Exp() is 128 expf/powf calls -- and binding
-// it is what actually turns fog on, so the 2D passes can drop it in one call
-// without losing the curve.
+// One LUT and one colour for the whole world pass. The LUT is rebuilt only when
+// the terms change (FogLut_Exp() is 128 expf/powf calls).
 //
-// zFlip is false, which is the one term here worth arguing about. The fog unit
-// indexes the LUT with the depth buffer's own value, and FogLut_Exp() builds
-// the table through FogLut_CalcZ(), which maps index 0 to `far` and index 1 to
-// `near` -- that is, it already assumes the reversed depth this project's
-// GPU_GREATER-against-a-zero-clear gives it, so flipping again would invert the
-// gradient. Confirmed on hardware rather than argued: a diagnostic build with
-// the density at 0.04 instead of 0.0036 left the near facade and the car
-// untouched (62,60,47 -> 62,61,51) and pulled the far end of the same street to
-// 38,48,62, within a couple of levels of the 36,48,68 fog colour.
+// zFlip is false: FogLut_CalcZ() maps index 0 to `far` and 1 to `near`, i.e. the
+// table already assumes the reversed depth this project uses (GPU_GREATER against
+// a clear to 0). Flipping again would invert the gradient.
 //
-// #328, on hardware alone: the fog unit's mode and its LUT change at once on
-// the fragments of the draws still in flight, not after them. The 17:08
-// build's burst on the 3DS (the 19:23 build's log): the wet overlay turning
-// the fog off and on again around itself -- a mode write and a 128-word LUT
-// upload each time -- left the near road pale blue in 3 frames of 4 and the
-// whole tunnel washed in the fog colour now and then; the same overlay with
-// the fog kept on at colour 0 was dark every time, and a framebuffer flush
-// before the switch cleared it in 3 of 4. Azahar draws it right either way.
-// So the LUT goes up only when the curve changes, never NULL'd, and a switch
-// of the mode drains the GPU first (GPUREG_FRAMEBUFFER_FLUSH waits for the
-// colour and depth writes of what is in flight).
+// Hardware only: a change of the fog mode or its LUT hits the fragments of draws
+// still in flight, washing them in the fog colour. So the LUT goes up only when
+// the curve changes, is never NULL'd, and a mode switch drains the GPU first
+// (GPUREG_FRAMEBUFFER_FLUSH waits for the colour and depth writes in flight).
+// Azahar draws it right either way.
 static C3D_FogLut s_fogLut;
 static u32  s_fogColor = 0;
 static bool s_fogReady = false;
 static bool s_fogOn    = false;
 static bool s_fogMode  = false;   // the mode last given the GPU
-static bool s_fogLutDirty = false;
+static bool s_fogLutDirty = false; // the curve changed since the last upload
 
-// #400, on hardware alone: the first draw after a fog switch -- citro3d writes
-// the new mode (GPUREG_TEXENV_UPDATE_BUFFER, 0xE0) lazily, right in front of
-// that draw -- leaves nothing behind, neither colour nor depth. Every frame the
-// sky is drawn unfogged and the street fogged, so the first world batch of the
-// frame vanished: up close at section O30 that is a facade (its batch 28), and
-// the graffiti wall behind it, in the same instance, showed through. Read off
-// the console over GDB (2026-11-06): fog off, the facade is back; any draw put
-// in front of it -- even one wholly behind the camera, no fragments at all --
-// and it is back. Azahar draws it right either way. So the next draw after a
-// switch is preceded by a sacrificial one: two zero-area triangles, which take
-// the mode change and rasterise nothing. g_fogPrime: 0 off (the old way), 1 the
-// prime, 2 the prime then a framebuffer flush.
+// Hardware only: the first draw after a fog mode switch leaves nothing behind,
+// neither colour nor depth. citro3d writes the mode (GPUREG_TEXENV_UPDATE_BUFFER)
+// lazily, right in front of that draw, and the first world batch of the frame
+// would vanish. So a sacrificial draw goes first: two zero-area triangles, which
+// take the mode change and rasterise nothing. Azahar never shows the problem.
+// g_fogPrime: 0 off, 1 the prime, 2 the prime then a framebuffer flush.
 u32 g_fogPrime = 1;
-// #416: the same prime after a change of program. A tester's 3DS showed a
-// patch of wet road (the mural wall under the elevated road, Azahar never)
-// flicker between drawn and missing with the car standing still. The wet
-// road's batches go through scenerf.v.pica and the rest through scene.v.pica,
-// so the walk switches program batch by batch there -- the path #395 found
-// the hardware loses batches on, which the beam left (hlOverlay) and the wet
-// road did not. citro3d applies a program at the next draw
-// (shaderProgramConfigure: the output map and attribute setup), so that draw
-// is the first after the change, as #400's was after the fog mode. 0 turns
-// it off, for an A/B over GDB.
+// The same prime after a change of program, which citro3d also applies at the
+// next draw: without it wet road batches (scenerf.v.pica among scene.v.pica
+// ones) flicker on hardware. 0 turns it off, for an A/B over GDB.
 u32 g_progPrime = 1;
 static bool s_fogPrimePending = false;
 static u16* s_fogPrimeIdx = NULL;
 u32 g_fogPrimes = 0;   // primes drawn, for GDB
+
+// The fog curve's terms, and the optional multiplier (model3d_fog_shape).
 
 static float s_fogDensity, s_fogGradient, s_fogNear, s_fogFar;
 static float (*s_fogMul)(float z, const void* ctx) = NULL;
@@ -1394,6 +1309,7 @@ void model3d_fog_set(u32 rgb, float density, float gradient, float nearZ, float 
 }
 
 void model3d_fog_enable(bool on) {
+	// Without a curve set there is nothing to turn on.
 	if (on && !s_fogReady)
 		on = false;
 	s_fogOn = on;
@@ -1415,38 +1331,34 @@ void model3d_fog_enable(bool on) {
 	}
 }
 
-// Two surface-identification diagnostics, both off by default. Reading a
-// texture's identity back off a screenshot by eye does not work -- mean colour
-// is degenerate across 1591 textures and the vertex lighting moves it -- so
-// these answer "what is actually on that surface" exactly.
+// Two surface-identification diagnostics, both off by default, for finding out
+// exactly which texture is on a surface in a screenshot.
 //
 //   g_dbgOnlyHash  draws only the batches carrying this texture hash. Whatever
 //                  is left is the clear colour, so it also shows where a
 //                  texture is NOT.
 //   g_dbgHashTint  flat-shades every textured batch with the top three bytes
 //                  of its hash. One screenshot then names every surface at
-//                  once: match the pixel against the bank's hash list and the
-//                  nearest entry is exact, not approximate.
-//
-// Kept because the ground-surface work (TASKS.md #191) is not finished and
-// this is how it is measured.
+//                  once: match the pixel against the bank's hash list.
 u32  g_dbgOnlyHash = 0;
 bool g_dbgHashTint = false;
 // And one for what is drawn ON the surfaces: skips every model's blended pass,
 // so a screenshot shows whether a colour belongs to the surface itself or to
 // the glow and decal art laid over it.
 bool g_dbgNoBlend = false;
-// And the car light (#166): the old shader in its place, for comparing.
+// And the car light: the plain single-light shader in its place, for comparing.
 bool g_dbgCarPlainLight = false;
 
 // The frontend room's faces cull (model3d_draw_scene_part(), MODEL3D_SCENE_ROOM):
-// the platforms are wound with their fronts inward, and the shops' part
-// camera puts its eye where only that works -- the hood vinyls' look sits
-// 8 cm above PaintShop01's 5.42 m ceiling, which double-sided covers the
-// shot with the ceiling's back.
+// the platforms are wound with their fronts inward, and the shops' part camera
+// can sit above a room's ceiling (the hood vinyls' look in PaintShop01), which
+// double-sided would cover the shot.
 static bool s_roomCull = false;
 GPU_CULLMODE g_roomCullMode = GPU_CULL_BACK_CCW;
 
+// The depth, cull and blend state a pass starts from. GPU_GREATER against a depth
+// buffer cleared to 0 is citro3d's convention, and what C2D_TargetClear() leaves.
+// Culling is off but for a room (s_roomCull): cars and the world draw both sides.
 static void setCommonState(Model3DPass pass) {
 	switch (pass) {
 	case MODEL3D_PASS_SKY:
@@ -1469,13 +1381,12 @@ static void setCommonState(Model3DPass pass) {
 		GPU_SRC_ALPHA, GPU_ONE_MINUS_SRC_ALPHA);
 }
 
-// ------------------------------------------- sub-section frustum cull (#68)
+// ------------------------------------------------ sub-section frustum cull
 //
-// The four side planes of the frustum, in world space, exactly as world.c
-// pulls them out of the view-projection matrix. NULL turns the cull off, which
-// is what everything drawn with its own model matrix -- the car, the skydome,
-// the shadow quad, a frontend room -- wants: their batch boxes are in model
-// space and would be tested against the wrong thing.
+// The four side planes of the frustum, in world space, as world.c pulls them out
+// of the view-projection matrix. s_cullOn is false for everything drawn with its
+// own model matrix (the car, the skydome, the shadow quad, a frontend room):
+// their batch boxes are in model space.
 static float s_cullPlanes[4][4];
 static bool  s_cullOn = false;
 
@@ -1494,12 +1405,10 @@ static bool s_feX2 = false;
 // BATCH_FE_VALPHA batch can turn on shade.w for itself and put it back.
 static float s_shadeNow[3];
 
-// What the frame actually submitted, for the status overlay. The section count
-// alone says nothing: a section culled down to two cells and one drawn whole
-// both count as one.
+// What the frame actually submitted, for the status overlay.
 static u32 s_drawCalls = 0;
 static u32 s_drawTris  = 0;
-// And how many scenery instances it drew at each level (#247).
+// And how many scenery instances it drew at each level.
 static u32 s_lodDrawnA = 0;
 static u32 s_lodDrawnB = 0;
 // Bumped by every new view (model3d_set_cull_planes, model3d_set_lod_view),
@@ -1520,50 +1429,43 @@ void model3d_set_cull_planes(const float planes[4][4])
 	s_lodFrame++;
 }
 
-// The projected headlight (#296, model3d.h): this frame's projector, the
+// The projected headlight (model3d.h): this frame's projector, the
 // program that draws it and what it drew.
 static bool s_hlOn = false;
 static Model3DHeadlight s_hl;
 static ModelShader s_hlShader;
 static int s_uHl = -1;
 static u32 s_hlBatches, s_hlSwitches;
-// #412: what hlOverlay() drew, in triangles, and whether its runs and cells
-// are cut to the beam's own frustum. A tester's 3DS dropped frames in the
-// bright, built-up spots (the body shop's entrance, a back alley), and the
-// user's own 3DS log put up to 200 beam batches a frame there, each one
-// whole: a street tile with one corner in the beam laid the beam over all of
-// it. The beam's texel is zero outside its six planes (carlights.c), so a run
-// or cell box wholly outside them adds nothing, and is no longer drawn.
-// 0 over GDB draws the whole batches again, for an A/B.
+// 1 cuts the runs and cells hlOverlay() draws to the beam's own frustum. The
+// beam's texel is zero outside its six planes (carlights.c), so a box wholly
+// outside them adds nothing; drawing whole street tiles for one lit corner cost
+// real frame time. 0 over GDB draws the whole batches, for an A/B.
 u32 g_hlRunCull = 1;
 static bool s_hlCull = false;
-// #412 one pass: the plain draw of a batch whose beam pieces are queued for
-// the one-pass flush skips exactly the runs and cells s_hlCull keeps, so each
-// piece is drawn once -- plain outside the beam, through scenehl inside it.
+// One pass: the plain draw of a batch whose beam pieces are queued for the
+// one-pass flush skips exactly the runs and cells s_hlCull keeps, so each piece
+// is drawn once, plain outside the beam and through scenehl inside it.
 static bool s_hlSkip = false;
 static u32 s_hlTris;
-static u32 s_hlFullBatches;   // #412: of s_hlBatches, drawn one-pass
+static u32 s_hlFullBatches;   // of s_hlBatches, drawn one-pass
 static bool hlBoxIn(const float lo[3], const float hi[3]);
-// #395: true draws the beam the pre-#395 way, each batch in the beam through
-// scenehl.v.pica in place of its plain draw (model3d_set_beam_inline, the
-// config's DbgNoBeam=3); false lays it over the plain draw (hlOverlay).
+// True draws each batch in the beam through scenehl.v.pica in place of its plain
+// draw (model3d_set_beam_inline, DbgNoBeam=3); false lays the beam over the plain
+// draw (hlOverlay).
 static bool s_hlInline = false;
 
 void model3d_set_beam_inline(bool on)
 {
 	s_hlInline = on;
 }
-// The road's reflection's (#296): reflective batches drawn with the capture,
+// The road's reflection's: reflective batches drawn with the capture,
 // and instance mirrors put up in a reflection view.
 static u32 s_rfBatches, s_reflMirrors;
 
-// The CPU split of the draws (#345, DbgCpuSplit=1): ticks in updateInstances()
-// (the per-instance LOD and cull, pure arithmetic that could run on another
-// core) and inside C3D_DrawElements() (citro3d flushing the dirty state and
-// writing the draw into the command list, which has to stay on the render
-// core). Everything else in a model draw is the batch walk: the batch and run
-// tests and the state calls that only mark citro3d's state dirty. Off, the
-// cost is one test of a bool per draw.
+// The CPU split of the draws (DbgCpuSplit=1): ticks in updateInstances() (the
+// per-instance LOD and cull, pure arithmetic) and inside C3D_DrawElements()
+// (citro3d writing the dirty state and the draw into the command list, which has
+// to stay on the render core). The rest of a model draw is the batch walk.
 static bool s_cpuSplit = false;
 static u64  s_cpuInst, s_cpuEmit;
 
@@ -1579,18 +1481,16 @@ void model3d_cpu_split(u64* outInst, u64* outEmit)
 	s_cpuInst = s_cpuEmit = 0;
 }
 
-// Program changes: citro3d applies one at the next draw (shaderProgramConfigure,
-// and the whole code blob when the new program's DVLB is another one), so a
-// draw right after a change is timed apart from the rest.
+// Program changes, for the split's timing: a draw right after one is counted
+// apart, because citro3d applies it there (shaderProgramConfigure).
 static const shaderProgram_s* s_lastProg;
 static bool s_progChanged;
 static u32  s_cpuDraws, s_cpuSwitches;
 static u64  s_cpuEmitSw;
 
-// Since #352 every program here comes from one blob (shaders.h), so a change
-// of program no longer changes the code; what is timed apart is a draw after
-// a code change, which is what still costs (another module's blob, or one
-// left over from before).
+// C3D_BindProgram, noting the change. Every program here comes from one blob
+// (shaders.h), so s_progChanged is only set when the shader code itself changes:
+// another module's blob, or the first bind.
 static inline void bindProg(shaderProgram_s* prog)
 {
 	if (prog != s_lastProg) {
@@ -1598,7 +1498,7 @@ static inline void bindProg(shaderProgram_s* prog)
 			s_lastProg->vertexShader->dvle->dvlp != prog->vertexShader->dvle->dvlp;
 		s_lastProg = prog;
 		if (g_progPrime)
-			s_fogPrimePending = true;   // #416, see g_progPrime
+			s_fogPrimePending = true;   // see g_progPrime
 	}
 	C3D_BindProgram(prog);
 }
@@ -1612,7 +1512,7 @@ void model3d_cpu_split_counts(u32* outDraws, u32* outSwitches, u64* outSwitchTic
 	s_cpuEmitSw = 0;
 }
 
-// What the batch walk did (#352), for the CPU split's log: the sections'
+// What the batch walk did, for the CPU split's log: the sections'
 // batches looked at, the ones a box test dropped, the ones drawn, the runs
 // walked, the run boxes tested and the TEV rebuilds.
 u32 g_walk[MODEL3D_WALK_COUNT];
@@ -1623,8 +1523,8 @@ void model3d_walk_stats(u32 out[MODEL3D_WALK_COUNT])
 	memset(g_walk, 0, sizeof(g_walk));
 }
 
-// #400's prime (see g_fogPrime): drawn through the model's own program, buffers
-// and state, so citro3d emits the pending fog mode in front of it, not in
+// The sacrificial draw (see g_fogPrime), through the model's own program, buffers
+// and state, so citro3d emits the pending changes in front of it and not in
 // front of the real draw. Index 0 three times over is a point, not a triangle.
 static void fogPrimeDraw(void)
 {
@@ -1644,21 +1544,12 @@ static void fogPrimeDraw(void)
 	g_fogPrimes++;
 }
 
-// #486, on hardware alone: a tester's 3DS on the first-run display level
-// (3: Light Trails and Over Bright on, no bleach) flashed the top screen a
-// flat blue-grey for one frame, twice half a second apart -- the fog colour
-// (36,48,68) added over the whole frame, which is what a fogged ONE / ONE
-// full-screen quad at window depth paints. Azahar never showed it, even
-// sampling every frame at the spot. The post passes (trails.c, smear.c,
-// bleach.c) each bind their own program and draw through citro3d directly,
-// so neither #400's fog prime nor #416's program prime ever covered them:
-// the fog-off before the neon is lazy, and the first draw after a change of
-// program is the one the hardware has been seen to lose. So each post pass,
-// once its program and quad are bound, comes here: the fog mode written off
-// again (re-emitted even when citro3d thinks it already is) and a zero-area
-// draw through the pass's own buffers in front of its first real one, to
-// take both changes. model3d's own next draw primes again (its program is no
-// longer the one it last bound).
+// The post passes (trails.c, smear.c, bleach.c) bind their own program and draw
+// through citro3d directly, so the primes above don't cover them. Hardware only:
+// without this a full-screen additive quad can be drawn still fogged, which
+// flashes the whole screen the fog colour for a frame. So each pass comes here
+// once its program and quad are bound: the fog mode is written off again and a
+// zero-area draw takes both changes. model3d's own next draw primes again.
 void model3d_post_pass_prime(void)
 {
 	model3d_fog_enable(false);
@@ -1668,6 +1559,8 @@ void model3d_post_pass_prime(void)
 	s_fogPrimePending = true;
 }
 
+// Every model draw call goes through here: the prime first when one is pending,
+// and the timing when the CPU split is on.
 static inline void drawElems(int count, const void* indices)
 {
 	if (s_fogPrimePending)
@@ -1738,7 +1631,7 @@ u32 model3d_headlight_tris(void)
 	return s_hlTris;
 }
 
-// The road's reflection (#296, model3d.h): this frame's capture and the
+// The road's reflection (model3d.h): this frame's capture and the
 // program the reflective batches take it through.
 static bool s_rfOn = false;
 static const C3D_Tex* s_rfTex;
@@ -1768,7 +1661,7 @@ void model3d_reflection_stats(u32* outBatches, u32* outMirrors)
 	if (outMirrors) *outMirrors = s_reflMirrors;
 }
 
-// #328's batch dump (model3d.h): lines still to write, the draw order so far
+// The debug batch dump (model3d.h): lines still to write, the draw order so far
 // and the view-projection drawBakedLod() last bound.
 static int s_dumpLeft;
 static int s_dumpSeq;
@@ -1826,15 +1719,12 @@ void model3d_draw_stats(u32* outCalls, u32* outTris)
 	if (outTris)  *outTris  = s_drawTris;
 }
 
-// eViewPlatInterface::GetVisibleStateSB (Speed.elf 0x801e9608), which is what
-// eView::GetVisibleState and so IsAABBCurrentlyVisible come down to: the box as
-// a centre and a half-extent, `r` its radius along the plane normal and `d` the
-// centre's signed distance, so d + r < 0 is outside and d - r < 0 a straddle.
-// Returns 0 outside, 1 straddling, 2 fully inside -- and 2 is the state
-// ScenerySectionHeader::TreeCull (0x80209724) hands down to a node's children
-// so they are never tested again. Four planes here rather than six, because
-// near and far are already bounded by world.c's DRAW_RADIUS distance test, the
-// same four SetupSceneryCullInfoPlat (0x801d7280) caches.
+// Tests a box against the four side planes: 0 outside, 1 straddling, 2 fully
+// inside. The box is a centre and a half-extent, `r` its radius along the plane
+// normal and `d` the centre's signed distance, so d + r < 0 is outside and
+// d - r < 0 a straddle. Four planes, not six: near and far are already bounded by
+// world.c's draw radius (retail eViewPlatInterface::GetVisibleStateSB, Speed.elf
+// 0x801e9608, with the planes SetupSceneryCullInfoPlat 0x801d7280 caches).
 static int boxState(const float lo[3], const float hi[3])
 {
 	int state = 2;
@@ -1857,7 +1747,7 @@ static int boxState(const float lo[3], const float hi[3])
 
 // ------------------------------------------------ per-instance scenery LOD
 //
-// TASKS.md #247. Retail chooses each scenery instance's level of detail every
+// Retail chooses each scenery instance's level of detail every
 // frame from how big it is on screen, not by how far its section is: Speed.elf
 // DrawAScenery (0x80208fa4), whose player-view path is all of this --
 //
@@ -1875,10 +1765,6 @@ static int boxState(const float lo[3], const float hi[3])
 // model's three numbers are folded into `density` at pack time; the rest is
 // here. Its frustum test is the instance's box, and only when its parent
 // straddles the view, as GetVisibleState is only asked then.
-//
-// It replaces world.c's LOD_SWITCH, which was the port's own number: one
-// switch per section at 40 m, with the far tier preferring the Z model --
-// the reflection-view level retail never draws in a player view.
 static bool  s_lodOn = false;
 static float s_lodEye[3];
 static float s_lodFwd[3];
@@ -1901,11 +1787,11 @@ void model3d_set_lod_view(const float eye[3], const float fwd[3], float H)
 	s_lodOn = true;
 }
 
-// g_WorldLodLevel (#326). SPEED2.EXE's scenery pick (FUN_005D6570, the PC's
+// g_WorldLodLevel. SPEED2.EXE's scenery pick (FUN_005D6570, the PC's
 // DrawAScenery) takes an instance's A model (+0x30) only when FUN_005BE1C0
 // reads 2, worldLod 2 or 3; at 0 and 1 every instance in the player's view is
 // its B (+0x34), however near. The env and reflection views' picks do not read
-// it. (0x883DDC, which FUN_005D2850 sets from the same value, is read nowhere.)
+// it.
 static bool s_lodAllowA = true;
 
 void model3d_set_world_lod(int level)
@@ -1916,10 +1802,10 @@ void model3d_set_world_lod(int level)
 	s_lodAllowA = allowA;
 }
 
-// The env faces' pass of DrawAScenery (#166): the same P with the face
-// camera's H, one threshold and no A/B choice -- the Z model (or B, for a
-// 0x400 instance) at P >= 32. track_pack.py has already resolved which model
-// that is and where it sits (ModelInstance::env).
+// The env faces' pass of DrawAScenery: the same P with the face camera's H, one
+// threshold and no A/B choice -- the Z model (or B, for a 0x400 instance) at
+// P >= 32. track_pack.py has already resolved which model that is and where it
+// sits (ModelInstance::env).
 static bool s_envView = false;
 
 // model3d_draw_instance()'s draw of one instance on its own: the instance, the
@@ -1927,12 +1813,11 @@ static bool s_envView = false;
 static s32 s_solo = -1;
 static u8 s_soloNeed = 0;
 static const u8* s_soloMask = NULL;
+// The GameCube's threshold on P.
 #define ENV_P_MIN        32
-// The pick's threshold in force: ENV_P_MIN, or DbgEnvPMin's (the env
-// faces' 3DS cost, measured against what they add to the car).
-// PORT (#432): 64 on the 3DS -- instances under ~16 px of a 64 px face
-// are left out, not ~8. P 128 was pixel-identical at D24 and cut J29.1's
-// env triangles 15%; 64 sits between. DbgEnvPMin=32 is the GameCube's.
+// PORT: 64 here, which leaves out instances under ~16 px of a 64 px face rather
+// than ~8. Cheaper, with no visible difference on the car. DbgEnvPMin sets
+// another (32 is the GameCube's).
 #define ENV_P_MIN_3DS    64
 static int s_envPMin = ENV_P_MIN_3DS;
 
@@ -1942,12 +1827,11 @@ void model3d_set_env_pmin(int p)
 	s_lodFrame++;
 }
 
-// PORT (#432): an env frame's faces share one eye and one H, so the
-// distance half of envPick() (and a model's reach) is the same for every
-// face: it is worked out once per eye into the second half of envState and
-// each face does only its own half-space and box tests. s_envDistGen moves
-// on whenever what that half reads changes -- the eye, H, P_MIN, or a
-// reflection view's terrain rule.
+// PORT: an env frame's faces share one eye and one H, so the distance half of
+// envPick() (and a model's reach) is the same for every face: it is worked out
+// once per eye into the second half of envState and each face does only its own
+// half-space and box tests. s_envDistGen moves on whenever what that half reads
+// changes: the eye, H, P_MIN, or a reflection view's terrain rule.
 static bool  s_envPickOnce = true;
 static u32   s_envDistGen = 1;
 static float s_envDistKey[6];
@@ -1964,11 +1848,10 @@ void model3d_set_env_view(bool on)
 	s_lodFrame++;
 }
 
-// The world origin (model3d.h, TASKS.md #376-#378, #382, #387): while it is
-// set, drawBakedLod() subtracts it from every position in the shader
-// (posoff) and folds it back into each matrix it uploads here, in 32-bit
-// floats, so the clip position is the same and the shader's dp4 works on
-// numbers near the camera.
+// The world origin (model3d_set_world_origin): while it is set, drawBakedLod()
+// has the shader subtract it from every position (posoff) and folds it back into
+// each matrix it uploads here, in 32-bit floats, so the clip position is the same
+// and the shader's dp4 works on numbers near the camera.
 static bool  s_originOn = false;
 static float s_origin[3];
 
@@ -1996,7 +1879,7 @@ static void originFold(C3D_Mtx* out, const C3D_Mtx* in)
 			in->r[i].z * s_origin[2];
 }
 
-// A reflection view (#296, model3d.h): an env view less the terrain, each
+// A reflection view (model3d_set_refl_view): an env view less the terrain, each
 // instance drawn through s_reflVp times its mirror. The mirror bound now is
 // s_reflRow, uploaded as s_reflVp * W with W the identity but for its z row;
 // drawBakedLod() puts the plain matrix up, which is the row (0, 0, 1, 0).
@@ -2053,7 +1936,8 @@ static u8 instancePick(const ModelInstance* in)
 }
 
 // The env view's pick for one instance: INST_DRAW_B (its base or far run is
-// the env model), INST_DRAW_E (its env-tier run) or 0.
+// the env model), INST_DRAW_E (its env-tier run) or 0. envPickDist() and
+// envPickAhead() are the same test in two halves; keep the three in step.
 static u8 envPick(const ModelInstance* in)
 {
 	const u32 kind = in->env & INST_ENV_KIND;
@@ -2108,6 +1992,7 @@ static inline bool envPickAhead(const ModelInstance* in)
 }
 
 static void envDistSync(void)
+	// Moves s_envDistGen on when anything envPickDist() reads has changed.
 {
 	const float k[6] = { s_lodEye[0], s_lodEye[1], s_lodEye[2], s_lodH,
 		(float)s_envPMin, s_reflView ? 1.0f : 0.0f };
@@ -2128,10 +2013,9 @@ static inline u8 viewAny(const Model3D* m)
 	return s_envView ? m->envAny : m->instAny;
 }
 
-// This frame's state for every instance of `m`, once a frame. The model's
-// own box stands in for TreeCull's parent node: wholly inside and no instance
-// needs a test of its own, which in a section in front of the camera is most
-// of them.
+// Works out what every instance of `m` draws in the current view, once a view.
+// The model's own box stands in for TreeCull's parent node: when it is wholly
+// inside, no instance needs a box test of its own.
 static void updateInstances(Model3D* m)
 {
 	if (s_envView) {
@@ -2139,6 +2023,8 @@ static void updateInstances(Model3D* m)
 			return;
 		m->envFrame = s_lodFrame;
 		if (s_envPickOnce) {
+			// The distance half is shared by all of an eye's faces; only redo it
+			// when the eye changed.
 			u8* dist = m->envState + m->numInsts;
 			envDistSync();
 			if (m->envDistGen != s_envDistGen) {
@@ -2166,6 +2052,7 @@ static void updateInstances(Model3D* m)
 				m->envAny = 0;
 				return;
 			}
+			// Then this face's own half: in front of it, and in its frustum.
 			float bbmax[3];
 			for (int k = 0; k < 3; k++)
 				bbmax[k] = m->center[k] * 2.0f - m->bbmin[k];
@@ -2191,13 +2078,11 @@ static void updateInstances(Model3D* m)
 			m->envAny = any;
 			return;
 		}
-		// PORT: the picks are envPick's, but worked out cheapest first. P >=
-		// ENV_P_MIN is d <= R (1 + H / ENV_P_MIN), so a model whose env
-		// instances all sit further than that from the eye has none to draw,
-		// and an instance is only box-tested once its distance passes. Retail
-		// tests the box first; the pick is the same either way. (It saves
-		// little: a face's cost is its draws, ~0.5 ms per 1,000 triangles on
-		// Azahar, not these tests.)
+		// The pick done whole, face by face (model3d_set_env_pick_once(false)).
+		// PORT: retail tests the box first; here the cheap distance test goes
+		// first. P >= s_envPMin is d <= R (1 + H / s_envPMin), so a model whose
+		// env instances all sit further than that from the eye has none to draw.
+		// The pick is the same either way.
 		const float reach = m->envMaxR * (1.0f + s_lodH / (float)s_envPMin);
 		float d2 = 0.0f;
 		for (int k = 0; k < 3; k++) {
@@ -2238,6 +2123,7 @@ static void updateInstances(Model3D* m)
 		m->envAny = any;
 		return;
 	}
+	// The player's view: LOD and frustum together.
 	if (m->instFrame == s_lodFrame)
 		return;
 	m->instFrame = s_lodFrame;
@@ -2278,6 +2164,7 @@ static inline u8 batchNeed(const Model3D* m, int i)
 }
 
 static inline void submitRange(const Model3D* m, u32 first, u32 count)
+	// One draw call over a range of the index pool, counted.
 {
 	if (!count)
 		return;
@@ -2370,7 +2257,7 @@ static void drawInstancedRuns(const Model3D* m, const ModelBatch* b, u8 need,
 		if (keep && (s_hlCull || s_hlSkip)) {
 			// A boxed piece by its own box, the rest by their instance's,
 			// the boxes the view's cull already trusts. One with neither is
-			// the beam's. s_hlSkip keeps the complement (#412 one pass).
+			// the beam's. s_hlSkip keeps the complement (the one-pass beam).
 			bool in = true;
 			if (r->box != RUN_NO_BOX) {
 				const RunBox* bx = &m->runBoxes[r->box];
@@ -2408,7 +2295,7 @@ static void drawInstancedRuns(const Model3D* m, const ModelBatch* b, u8 need,
 }
 
 // Submits one batch. `state` is what boxState() said about its own box: 2, or
-// a model with no cells, draws it in one call exactly as before; 1 walks the
+// a model with no cells, draws it in one call; 1 walks the
 // cells and draws each run of kept ones as a single call, which it can because
 // a batch's cells are laid out consecutively in the index pool.
 static void drawBatchRuns(const Model3D* m, const ModelBatch* b, int state)
@@ -2514,23 +2401,23 @@ void model3d_set_car_lod(int lod) {
 	s_nextCarLod = lod < 0 ? 0 : lod >= MODEL3D_CAR_LODS ? MODEL3D_CAR_LODS - 1 : lod;
 }
 
-// ------------------------------------------- the in-world car light (#166)
+// ------------------------------------------------- the in-world car light
 //
 // carsh.v.pica: the GameCube's per-vertex harmonics pass
 // (epCalculateSphericalHarmonicsPOS16, Speed.elf 0x801e1c90), drawn twice --
 // once for ps_Model mode 7's diffuse half, once more, additively, for its
 // specular half (see the shader for the split).
 typedef struct {
-	DVLE_s*         dvle;     // the shared blob's (shaders.h, #352)
+	DVLE_s*         dvle;     // the shared blob's (shaders.h)
 	shaderProgram_s program;
 	bool            ready, tried;
 	int uMvp, uSh, uEye, uMatD0, uMatD1, uMatS0, uMatS1, uMatP, uGloss;
-	// The reflection, carenv.v.pica (#309); uEnvm -1 leaves the cars
+	// The reflection, carenv.v.pica; uEnvm -1 leaves the cars
 	// without it.
 	DVLE_s*         envDvle;
 	shaderProgram_s envProgram;
 	int uEnvm, uEnvK0, uEnvK1;
-	// Both over the opaque batches in one draw, carge.v.pica (#431); geReady
+	// Both over the opaque batches in one draw, carge.v.pica; geReady
 	// false leaves the two passes.
 	DVLE_s*         geDvle;
 	shaderProgram_s geProgram;
@@ -2561,6 +2448,7 @@ static bool envMatchesSh(const DVLE_s* sh, const DVLE_s* env, shaderInstance_s* 
 	return true;
 }
 
+// Loads the reflection's program. On any mismatch the cars go without it.
 static void envInit(ShShader* sh) {
 	sh->uEnvm = -1;
 	sh->envDvle = shaders_get(SHADER_CARENV);
@@ -2580,7 +2468,7 @@ static void envInit(ShShader* sh) {
 	sh->uEnvK1 = shaderInstanceGetUniformLocation(v, "envk1");
 }
 
-// carge.v.pica (#431) draws with the uniforms model3d.c sets for carsh, so it
+// Loads carge.v.pica. It draws with the uniforms set for carsh, so it
 // must have every one it reads on carsh's register, and carsh's constants.
 static void geInit(ShShader* sh) {
 	static const char* const kShared[] = {
@@ -2615,6 +2503,8 @@ static void geInit(ShShader* sh) {
 	sh->geReady = true;
 }
 
+// Loads the car light's programs on first use. A failure is remembered, and the
+// cars keep the plain light.
 static bool shInit(void) {
 	ShShader* sh = &s_shShader;
 	if (sh->tried)
@@ -2660,18 +2550,16 @@ bool model3d_set_light_mats(Model3D* m, const u8* mats, int n) {
 	return true;
 }
 
-// #345: one draw call per run of batches that draw alike. An assembled car is
-// a few dozen parts, each with its own batches, and drawBatchPass() puts every
-// batch through citro3d's per-draw state flush -- three times on the in-world
-// car, whose opaque batches take a gloss and an env pass too. Neighbours in
-// draw order whose texture slot, flags (paint slot, LOD, wheel corner and
-// part) and light material all match are drawn with the same state, so their
-// index ranges are laid end to end and drawn as one. The draw order and every
-// state the loop sets are what they were, so the picture is too. Only for a
-// model with nothing that keeps batch numbers or index ranges of its own: no
-// LOD split, no env tier, no cull cells or runs, no collision cutoff.
+// Batch merging: one draw call per run of batches that draw alike. An assembled
+// car is a few dozen parts, each with its own batches, and every batch costs a
+// citro3d state flush (three on the in-world car, with its gloss and env passes).
+// Batches whose texture slot, flags and light material all match are drawn with
+// the same state, so their index ranges are laid end to end and drawn as one. The
+// picture does not change. Only for a model with nothing that keeps batch numbers
+// or index ranges of its own: no LOD split, env tier, cull cells, runs or
+// collision cutoff.
 int g_dbgNoMerge = 0;
-// DbgNoMergeSort=1: the #345 merge alone, neighbours only (the A/B check).
+// DbgNoMergeSort=1: merges draw-order neighbours only, for an A/B.
 int g_dbgNoMergeSort = 0;
 int g_mergeStat[7];
 
@@ -2685,19 +2573,18 @@ static bool mergeSameState(const Model3D* m, int a, int b) {
 		(!m->lightMat || m->lightMat[a] == m->lightMat[b]);
 }
 
-// Whether two opaque batches' draw order can show (#352). Opaque, depth-tested
-// geometry ends up the same whatever order it is drawn in, except where two
-// surfaces meet at one depth (GPU_GREATER keeps the first); the gloss and env
-// passes over it add at GEQUAL, which is order-free. So only batches whose boxes
-// meet are kept in order -- unless they are never drawn at one level of detail.
-// A wheel moves (spin, steer, suspension) and its rim may stand in for another
-// LOD's (s_carRimSwap), so its box is widened to the ball it can sweep and its
-// LOD bits are not trusted.
+// Whether two opaque batches' draw order can show. Opaque, depth-tested geometry
+// ends up the same whatever order it is drawn in, except where two surfaces meet
+// at one depth (GPU_GREATER keeps the first); the gloss and env passes over it add
+// at GEQUAL, which is order-free. So only batches whose boxes touch are kept in
+// order, unless no level of detail draws both. A wheel moves (spin, steer,
+// suspension) and its rim may stand in for another LOD's (s_carRimSwap), so its
+// box is widened to the ball it can sweep and its LOD bits are not trusted.
 #define MERGE_TOUCH 0.01f
 static bool mergeOrderMatters(const Model3D* m, int a, int b) {
 	const ModelBatch* x = &m->batches[a];
 	const ModelBatch* y = &m->batches[b];
-	// An opening part (#372 step 7) swings well past its box, and may be
+	// An opening part swings well past its box, and may be
 	// left out of a draw altogether: kept in order with everything.
 	if ((x->flags | y->flags) & MODEL3D_BATCH_PART)
 		return true;
@@ -2795,7 +2682,7 @@ static void mergeOrder(const Model3D* m, int* seq) {
 			ng++;
 		}
 	}
-	// What could merge at best (#352's log): distinct states, all told, and
+	// Stats only: what could merge at best, as distinct states, all told, and
 	// with the LOD bits / the retail low flag bits left out.
 	{
 		int d[3] = { 0, 0, 0 };
@@ -2879,7 +2766,7 @@ int model3d_merge_batches(Model3D* m) {
 		free(idx);
 		return 0;
 	}
-	// #352: the opaque slice gathered by state first (mergeOrder), so batches
+	// The opaque slice is gathered by state first (mergeOrder), so batches
 	// that draw alike but sit apart in file order still become one draw.
 	int* seq = (int*)malloc((size_t)n * sizeof(int));
 	if (!seq) {
@@ -2889,7 +2776,7 @@ int model3d_merge_batches(Model3D* m) {
 		return 0;
 	}
 	mergeOrder(m, seq);
-	// The glass (#324): each window batch stays a batch of its own, so it can
+	// The glass: each window batch stays a batch of its own, so it can
 	// take its own cracked pane; glassAt is where each one lands.
 	s16* glassOf = NULL;
 	u16* glassAt = NULL;
@@ -3056,6 +2943,7 @@ void model3d_set_glass_levels(Model3D* m, const u8 level[MODEL3D_GLASS_WINDOWS])
 	}
 }
 
+// The world camera the in-world cars are lit from (model3d_set_car_view).
 static bool  s_carViewSet = false;
 static float s_carEye[3], s_carRight[3], s_carDown[3], s_carFwd[3];
 
@@ -3087,6 +2975,7 @@ void model3d_set_car_env(const C3D_Tex* sphere, const float right[3], const floa
 	}
 }
 
+// Finds the lamps around a car, or NULL (model3d_set_car_light_query).
 static Model3DCarLightQuery s_carLightFn = NULL;
 static void* s_carLightUd = NULL;
 
@@ -3118,9 +3007,9 @@ void model3d_set_car_rig(const Model3DShaperLight* rig, bool frontEnd) {
 	s_carRigFe = frontEnd;
 }
 
-// Irradiance::UpdateCoeffs (0x800ca1f4): one light of colour `col` * s from
-// unit direction d into the ten quadratic coefficients, each RGBA. The yz
-// term takes c1 where the others take 2 c1, as retail's does.
+// Adds one light, colour `col` * s from unit direction d, to the ten quadratic
+// harmonics coefficients, each RGBA. The yz term takes c1 where the others take
+// 2 c1, as retail's does (Irradiance::UpdateCoeffs, 0x800ca1f4).
 static void shUpdate(float c[10][4], const float d[3], const float col[4], float s) {
 	const float c1 = 0.429043f, c2 = 0.511664f, c3 = 0.743125f, c4 = 0.886227f,
 	            c5 = 0.247708f;
@@ -3146,16 +3035,16 @@ static void shUpdate(float c[10][4], const float d[3], const float col[4], float
 	}
 }
 
-// UpdateByDirectionalLight (0x800ca454): the light from unit direction `d`,
-// and a twentieth of it negated from the far side.
+// Adds a directional light: from unit direction `d`, and a twentieth of it
+// negated from the far side (retail UpdateByDirectionalLight, 0x800ca454).
 static void shLight(float c[10][4], const float d[3], const float col[4]) {
 	const float nd[3] = { -d[0], -d[1], -d[2] };
 	shUpdate(c, d, col, 1.0f);
 	shUpdate(c, nd, col, -1.0f / 20.0f);
 }
 
-// The car's light context in the world: elSetupLights for the rig and the
-// lights QueryLightDatabase finds around the car at `origin`.
+// Works out the light on a car at `origin`, in world space: the shaper rig plus
+// the lights the query finds around it (retail elSetupLights, 0x800cb290).
 static void carLightWorld(const float origin[3], float c[10][4]) {
 	memset(c, 0, sizeof(float) * 10 * 4);
 	for (int k = 0; k < MODEL3D_RIG_LIGHTS; k++) {
@@ -3221,11 +3110,11 @@ static void carLightWorld(const float origin[3], float c[10][4]) {
 	}
 }
 
-// That context in a frame's model space, elCloneLightContext's rotation
-// (Irradiance::Transform, 0x800ca530), and elSetupEnvMap's eye (0x800cb054):
-// the car's own, or one of its wheels' (CarRenderInfo::Render clones it per
-// wheel). `rot` has the frame's axes in world space as rows, `origin` is its
-// origin in the world.
+// Turns that light into a frame's model space (elCloneLightContext's rotation,
+// Irradiance::Transform 0x800ca530) and works out the frame's eye point
+// (elSetupEnvMap, 0x800cb054). The frame is the car's own or one of its wheels',
+// as CarRenderInfo::Render clones it per wheel. `rot` has the frame's axes in
+// world space as rows, `origin` is its origin in the world.
 static void carLightFrame(const float c[10][4], const float rot[3][3],
 		const float origin[3], float out[10][4], float eye[3]) {
 	// Into model space, as a quadratic form: p'(n) = p(Rot n), A' = Rot' A
@@ -3271,7 +3160,7 @@ static void carLightFrame(const float c[10][4], const float rot[3][3],
 		eye[a] = ll > 1e-6f ? l[a] / ll * len : (a == 2 ? len : 0.0f);
 }
 
-// ------------------------------------------------ the wheels' motion (#296)
+// ------------------------------------------------------- the wheels' motion
 //
 // CarState::CalculateWheelMatrices (Speed.elf 0x801aa974) gives each corner a
 // matrix: RotY by the spin, then RotZ by the steering as drawn at the front,
@@ -3285,7 +3174,7 @@ static void carLightFrame(const float c[10][4], const float rot[3][3],
 
 // One frame a car's batches are drawn in: the body's (0), a corner part's
 // (4..15: MODEL3D_BATCH_CORNER / _WHEEL bits), or an opening part's (16..20:
-// PART_FRAME0 + MODEL3D_PART_FRAMES, #372 step 7). `rot` and `origin` as
+// PART_FRAME0 + MODEL3D_PART_FRAMES). `rot` and `origin` as
 // carLightFrame takes them; `sh`, `eye` and `envm` for carsh, `normal` for
 // car.v.pica.
 typedef struct {
@@ -3294,13 +3183,14 @@ typedef struct {
 	float sh[10][4], eye[3], envm[3][3];
 } WheelFrame;
 #define PART_FRAME0  16
-// The engine's and the trunk install's scaled light (#314,
-// MODEL3D_BATCH_PART_LIT): the body's frame, its SH times the location's
-// animT x0.6 (hood) or x0.9 (trunk) -- Render's copied light context
-// scaled by [0x8033c1f8] / [0x8033c208].
+// The engine's and the trunk install's scaled light (MODEL3D_BATCH_PART_LIT):
+// the body's frame, its SH times the location's animT x0.6 (hood) or x0.9
+// (trunk) -- Render's copied light context scaled by [0x8033c1f8] /
+// [0x8033c208].
 #define LIT_FRAME0   (PART_FRAME0 + MODEL3D_PART_FRAMES)
 #define WHEEL_FRAMES (LIT_FRAME0 + 2)
 
+// The poses set for the next car draw, and the state of the one under way.
 static Model3DWheels s_nextWheels;
 static bool s_nextWheelsSet = false;
 static Model3DPartPose s_nextParts;
@@ -3365,6 +3255,7 @@ static void wheelShFrame(WheelFrame* f) {
 				f->rot[j][1] * s_carEnvAxes[k][1] + f->rot[j][2] * s_carEnvAxes[k][2];
 }
 
+// Puts a frame's uniforms up, for whichever car program is drawing.
 static void wheelUpload(const WheelFrame* f) {
 	if (!s_wh.sh) {
 		C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, s_carShader.uMvp, (C3D_Mtx*)&f->mvp);
@@ -3423,6 +3314,8 @@ static void wheelBegin(const Model3D* m, const C3D_Mtx* mvp, const C3D_Mtx* norm
 
 static void frameCompose(int g, const float R[3][3], const float t[3]);
 
+// Works out frame `g` for this draw: a bay's scaled light, an opening part, or
+// a wheel corner. Done on first use, noted in s_wh.built.
 static void wheelBuild(int g) {
 	if (g >= LIT_FRAME0) {
 		const int loc = g - LIT_FRAME0;
@@ -3433,7 +3326,7 @@ static void wheelBuild(int g) {
 			for (int c = 0; c < 4; c++)
 				f->sh[i][c] *= k;
 		// With a level-3 ENGINE / TRUNK_AUDIO part, that bay's neon lights
-		// it (#506): the colour into the constant term, x animT x0.6 on the
+		// it: the colour into the constant term, x animT x0.6 on the
 		// hood and x1.5 on the trunk (Speed.elf [0x8033c1f8] / [0x8033c1b8];
 		// SPEED2.EXE 0x630571 / 0x630793).
 		const float kn = s_wh.parts.animT[loc] * (loc ? 1.5f : 0.6f);
@@ -3509,6 +3402,7 @@ static void frameCompose(int g, const float R[3][3], const float t[3]) {
 	s_wh.built |= 1u << g;
 }
 
+// Picks the frame a batch belongs to and puts its uniforms up if they are not.
 static void wheelBind(const ModelBatch* b) {
 	const u32 bits = b->flags & (MODEL3D_BATCH_CORNER_MASK | MODEL3D_BATCH_WHEEL_MASK);
 	const int g = (b->flags & MODEL3D_BATCH_PART)
@@ -3531,7 +3425,8 @@ static void wheelBind(const ModelBatch* b) {
 static bool s_shDraw = false;
 static int  s_shBoundMat = -1;
 
-// UpdatePlatInfo's values for the batch, into the uniforms carsh.v.pica reads.
+// Puts a light material (lightmat.h) into the uniforms carsh.v.pica reads:
+// UpdatePlatInfo's values.
 static void shSetMaterial(u8 index) {
 	if ((int)index == s_shBoundMat)
 		return;
@@ -3549,7 +3444,7 @@ static void shSetMaterial(u8 index) {
 		L->specMin[0], L->specMin[1], L->specMin[2], 0.0f);
 	C3D_FVUnifSet(GPU_VERTEX_SHADER, s_shShader.uMatS1,
 		L->specRange[0], L->specRange[1], L->specRange[2], 0.0f);
-	// PORT (#312): SPEED2.EXE's car material setter uploads SpecularPower as
+	// PORT: SPEED2.EXE's car material setter uploads SpecularPower as
 	// the material's times 1.1 (0x5bda53) and EnvmapPower as it is.
 	C3D_FVUnifSet(GPU_VERTEX_SHADER, s_shShader.uMatP,
 		L->specPower * 1.1f, L->envPower, 0.0f, 0.0f);
@@ -3561,23 +3456,17 @@ static void shSetMaterial(u8 index) {
 	}
 }
 
-// Whether a light material's gloss (env: its reflection) can add anything at
-// all (#352). Both passes add a colour times CLR0.a = sat(MinA + RangeA d),
+// matAdds(): whether a light material's gloss (env: its reflection) can add
+// anything at all. Both passes add a colour times CLR0.a = sat(MinA + RangeA d),
 // d in [0.01, 1]; the gloss's colour is SH(R) (SpecMin + SpecRange d^Ps) I and
-// the reflection's lerp(K0, K1, d^Pe), so with that alpha at 0 everywhere, or
-// SpecMin = SpecRange = 0 (K0 = K1 = 0), the pass adds exactly 0 and its draw
-// is left out. Worked out once per material; the table does not change.
+// the reflection's lerp(K0, K1, d^Pe). So with that alpha at 0 everywhere, or
+// SpecMin = SpecRange = 0 (K0 = K1 = 0), the pass adds exactly 0 and its draw is
+// left out. Worked out once per material; the table does not change.
 int g_dbgNoPassSkip = 0;
-// #350: off. On the 3DS the rebind-only path drew some batches with the wrong
-// texture -- a shop front's glass came out as other buildings' facades, solid,
-// over the storefront -- although the command stream it leaves is the same
-// stage words the full rebuild writes. Found live over Luma's GDB at a paused
-// frame that showed it: g_dbgNoTevKeep=1 drew the storefront right 4 times of
-// 4, 0 wrong 4 times of 4. Azahar draws both the same. Mode 2 keeps the CPU
-// saving but re-emits stage 0; on the 3DS it was still wrong 6 times of 6
-// (mode 1 wrong 4 of 5, mode 0 right 3 of 3, same paused frame), so the TEV
-// write alone is not what the hardware needs. The one other register the full
-// rebuild always writes is the alpha test.
+// Keep at 0 (every texture change rebuilds the TEV stage). Modes 1 and 2 save CPU
+// but on the 3DS some batches come out with the wrong texture, another building's
+// facade over a shop front, although the stage words written are the same. Azahar
+// draws them all alike.
 int g_tevKeep = 0;
 // citro3d's own: marks every float uniform of one shader type for upload.
 // Not in its public headers; DbgForce's bit 8 calls it.
@@ -3621,9 +3510,11 @@ void model3d_dead_passes(const Model3D* m, int* gloss, int* env) {
 	}
 }
 
-// A batch the gloss pass goes over, as the first pass drew it.
+// A batch the gloss and reflection passes go over, as the first pass drew it.
 typedef struct {
 	const ModelBatch* b;
+	// The batch, its texture, light material, cutout flag, INST_* level and box
+	// state (boxState).
 	const C3D_Tex* bind;  // NULL: untextured
 	u8 mat;
 	u8 cut;
@@ -3633,9 +3524,9 @@ typedef struct {
 #define GLOSS_MAX 1024
 static GlossRec s_gloss[GLOSS_MAX];
 
-// ps_Model mode 7's specular half: 4 tex.a CLR0.a CLR1 added over what the
-// first pass drew, the alpha that pass made (2 tex.a CLR0.a) beside it for
-// the cutout test and for a blended batch's coverage. Additive with no depth
+// The gloss pass, ps_Model mode 7's specular half: 4 tex.a CLR0.a CLR1 added over
+// what the first pass drew, the alpha that pass made (2 tex.a CLR0.a) beside it
+// for the cutout test and for a blended batch's coverage. Additive with no depth
 // write, at GEQUAL so it lands on the first pass's own depth, and fogged to
 // black so the fog the first pass put in is not added twice.
 static void drawGloss(const Model3D* m, const GlossRec* r, int n, bool blended) {
@@ -3687,20 +3578,18 @@ static void drawGloss(const Model3D* m, const GlossRec* r, int n, bool blended) 
 }
 
 // The strip flag that turns a car batch's reflection on: the GameCube's
-// solid draw takes K0/K1 and the sphere map only where it is set (#166).
+// solid draw takes K0/K1 and the sphere map only where it is set.
 // Kit batches keep it in their low bits (CARSKIN, CHROME, the glasses...;
 // BOTTOM and INTERIOR go without).
 #define CAR_BATCH_ENV 0x100u
 
-// Turns a texture unit off again, which C3D_TexBind(unit, NULL) cannot on 1 or 2:
-// citro3d 1.7.1's TexBind reads tex->param first, to refuse a cube map on
-// those units, so the NULL faults there -- a data abort at 0xC on the 3DS,
-// where Azahar reads 0 and carries on. This stores what TexBind stores past
-// that check: NULL in the unit's slot of __C3D_Context's tex[] (+0x118) and
-// the unit's dirty flag, BIT(23 + unit) of its flags (+0x20), the layout
-// libcitro3d's own TexBind uses. Only when the slot holds `bound`, the
-// texture bound there last, so a citro3d laid out otherwise leaves the unit
-// on (a fetch no TEV stage reads) rather than writing over something else.
+// Turns texture unit 1 or 2 off again. C3D_TexBind(unit, NULL) can't: citro3d
+// 1.7.1 reads tex->param first, to refuse a cube map on those units, and faults
+// on the 3DS (Azahar reads 0 and carries on). This stores what TexBind stores
+// past that check: NULL in the unit's slot of __C3D_Context's tex[] (+0x118) and
+// the unit's dirty flag, BIT(23 + unit) of its flags (+0x20). Only when the slot
+// holds `bound`, the texture bound there last, so a citro3d laid out otherwise
+// leaves the unit on (harmless) rather than writing over something else.
 extern u8 __C3D_Context[];
 void model3d_tex_unit_off(int unit, const C3D_Tex* bound) {
 	const C3D_Tex** slot = (const C3D_Tex**)(void*)(__C3D_Context + 0x118) + unit;
@@ -3710,19 +3599,17 @@ void model3d_tex_unit_off(int unit, const C3D_Tex* bound) {
 	*(u32*)(void*)(__C3D_Context + 0x20) |= 1u << (23 + unit);
 }
 
-// The first traced world frame draws the reflection with unit 1 off (#308):
-// carenv's vertex work alone, the sphere map's texel a constant grey. If that
-// frame's reflection stage hangs on the 3DS, the program is at fault; if the
-// next one's does, unit 1.
+// Debug: the first traced world frame draws the reflection with unit 1 off, the
+// sphere map's texel a constant grey, to tell a hang in the program from one in
+// the texture unit.
 static bool s_envNoSphere = false;
 
-// ps_Model mode 7's reflection, S2-S5: 4 tex.a CLR0.a lerp(K1, K0, CLR1.a)
-// (since #312 the PC's 8 tex.a CLR0.a lerp(K0, K1, d^Pe), carenv.v.pica)
-// times the sphere map's texel at the env-space normal, added over the
-// batches with CAR_BATCH_ENV, as drawGloss adds the specular. carenv.v.pica
-// does the vertex half (#309: the 3DS hung on it as a branch of carsh);
-// stage 0 is tex.a times its colour (the alpha as the gloss pass has it),
-// stage 1 takes the sphere map from unit 1 at x4.
+// The reflection pass, ps_Model mode 7's S2-S5 at the PC's strength:
+// 8 tex.a CLR0.a lerp(K0, K1, d^Pe) times the sphere map's texel at the env-space
+// normal, added over the batches with CAR_BATCH_ENV, as drawGloss adds the
+// specular. carenv.v.pica does the vertex half; stage 0 is tex.a times its colour
+// (the alpha as the gloss pass has it), stage 1 takes the sphere map from unit 1
+// at x4.
 static void drawEnv(const Model3D* m, const GlossRec* r, int n, bool blended) {
 	if (!s_carEnvTex || s_shShader.uEnvm < 0)
 		return;
@@ -3797,18 +3684,17 @@ static void drawEnv(const Model3D* m, const GlossRec* r, int n, bool blended) {
 		C3D_FogColor(s_fogColor);
 }
 
-// The reflection lerp's weights back from texcoord2 (#431): a 256x256 RGBA8
-// ramp, nearest, clamped, whose texel at (s, t) holds s in R, G and B and t
-// in A, so unit 2 hands the combiner carge.v.pica's two weights at 8 bits --
-// the vertex colour's own precision. Rows run from the image's top (t = 1),
-// as every texture here is tiled.
+// The one-pass gloss + reflection reads its lerp weights back from texcoord2
+// through a 256x256 ramp texture on unit 2, nearest, clamped: the texel at (s, t)
+// holds s in R, G and B and t in A, so the combiner gets carge.v.pica's two
+// weights at 8 bits, the vertex colour's own precision. Rows run from the image's
+// top (t = 1), as every texture here is tiled.
 int g_dbgNoGlossEnv = 0;
 bool g_sweepGlossEnvSplit = false;
 static u8 mortonIndex(u32 x, u32 y);
-// #553: LA8, not RGBA8 -- the PICA hands an LA8 texel on as (L, L, L, A), the
-// same four bytes the RGBA8 ramp held (s in R, G and B, t in A), from half the
-// memory: every pixel of the pass reads half as much. g_geRampRgba8 (the
-// tour's "rampold" step) binds the RGBA8 ramp as before.
+// LA8, not RGBA8: the PICA hands an LA8 texel on as (L, L, L, A), the same four
+// values from half the memory. g_geRampRgba8 (the tour's "rampold" step) binds an
+// RGBA8 ramp instead.
 volatile bool g_geRampRgba8 = false;
 static C3D_Tex s_geRamp, s_geRamp32;
 static int s_geRampState;   // 0 not built yet, 1 built, -1 failed
@@ -3832,6 +3718,7 @@ static bool geRampBuild(C3D_Tex* t, bool rgba8) {
 	C3D_TexSetWrap(t, GPU_CLAMP_TO_EDGE, GPU_CLAMP_TO_EDGE);
 	return true;
 }
+// Builds the ramp on first use; false when it could not be.
 static bool geRamp(void) {
 	if (g_geRampRgba8) {
 		if (!s_geRamp32State)
@@ -3853,11 +3740,12 @@ static C3D_Tex* geRampTex(void) {
 	return g_geRampRgba8 && s_geRamp32State > 0 ? &s_geRamp32 : &s_geRamp;
 }
 
+// A material's K colour as an opaque TEV constant.
 static u32 tevK(const u8 k[3]) {
 	return 0xFF000000u | ((u32)k[2] << 16) | ((u32)k[1] << 8) | k[0];
 }
 
-// drawGloss() and drawEnv() over the opaque batches in one draw each (#431),
+// drawGloss() and drawEnv() over the opaque batches in one draw each, with
 // carge.v.pica's vertex half. The two passes add with the same blend and
 // depth, and sat(sat(f + g) + e) = sat(f + sat(g + e)) for g, e >= 0, so one
 // draw adding g + e leaves the same pixel:
@@ -4023,9 +3911,9 @@ static void resetPaintStages(bool* boundPaint) {
 	*boundPaint = false;
 }
 
-// The projected headlight's half of drawBatchPass (#296, model3d.h).
+// ---- the projected headlight's half of drawBatchPass (model3d.h)
 //
-// Whether a batch's box meets the beam's textured frustum: the corner
+// Whether a box meets the beam's textured frustum: the corner
 // furthest along each plane's normal, outside when that is behind one.
 static bool hlBoxIn(const float lo[3], const float hi[3])
 {
@@ -4045,7 +3933,7 @@ static bool hlBoxIn(const float lo[3], const float hi[3])
 // registers since. Out puts back what the plain path expects -- the scene
 // program, stages 1 to 3 passing through and units 0 to 2 off; the next
 // textured batch rebinds unit 0. Off, not left on: the beam is a projection
-// texture, and scene.v.pica writes no texcoord0w for it to divide by (#327).
+// texture, and scene.v.pica writes no texcoord0w for it to divide by.
 static void hlSwitch(bool on, const C3D_Tex* unit1)
 {
 	s_hlSwitches++;
@@ -4073,36 +3961,15 @@ static void hlSwitch(bool on, const C3D_Tex* unit1)
 	model3d_tex_unit_off(2, s_hl.clip);
 }
 
-// worldheadlight.efx's pixel shader, rgb = sat(2 t0 (t1 t2 K + v0)), on the
-// port's world colour c = 2 v0 (scene.v.pica's, which the plain path draws
-// as t0 c) and K = HeadlightColor:
-//
-//   S0  t1 * t2                     the beam's texel times the clip
-//   S1  prev * K/2                  the bulb constant, colour / 255
-//   S2  prev * t0, x4               2 t0 (t1 t2 K), clamped
-//   S3  t0 * c + prev               plus the plain pixel, clamped
-//
-// Every term is positive, so clamping S2 before S3 adds changes nothing,
-// and where the beam is black S3 is t0 c, the plain path's pixel to the bit.
-// The alpha is the plain path's: t0.a times the colour's 1.
-//
-// The procedural texture goes off first: citro2d leaves unit 3 on, reading
-// texcoord1 (drawEnv() says more), and this is the first world program that
-// writes texcoord1 and samples it on unit 1. (#327's hang was scenehl.v.pica's
-// unwritten output components; see that file.)
-//
-// `overlay` (#395, hlOverlay) leaves S3 passing S2 through: the beam's term
-// alone, for adding over the plain pixel the batch's own draw already wrote.
-// #173: a blended batch that writes no depth draws with the alpha test on at
-// GREATER 0. Every blend the world and the cars use weights the fragment by
-// its own alpha (SRC_ALPHA with ONE or ONE_MINUS_SRC_ALPHA), so a fragment of
-// alpha 0 adds nothing and leaves the framebuffer as it was -- dropping it is
-// pixel-exact. What it saves is the PICA's framebuffer read and write for it:
-// the faded rims of the glow sprites (SFX_FLARE_GLOWA), the cut-out fringes of
-// the foliage and the decals. A batch that writes depth keeps it off, since its
+// A blended batch that writes no depth draws with the alpha test on at GREATER 0.
+// Every blend the world and the cars use weights the fragment by its own alpha,
+// so one of alpha 0 changes nothing: dropping it is pixel-exact and saves the
+// PICA's framebuffer read and write (the rims of glow sprites, the fringes of
+// foliage and decals). A batch that writes depth keeps the test off, since its
 // alpha-0 texels still write depth. DbgBlendCut=0 turns it off.
 u32 g_blendCut = 1;
 
+// The alpha test: 0 off, 1 the cutout at 0x40, 2 GREATER 0 for blended batches.
 static inline void cutSet(int state)
 {
 	if (state == 1)
@@ -4113,6 +3980,25 @@ static inline void cutSet(int state)
 		C3D_AlphaTest(false, GPU_ALWAYS, 0x00);
 }
 
+// The beam's TEV stages: worldheadlight.efx's pixel shader,
+// rgb = sat(2 t0 (t1 t2 K + v0)), on the port's world colour c = 2 v0
+// (scene.v.pica's, which the plain path draws as t0 c) and K = HeadlightColor.
+// In this port the beam is on unit 0, the diffuse on unit 1, the clip on unit 2:
+//
+//   S0  beam * clip
+//   S1  prev * K/2                  the bulb constant, colour / 255
+//   S2  prev * diffuse, x4          the beam's term, clamped
+//   S3  diffuse * c + prev          plus the plain pixel, clamped
+//
+// Every term is positive, so clamping S2 before S3 adds changes nothing, and
+// where the beam is black S3 is the plain path's pixel to the bit. The alpha is
+// the plain path's: the diffuse's times the colour's 1.
+//
+// `overlay` (hlOverlay) leaves S3 passing S2 through: the beam's term alone, for
+// adding over the plain pixel the batch's own draw already wrote.
+//
+// The procedural texture goes off first: citro2d leaves unit 3 on, reading
+// texcoord1 (drawEnv() says more).
 static void hlStages(C3D_TexEnv* env, const C3D_Tex* diffuse, bool overlay)
 {
 	C3D_ProcTexBind(0, NULL);
@@ -4148,7 +4034,7 @@ static void hlStages(C3D_TexEnv* env, const C3D_Tex* diffuse, bool overlay)
 	C3D_SetTexEnv(3, e);
 }
 
-// ------------------------------------------- the road's reflection (#296)
+// ------------------------------------------------- the road's reflection
 //
 // The world batch programs: scene.v.pica, scenehl.v.pica (the beam) and
 // scenerf.v.pica (the capture).
@@ -4187,22 +4073,19 @@ static void progSwitch(int from, int to, const C3D_Tex* unit1)
 		bindProg(&s_rfShader.program);
 }
 
-// ps_Model(2) on the port's plain pixel P = t1 * c (the diffuse on unit 1
-// now, the capture taking unit 0's projection), with a = t1.a:
+// The wet road's TEV stages: ps_Model(2) on the port's plain pixel P = t1 * c (the
+// diffuse on unit 1, the capture taking unit 0's projection), with a = t1.a:
 //
 //   S0  t1 * c, t1.a                 P and a; into the combiner buffer
 //   S1  t0 * 1/2, a * 1/4            the capture halved, a / 4
 //   S2  prev * buf.a, prev.a         capture * a / 2
 //   S3  buf * (1 - prev.a) + prev    P (1 - a / 4) + capture * a / 2
 //
-// The GameCube's S0 alpha is tex.a K0.a / 2 with K0.a 255 * Rain's +0x43e8,
-// the road's dampness (#315: SetRainBase sets it to 1, Rain::UpdateAndRender
-// dries it toward 0 while no rain falls), and its S1 (2 - A) C + A T on
-// C = tex * ras, P / 2: the same sum. The dampness scales a here: both of S1's
-// constants (s_wetK), so P (1 - a d / 4) + capture * a d / 2. The alpha
-// out is the plain path's, t1.a. (The PC's adds t1.a * vertex.a * capture to
-// P instead; its vertex alpha is ~0.5, the GameCube's / 2, but the port keeps
-// no vertex alpha.)
+// The road's dampness d (SetRainBase sets it to 1, Rain::UpdateAndRender dries it
+// toward 0) scales a in both of S1's constants (s_wetK), as the GameCube's K0.a
+// does: P (1 - a d / 4) + capture * a d / 2. The alpha out is the plain path's,
+// t1.a. The PC's shader adds t1.a * vertex.a * capture instead, but the port
+// keeps no vertex alpha.
 static u32 s_wetK = 0x40808080u;   // 1/2 RGB, 1/4 alpha, times the dampness
 
 void model3d_set_wet_damp(float d)
@@ -4255,19 +4138,15 @@ static void rfStages(C3D_TexEnv* env, const C3D_Tex* diffuse)
 	C3D_SetTexEnv(3, e);
 }
 
-// A reflective batch in the beam as well: retail's ps_Model(0x10) is both at
-// once, but the beam and the capture both want unit 0's projection. So the
-// beam's pass goes down first and this one over it, blended to
-// dst (1 - a / 4) + capture * a / 2 -- the same sum on the beam's pixel. Same
-// program position math, so GPU_GEQUAL finds the depths it wrote. Fogged to
-// black, as drawGloss and drawEnv are, so the fog the beam's pass put in is
-// not added twice. #328: it used to turn the fog off and on around itself,
-// which the 3DS paints pale blue (model3d_fog_enable).
+// Lays the capture over a reflective batch that is in the beam as well. Retail's
+// ps_Model(0x10) is both at once, but the beam and the capture both want unit 0's
+// projection, so the beam's pass goes down first and this one over it, blended to
+// dst (1 - a / 4) + capture * a / 2: the same sum on the beam's pixel. Same
+// position math, so GPU_GEQUAL finds the depths it wrote. Fogged to black, as
+// drawGloss and drawEnv are, so the fog is not added twice; the fog is never
+// turned off here, which the 3DS shows as a blue wash (see s_fogLut).
 // Leaves the capture program bound and the opaque pass's blend and depth up.
-// #328's probe (model3d_set_wet_probe): 0 as above, 1 no overlay at all,
-// 2 the fog off and on again as the 17:08 build had it (the blue, for a
-// hardware check of the fix), 3 a framebuffer flush between the beam's draw
-// and this one's state.
+// s_wetProbe is the debug switch of model3d_set_wet_probe().
 static int s_wetProbe;
 
 void model3d_set_wet_probe(int mode)
@@ -4311,7 +4190,7 @@ static void rfOverlay(const Model3D* m, const ModelBatch* b, u8 need, int cullSt
 	C3D_TexEnvBufUpdate(C3D_Both, 0);
 	model3d_tex_unit_off(2, s_hl.clip);
 	if (toggle) {
-		// The 17:08 build's way, unflushed and with the LUT going up again.
+		// Probe mode 2: unflushed, and with the LUT going up again.
 		C3D_FogGasMode(GPU_NO_FOG, GPU_PLAIN_DENSITY, false);
 		C3D_FogLutBind(NULL);
 	} else if (s_fogOn) {
@@ -4331,84 +4210,60 @@ static void rfOverlay(const Model3D* m, const ModelBatch* b, u8 need, int cullSt
 	}
 }
 
-// The beam over the batches its frustum meets (#395). A tester's 3DS lost
-// the static world -- roofs, tunnel ceilings, sidewalks -- frame to frame
-// with the Headlights option on, and only then; Azahar never showed it. The
-// beam used to draw each such batch through scenehl.v.pica in place of its
-// plain draw, switching programs batch by batch, so whatever the hardware
-// does with that path decided whether the batch appeared at all.
+// ---- the beam over the batches its frustum meets
 //
-// hlStages()' sum is the plain pixel plus a term: S3 = t1 c + sat(2 t0 t1 t2
-// K). So each batch now goes down through the plain program (or the wet
-// road's) exactly as with the beam off, and this lays the term over it once
-// the section's opaque batches are all down: one program switch a section,
-// additive, at GEQUAL with no depth write so it lands on the batch's own
-// depth (the programs' position math is the same, as rfOverlay() relies
-// on), fogged to black. The fog unit mixes the term by the same f the plain
-// draw's colour got, so f (c + b) + (1 - f) fog is what both ways give.
-// The clamp differs only above white. A blended batch gets its term at once
-// after its own draw, scaled by its alpha as the inline sum was.
-// PORT: a reflective batch's term now lands after the capture's
-// dst (1 - a / 4), not before it -- the beam brighter by at most a quarter
-// on the wet road's most reflective texels.
+// Each batch in the beam is drawn by the plain program (or the wet road's) as if
+// the beam were off, and hlOverlay() lays the beam's term over it afterwards:
+// hlStages()' sum is the plain pixel plus sat(2 t0 t1 t2 K). One program switch
+// per run instead of one per batch, which the hardware has lost batches on.
 //
-// Leaves scenehl.v.pica bound with its stages up; returns the diffuse it
-// left on unit 1 for progSwitch(). The caller puts the blend, depth, fog
-// colour and alpha test back.
+// The term is additive, at GEQUAL with no depth write so it lands on the batch's
+// own depth (the programs' position math is the same), and fogged to black: the
+// fog unit mixes it by the same f the plain draw's colour got, so the result is
+// what drawing both at once gives. The clamp differs only above white. A blended
+// batch gets its term right after its own draw, scaled by its alpha.
+// PORT: a reflective batch's term lands after the capture's dst (1 - a / 4), not
+// before it, so the beam is brighter by at most a quarter on the wettest texels.
+//
+// hlOverlay() leaves scenehl.v.pica bound with its stages up and returns the
+// diffuse it left on unit 1, for progSwitch(). The caller puts the blend, depth,
+// fog colour and alpha test back.
 typedef struct {
 	const Model3D* m;       // whose buffers the batch is in
 	const ModelBatch* b;
 	const C3D_Tex* bind;
-	float us, ut;           // its texture scroll (#269), the uvoff it drew with
-	u8 cut;
-	u8 need;
-	u8 cull;
-	u8 full;                // #412 one pass: the whole pixel, its plain draw skipped
+	float us, ut;           // its texture scroll, the uvoff it drew with
+	u8 cut;                 // cutout test on
+	u8 need;                // INST_* level
+	u8 cull;                // boxState()
+	u8 full;                // one pass: the whole pixel, its plain draw skipped
 } HlRec;
 #define HL_MAX 512
 static HlRec s_hlRec[HL_MAX];
 
-// #412: the world's beam, queued across every section and laid over them all
-// at once when the opaque phase is done (model3d_beam_flush). The user's look
-// sweep at J29.1 put the beam at 8.6 ms of GPU for 180 batches and only 3112
-// triangles: the cost was per section -- two program switches each (into
-// scenehl and back), with their uniforms and #416's prime draw -- not the
-// pixels. One switch pair a frame now. Order cannot show: the term is added
-// (saturating adds commute), at GEQUAL with no depth write, fogged to black,
-// so a batch a later section then hides fails the depth test where before it
-// was painted over -- the same pixel either way. g_hlDefer 0 (config
-// DbgBeamDefer=0) lays it per section again, for an A/B.
+// The world's beam is queued across every section and laid over them all at once
+// when the opaque phase is done (model3d_beam_flush), so there is one program
+// switch pair a frame instead of one per section. The order cannot show: the term
+// is added, at GEQUAL with no depth write, so a batch a later section hides just
+// fails the depth test. g_hlDefer 0 (config DbgBeamDefer=0) lays it per section,
+// for an A/B.
 #define HLQ_MAX 1024
 static HlRec s_hlQ[HLQ_MAX];
 static int s_hlQn = 0;
 static bool s_hlDeferOn = false;
 u32 g_hlDefer = 1;
 
-// #412 one pass. The hardware tour (2026-11-08) still had the beam at 4 to 12
-// ms of GPU after the cull, the deferral and the scissor: its pixels. Every
-// opaque piece in the beam was rasterised twice -- plain, then the additive
-// term at GEQUAL with three texture reads and a blend. hlStages()' full sum
-// (S3 = t1 c + term) is the plain pixel and the beam in one, the way the beam
-// was drawn before #395. So an opaque, dry, untinted batch in the beam now
-// has its plain draw skip the pieces in the beam (s_hlSkip), and the flush
-// draws those pieces once through scenehl with the whole sum, writing depth
-// like any opaque draw (hlFull). Still one program switch pair a frame.
-// #395 had left the inline path because the hardware lost batches on it;
-// #416 since found why (the first draw after a program change, the program
-// applied lazily) and bindProg() primes every change, and these records go
-// down in one run after a single switch. Wet (scenerf) and blended batches
-// keep the additive overlay. g_hlOnePass 0 (config DbgBeamOnePass=0) is the
+// One pass. Drawing every piece in the beam twice (plain, then the additive term)
+// costs mostly pixels, so an opaque, dry, untinted batch in the beam has its plain
+// draw skip the pieces in the beam (s_hlSkip), and the flush draws those once
+// through scenehl with hlStages()' whole sum, writing depth like any opaque draw
+// (hlFull). Still one program switch pair a frame. Wet (scenerf) and blended
+// batches keep the additive overlay.
+//
+// If the 3DS loses a scenehl draw, in one pass that is the road itself, not just
+// the beam's light on it. It relies on bindProg()'s prime and on the frame split
+// flushing the command list. g_hlOnePass 0 (config DbgBeamOnePass=0) is the
 // two-pass A/B; the look sweep's beam2pass step times it.
-// #442 (2026-11-08): OFF by default. On the user's New 3DS the road under the
-// beam glitched out now and then (the leftover of #416), and DbgBeamOnePass=0
-// cured it: the 3DS still loses an occasional scenehl draw, which in one pass
-// is the road itself, in two passes only the beam's added light. One pass
-// stays for DbgBeamOnePass=1 (it saved ~1-5 ms of GPU).
-// #553 (2026-11-26): ON again. The New 3DS tour put the two-pass overlay's
-// pixels at ~3.7 ms; with one pass switched on live the user drove the beam
-// over the road: "Road is solid" -- #481's split flush (C3D_FrameSplit with
-// GX_CMDLIST_FLUSH, 2026-11-10) came after #442 and is the likely cure of the
-// lost scenehl draws. DbgBeamOnePass=0 (the tour's "beam2pass") is the A/B.
 u32 g_hlOnePass = 1;
 static bool s_hlTwoPassStep = false;   // the look sweep's beam2pass step
 
@@ -4476,6 +4331,7 @@ static const C3D_Tex* hlFull(const HlRec* r, int n, int* prog, const C3D_Tex* di
 	return bound;
 }
 
+// The additive records among r[0..n), see above.
 static const C3D_Tex* hlOverlay(const Model3D* m, const HlRec* r, int n, bool blended,
 		int fromProg, const C3D_Tex* fromDiffuse)
 {
@@ -4501,12 +4357,12 @@ static const C3D_Tex* hlOverlay(const Model3D* m, const HlRec* r, int n, bool bl
 	const C3D_Tex* bound = NULL;
 	int cut = -1;
 	const u32 tris0 = s_drawTris;
-	s_hlCull = g_hlRunCull != 0;   // #412
+	s_hlCull = g_hlRunCull != 0;
 	const Model3D* bufM = anyFull ? NULL : m;
 	for (int i = 0; i < n; i++) {
 		if (r[i].full)
 			continue;
-		// A queued record may be another section's (#412): its buffers, and
+		// A queued record may be another section's: its buffers, and
 		// the scroll it was drawn with (scenehl reads uvoff where scene does).
 		if (r[i].m != bufM) {
 			C3D_SetAttrInfo((C3D_AttrInfo*)&r[i].m->attr);
@@ -4524,7 +4380,7 @@ static const C3D_Tex* hlOverlay(const Model3D* m, const HlRec* r, int n, bool bl
 			hlStages(env, r[i].bind, true);
 			bound = r[i].bind;
 		}
-		// #173: a blended record's overlay adds SRC_ALPHA-weighted colour and
+		// A blended record's overlay adds SRC_ALPHA-weighted colour and
 		// writes no depth, so its alpha-0 fragments go (cutSet()).
 		const int wantCut = r[i].cut ? 1 : (blended && g_blendCut) ? 2 : 0;
 		if (wantCut != cut) {
@@ -4545,19 +4401,16 @@ void model3d_beam_defer(bool on)
 	s_hlQn = 0;
 }
 
-// #412, the second look sweep (the 3DS, J29.1, with the beam deferred): one
-// program switch pair a frame took nothing off -- the beam still cost 6 to 9
-// ms of GPU. So it is its pixels: every pixel of every triangle it is laid
-// over takes three texture reads and a blend, black or not, and the PICA
-// tests depth after the combiners. The beam's term is zero outside the part
-// of its frustum HEADLIGHTS has colour in (carlights.c, the corners), so the
-// pass is scissored to that solid's box on screen: the corners clipped to
-// w > 0 (each edge cut where it crosses), projected, and taken out to whole
-// pixels with one to spare. Pixel-identical. The scissor is in the
-// framebuffer's own frame, as the viewport C3D_FrameDrawOn() sets maps clip
-// space onto it (the projection's tilt is already in `vp`): x over its
-// width, y over its height. g_hlScissor 0 (config DbgBeamScissor=0) is the
-// A/B; the look sweep's beamfull / beampix steps go through
+// The beam's scissor. Every pixel of every triangle the beam is laid over takes
+// three texture reads and a blend, black or not, because the PICA tests depth
+// after the combiners. Its term is zero outside the part of its frustum
+// HEADLIGHTS has colour in (carlights.c, the corners), so the pass is scissored to
+// that solid's box on screen: the corners clipped to w > 0 (each edge cut where it
+// crosses), projected, and taken out to whole pixels with one to spare. The
+// picture does not change. The scissor is in the framebuffer's own frame, as the
+// viewport C3D_FrameDrawOn() sets maps clip space onto it (the projection's tilt
+// is already in `vp`): x over its width, y over its height. g_hlScissor 0 (config
+// DbgBeamScissor=0) is the A/B; the look sweep's steps go through
 // model3d_beam_scissor_mode().
 u32 g_hlScissor = 1;
 static int s_hlScMode = 1;
@@ -4681,17 +4534,17 @@ void model3d_beam_flush(const C3D_Mtx* vp)
 	s_uvS = s_uvT = 0.0f;
 }
 
-// Runs the batch list. `paintColor` is the constant the untextured batches are
-// shaded with; pass 0xFFFFFFFF for a room, whose untextured batches want their
-// baked vertex colour through unchanged.
-// `cutout` picks how a textured batch's alpha is resolved: true for the
-// GPU_GREATER 0x40 test the world and the cars want, false for straight
-// blending, which is what the skydome cap's soft edge and the car shadow's
-// falloff need (a cutout would turn either into a hard-edged disc).
-// One run down the batch list, drawing only the batches whose texture material
-// asks for `blendPass`. See drawBatches() for why this is split in two.
-// `slotPaints`, when not NULL, overrides `paintColor` per batch by its paint
-// slot (BATCH_PAINT_SLOT); a zero entry keeps `paintColor`.
+// Runs the batch list once, drawing only the batches whose texture material asks
+// for `blendPass` (drawBatches() has why there are two passes).
+//
+// `paintColor` is the constant the untextured batches are shaded with; pass
+// 0xFFFFFFFF for a room, whose untextured batches want their baked vertex colour
+// unchanged. `slotPaints`, when not NULL, overrides it per batch by its paint slot
+// (BATCH_PAINT_SLOT); a zero entry keeps `paintColor`.
+//
+// `cutout` picks how a textured batch's alpha is resolved on a model with no
+// material data: true for the GPU_GREATER 0x40 test, false for straight blending,
+// which the skydome cap's soft edge and the car shadow's falloff need.
 static void drawBatchPass(const Model3D* m, u32 paintColor, const u32* slotPaints,
 		bool cutout, bool blendPass, bool farLod) {
 	C3D_TexEnv* env = C3D_GetTexEnv(0);
@@ -4701,15 +4554,15 @@ static void drawBatchPass(const Model3D* m, u32 paintColor, const u32* slotPaint
 	int boundDepth = 0;  // matches the WRITE_COLOR drawBatches() sets below
 	bool boundPaint = false;  // TEV stages 1 and 2 are live (the tint)
 	bool boundTint = false;   // the bound TEV multiplies the texture by boundPc
-	// #352: the slot the plain stage (texture x vertex colour) was last built
+	// The slot the plain stage (texture x vertex colour) was last built
 	// for, and its cutout test. While boundTex is still that slot's stage, a
 	// batch that wants the same plain stage on another texture only rebinds
-	// unit 0: the stage's words and the test are what they already are.
+	// unit 0 (g_tevKeep only).
 	s32 plainTex = -3;
 	int plainCut = -1;
 	int nGloss = 0;           // opaque batches s_gloss holds for the second pass
-	int nHl = 0;              // opaque batches s_hlRec holds for the beam (#395)
-	// The projected headlight and the road's reflection (#296): world sections
+	int nHl = 0;              // opaque batches s_hlRec holds for the beam
+	// The projected headlight and the road's reflection: world sections
 	// only, in the main view.
 	const bool hlAllowed = s_hlOn && m->shading == SHADING_BAKED && !s_envView &&
 		s_solo < 0 && !s_feX2;
@@ -4719,9 +4572,8 @@ static void drawBatchPass(const Model3D* m, u32 paintColor, const u32* slotPaint
 	const C3D_Tex* progDiffuse = NULL;   // what hlStages()/rfStages() put on unit 1
 
 	// Either this pass's slice of the pre-sorted list, or the whole list for a
-	// model with no material data (the skydome, a car packed before #205) --
-	// those are all opaque, so the blend pass never runs on them. Frontend
-	// rooms carry their TPK materials since #105 and sort like a section.
+	// model with no material data (the skydome, an old car pack); those are all
+	// opaque, so the blend pass never runs on them.
 	const int first = (m->passOrder && blendPass) ? m->numOpaque : 0;
 	const int last  = m->passOrder ? (blendPass ? m->numBatches : m->numOpaque)
 	                               : m->numBatches;
@@ -4735,9 +4587,9 @@ static void drawBatchPass(const Model3D* m, u32 paintColor, const u32* slotPaint
 		// lodFarFirst it is the far one. Two compares, and no cost at all for a
 		// model with no split, whose boundaries are both past the end.
 		//
-		// With an instance table that is per instance rather than per model
-		// (#247): the batch is drawn as the runs whose instances chose its
-		// level, and a level no instance chose this frame is skipped whole.
+		// With an instance table that is per instance rather than per model:
+		// the batch is drawn as the runs whose instances chose its level, and
+		// a level no instance chose this frame is skipped whole.
 		u8 need = 0;
 		if (s_solo >= 0) {
 			// One instance on its own: only the batches holding it, at its
@@ -4788,11 +4640,11 @@ static void drawBatchPass(const Model3D* m, u32 paintColor, const u32* slotPaint
 		    ((b->flags & MODEL3D_BATCH_CORNER_MASK) >> MODEL3D_BATCH_CORNER_SHIFT) < 2)
 			continue;
 		// A door panel, door sill or hood / trunk underside of a car whose
-		// part is shut (#372 step 7, MODEL3D_BATCH_PART_COND).
+		// part is shut (MODEL3D_BATCH_PART_COND).
 		if (s_partDraw && (b->flags & MODEL3D_BATCH_PART_COND) &&
 		    (b->flags & MODEL3D_BATCH_PART) && !partShows(b->flags))
 			continue;
-		// A trunk audio component (#314): the installed model in the
+		// A trunk audio component: the installed model in the
 		// frontend, the EMPTY placeholder in the world (Render's
 		// GameFlow 3 / showcase test).
 		if (s_partDraw && (b->flags & MODEL3D_BATCH_PART_AUDIO) &&
@@ -4810,9 +4662,7 @@ static void drawBatchPass(const Model3D* m, u32 paintColor, const u32* slotPaint
 		    b->firstIndex + b->indexCount > (u32)m->numIndices)
 			continue;
 		// Before anything is bound: a batch whose box is behind the camera or
-		// off to the side costs one test and nothing else. This is where the
-		// draw calls go down rather than up -- the cells below can only ever
-		// split a batch that is already being drawn.
+		// off to the side costs one test and nothing else.
 		int cullState = 2;
 		if (s_cullOn && s_solo < 0 &&
 		    ((m->cells && b->cellCount) || (m->runs && b->runCount))) {
@@ -4834,7 +4684,7 @@ static void drawBatchPass(const Model3D* m, u32 paintColor, const u32* slotPaint
 		if (!bind)
 			ti = -1;
 		else if (m->texAnim && m->texAnim[ti] != 0xFFFF) {
-			// A texture animation's frame (#326): this frame's art is another
+			// A texture animation's frame: this frame's art is another
 			// slot's. Its own until that one is resident.
 			const C3D_Tex* a = animBind(m, ti);
 			s_animDraws++;
@@ -4856,7 +4706,7 @@ static void drawBatchPass(const Model3D* m, u32 paintColor, const u32* slotPaint
 		if ((blend != MAT_BLEND_OPAQUE) != blendPass)
 			continue;
 
-		// #350's leftover (DbgForce): forget what this pass believes is
+		// DbgForce: forget what this pass believes is
 		// already set, so the batch writes it again.
 		if (s_forceBits) {
 			if (s_forceBits & DBG_FORCE_TEV) {
@@ -4879,9 +4729,8 @@ static void drawBatchPass(const Model3D* m, u32 paintColor, const u32* slotPaint
 				C3Di_DirtyUniforms(GPU_VERTEX_SHADER);
 		}
 
-		// writeDepth is its own field in the record, not just the inverse of
-		// the blend type: ten of the world's 1482 textures are additive and
-		// still write depth. Honour it rather than assuming.
+		// writeDepth is its own field in the record, not just the inverse of the
+		// blend type: a few of the world's additive textures still write depth.
 		int blendCut = 0;
 		if (blendPass) {
 			const int wantDepth = m->texMat ? MAT_DEPTH(m->texMat[ti >= 0 ? ti : 0]) : 0;
@@ -4890,16 +4739,14 @@ static void drawBatchPass(const Model3D* m, u32 paintColor, const u32* slotPaint
 					wantDepth ? GPU_WRITE_ALL : GPU_WRITE_COLOR);
 				boundDepth = wantDepth;
 			}
-			// #173 (cutSet()): only where the depth state is this batch's own.
+			// cutSet(): only where the depth state is this batch's own.
 			blendCut = ti >= 0 && !wantDepth && g_blendCut;
 		}
 
 		if (blendPass && blend != boundBlend) {
 			// Additive for the neon and glow art, normal blending for
-			// everything else the record marks transparent. A blend type this
-			// port has never seen in the shipped data is already carried as a
-			// normal blend by track_pack.texture_material(), so there is no
-			// third case to invent here.
+			// everything else the record marks transparent
+			// (track_pack.texture_material() maps any other type to normal).
 			if (blend == MAT_BLEND_ADDITIVE)
 				C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD,
 					GPU_SRC_ALPHA, GPU_ONE, GPU_SRC_ALPHA, GPU_ONE);
@@ -4907,30 +4754,20 @@ static void drawBatchPass(const Model3D* m, u32 paintColor, const u32* slotPaint
 				C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD,
 					GPU_SRC_ALPHA, GPU_ONE_MINUS_SRC_ALPHA,
 					GPU_SRC_ALPHA, GPU_ONE_MINUS_SRC_ALPHA);
-			// #340: an additive batch fogs to black. The fog unit mixes the
-			// fragment toward the fog colour before the blend, so an additive
-			// surface fogged to the 36,48,68 haze adds that haze over its
-			// whole footprint, and more for each layer stacked on it. The
-			// spotlight beams (SFX_LIGHT_BEAMA/B, three or four quads a beam,
-			// texture alpha ~0.93 top to bottom) came out as hard-edged
-			// pale-cyan wedges over the downtown towers, stronger the
-			// further off they were. Fogged to black, an emissive surface
-			// fades with distance and leaves the haze to what is behind
-			// it, the same rule drawGloss, drawEnv and rfOverlay already
-			// keep. PORT: the PC's fixed-function fog mixes its additive
-			// passes toward FogColor too (SPEED2.EXE 0x5CB0B8 sets it once a
-			// view, the fog colour x 0.75), but that is a mild linear fog
-			// to 250 m; this one is the port's own (#148), strong enough to
-			// hide the pager's 400 m edge, and at that strength the haze an
-			// additive layer picks up is what shows. The colour register
-			// only, never the mode or the LUT (#328); the hardware has taken
-			// colour switches mid-frame since #328's fix.
+			// An additive batch fogs to black. The fog unit mixes the fragment
+			// toward the fog colour before the blend, so an additive surface
+			// fogged to the haze would add that haze over its whole footprint:
+			// the spotlight beams turn into pale wedges. Fogged to black, it
+			// fades with distance and leaves the haze to what is behind it.
+			// PORT: the PC does fog its additive passes toward FogColor
+			// (SPEED2.EXE 0x5CB0B8), but with a much milder linear fog. The
+			// colour register only, never the mode or the LUT (see s_fogLut).
 			if (s_fogOn)
 				C3D_FogColor(blend == MAT_BLEND_ADDITIVE ? 0u : s_fogColor);
 			boundBlend = blend;
 		}
 
-		// The texture's scroll (#269), on the scene shader only -- the car
+		// The texture's scroll, on the scene shader only -- the car
 		// shader has no uvoff, and no car texture scrolls.
 		if (m->shading == SHADING_BAKED) {
 			float us = 0.0f, ut = 0.0f;
@@ -4948,21 +4785,20 @@ static void drawBatchPass(const Model3D* m, u32 paintColor, const u32* slotPaint
 			}
 		}
 
-		// The projected headlight (#296): a textured batch that may be in the
-		// beam goes through scenehl.v.pica. One with no box of its own is
-		// taken as in it -- the beam is black outside its frustum, so that
-		// costs time and never a pixel.
+		// The projected headlight: a textured batch that may be in the
+		// beam. One with no box of its own is taken as in it -- the beam is
+		// black outside its frustum, so that costs time and never a pixel.
 		const bool hlSel = hlAllowed && ti >= 0 && !g_dbgHashTint &&
 			(!((m->cells && b->cellCount) || (m->runs && b->runCount)) ||
 			 hlBoxIn(b->lo, b->hi));
-		// #395: drawn plain (or wet) and the beam laid over it by hlOverlay();
+		// Drawn plain (or wet) and the beam laid over it by hlOverlay();
 		// inline through scenehl only for DbgNoBeam=3 (model3d_set_beam_inline).
 		const bool hlLater = hlSel && !s_hlInline && m->hasMaterials;
 		const bool hl = hlSel && !hlLater;
-		// The road's reflection (#296): a textured batch with retail's 0x40
-		// goes through scenerf.v.pica. One in the beam too is the beam's here,
-		// and rfOverlay() lays the capture over it below -- in the opaque pass
-		// only (PORT: a blended one keeps the beam alone).
+		// The road's reflection: a textured batch with retail's 0x40
+		// goes through scenerf.v.pica. One drawn inline in the beam is the beam's
+		// here, and rfOverlay() lays the capture over it below -- in the opaque
+		// pass only (PORT: a blended one keeps the beam alone).
 		const bool rf = rfAllowed && ti >= 0 && !g_dbgHashTint &&
 			(b->flags & BATCH_REFLECTIVE);
 		const int prog = hl ? PROG_HL : rf ? PROG_RF : PROG_SCENE;
@@ -5062,46 +4898,18 @@ static void drawBatchPass(const Model3D* m, u32 paintColor, const u32* slotPaint
 					if (!tint)
 						plainTex = ti;
 				}
-				// Decals, badges, light lenses, chain-link fence panels and
-				// posters are alpha cutouts. The batches are in retail file
-				// order, not sorted back to front, so a cutout test is the
-				// honest choice over blending here.
+				// Decals, badges, light lenses, chain-link fences and posters
+				// are alpha cutouts. The batches are in retail file order, not
+				// sorted back to front, so they get a test and not blending.
 				//
-				// It is off in the blended pass: those surfaces are being
-				// blended precisely because their coverage is gradual, so a
-				// hard 0x40 threshold would punch holes in the soft edge of
-				// every glow instead of fading it.
+				// Cut only what the TPK marks punchthrough. A texture with real
+				// alpha but an opaque blend type uses that alpha as a mask (the
+				// road's wetness, say), not as coverage: cutting it punches the
+				// road full of holes. The blended pass is never cut either, or
+				// every glow would lose its soft edge.
 				//
-				// And it is off for a surface whose alpha is not coverage at
-				// all. The old comment here claimed "for world art the TPK
-				// record's own alphaUsageType says so outright" -- it does,
-				// and this code was not reading it: `cutout` was one boolean
-				// for the whole model, so every textured batch in the opaque
-				// pass got cut at 0x40 regardless of what its material said.
-				//
-				// That was visible, and badly. The main road surface at the
-				// career spawn (05dbf754, 917 m2 of it in C32) is declared
-				// alphaUsageType 2, "real alpha", with blend type opaque, and
-				// its alpha histogram is a smooth bell centred on 7/15 -- a
-				// grunge/blend mask, not coverage, which is bimodal. Cutting
-				// it at 0x40 discarded 12.2% of its texels and punched the
-				// road full of holes; the second ground texture beside it
-				// (ae306e88) lost 78.6%. Across L4RA 160257 triangles are in
-				// that class, 4.4% of the world, concentrated in exactly the
-				// surfaces the camera is closest to.
-				//
-				// So: cut only what the TPK calls punchthrough, which is what
-				// punchthrough means. usage 2 with an opaque blend keeps its
-				// RGB and ignores its alpha, and usage 0 has no alpha to read.
-				// A model with no material data at all -- the skydome, a car
-				// packed before #205 -- cannot say, so it keeps the caller's
-				// boolean and behaves exactly as before. (Frontend rooms carry
-				// their TPK materials since #105.)
-				//
-				// Cars were the other casualty of the single boolean (#205):
-				// their headlight and brakelight lenses are additive glass
-				// over an opaque lamp, and a cutout drew the lens's alpha-136
-				// black as a solid black lid over it.
+				// A model with no material data (the skydome, an old car pack)
+				// cannot say, so it keeps the caller's `cutout`.
 				const bool wantCut = m->hasMaterials
 					? (MAT_USAGE(m->texMat[ti]) == MAT_USAGE_PUNCHTHROUGH)
 					: cutout;
@@ -5142,14 +4950,14 @@ static void drawBatchPass(const Model3D* m, u32 paintColor, const u32* slotPaint
 		}
 
 		g_walk[MODEL3D_WALK_DRAWN]++;
-		// The disc shadow (#105): the vertex alpha out of the colour slot,
-		// and the TEV's modulate takes texture alpha x it.
+		// The turntable's disc shadow: takes the vertex alpha out of the
+		// colour slot, and the TEV's modulate multiplies the texture's by it.
 		const bool vAlpha = s_feX2 && (b->flags & BATCH_FE_VALPHA) &&
 			m->shading == SHADING_BAKED;
 		if (vAlpha)
 			C3D_FVUnifSet(GPU_VERTEX_SHADER, s_sceneShader.uShade, s_shadeNow[0],
 				s_shadeNow[1], s_shadeNow[2], 1.0f);
-		// #412 one pass (g_hlOnePass): an opaque, dry, untinted batch in the
+		// One pass (g_hlOnePass): an opaque, dry, untinted batch in the
 		// beam leaves its beam pieces to the flush, which draws them whole.
 		const bool hlOne = hlLater && g_hlOnePass && !s_hlTwoPassStep && s_hlDeferOn && !blendPass && !rf &&
 			!tint && !vAlpha && !s_shDraw && !s_feX2 && !s_reflView && s_solo < 0 &&
@@ -5200,7 +5008,7 @@ static void drawBatchPass(const Model3D* m, u32 paintColor, const u32* slotPaint
 			}
 		}
 
-		// The SH car's gloss (#166): over a blended batch at once, before
+		// The SH car's gloss: over a blended batch at once, before
 		// anything else blends over it, and over the opaque ones in one run
 		// once they are all down.
 		if (s_shDraw) {
@@ -5221,8 +5029,8 @@ static void drawBatchPass(const Model3D* m, u32 paintColor, const u32* slotPaint
 		}
 	}
 
-	// The beam over the section's opaque batches, all at once (#395), or
-	// queued for the whole world's (#412).
+	// The beam over the section's opaque batches, all at once, or queued
+	// for the whole world's flush.
 	if (nHl && s_hlDeferOn && s_hlQn + nHl <= HLQ_MAX) {
 		memcpy(&s_hlQ[s_hlQn], s_hlRec, sizeof(HlRec) * (size_t)nHl);
 		s_hlQn += nHl;
@@ -5236,7 +5044,7 @@ static void drawBatchPass(const Model3D* m, u32 paintColor, const u32* slotPaint
 			C3D_FogColor(s_fogColor);
 	}
 
-	// The haze back for whatever is drawn next (#340).
+	// The haze back for whatever is drawn next.
 	if (blendPass && boundBlend == MAT_BLEND_ADDITIVE && s_fogOn)
 		C3D_FogColor(s_fogColor);
 
@@ -5279,50 +5087,23 @@ static void drawBatchPass(const Model3D* m, u32 paintColor, const u32* slotPaint
 
 // Runs the batch list, opaque surfaces first and the transparent ones after.
 //
-// The split is what makes the transparent art read correctly at all. The
-// batches are in retail file order, which is a material order and has nothing
-// to do with depth, so a neon barrier drawn before the road behind it used to
-// blend against whatever happened to be in the colour buffer and, because it
-// wrote depth, then hid the road it should have been glowing in front of.
-// Drawing every opaque surface first means the transparent ones always blend
-// against a finished scene, and they write no depth so they cannot hide each
-// other. Additive is order-independent, and the neon and glow art -- the great
-// majority of what is transparent out here -- is all additive.
+// The batches are in retail file order, which is a material order and has nothing
+// to do with depth. Drawing every opaque surface first means the transparent ones
+// always blend against a finished scene, and as they write no depth they cannot
+// hide each other. Most of the transparent art here (neon, glows) is additive,
+// which is order-independent.
 //
-// A model whose textures are all opaque (every frontend room, the skydome and
-// the shadow quad, none of which carries material data) takes the first pass
-// only and is drawn exactly as before, with whatever depth and blend state
-// setCommonState() chose for its pass. A car carries material data (#205): its
+// A model whose textures are all opaque (the skydome, the shadow quad) takes the
+// first pass only, with the depth and blend state setCommonState() chose. A car's
 // lens glass, badges and window tint go in the second pass, after its body.
 static void drawBatches(const Model3D* m, u32 paintColor, const u32* slotPaints,
 		bool cutout, Model3DPass pass, bool farLod, Model3DPhase phase) {
-	// A model that carries material data gets a genuinely opaque first pass.
-	// setCommonState() leaves straight alpha blending up for every draw, which
-	// the material-less models rely on (the skydome cap's soft edge, the car
-	// shadow's falloff), and the TEV passes texture alpha through -- so until
-	// now every world surface in the "opaque" pass was blended by its own
-	// texture alpha.
+	// The instances' levels first, once a frame for both phases. The state is a
+	// per-frame cache the draw owns, not part of what the model is, so it is
+	// written through a const model.
 	//
-	// For most of the world that alpha is 1 and nothing showed. The road is
-	// the exception, and the one that matters most (TASKS.md #191): its
-	// surfaces are alphaUsageType 2 with blend type opaque, and that alpha is
-	// the wet-road mask -- C33's crosswalk texture c38d3f54 has 91% of its
-	// texels at 4/15 or less. Blended, most of the asphalt was 73-100%
-	// see-through: the crosswalk and lane lines all but vanished and the
-	// road took the colour of whatever lay under it -- the fog-blue clear
-	// colour, or, before the retail visibility lists, A99's block-out ground
-	// and buildings, which is the pale wash and the "building in the middle
-	// of the road".
-	//
-	// Blend type opaque means not blended at all, so it is ONE/ZERO here. The
-	// punchthrough test in drawBatchPass() still reads the TEV alpha, which is
-	// what retail punchthrough is: a test, then an opaque write.
-	//
-	// The instances' levels first, once a frame for both phases. The state is
-	// a per-frame cache the draw owns, not part of what the model is, so it is
-	// written through a const model the way a mutable member would be.
-	// An env view draws a section's reflection models through its instance
-	// table and nothing at all of a model without one.
+	// An env view draws a section's reflection models through its instance table,
+	// and nothing at all of a model without one.
 	if (s_envView && !m->envState)
 		return;
 	if (s_reflView && !m->reflTable)
@@ -5332,6 +5113,11 @@ static void drawBatches(const Model3D* m, u32 paintColor, const u32* slotPaints,
 	s_forceBits = (pass == MODEL3D_PASS_WORLD && m->hasMaterials && !s_feX2 &&
 		!s_envView && s_solo < 0) ? g_dbgForce : 0;
 	if (phase != MODEL3D_PHASE_BLENDED) {
+		// setCommonState() leaves straight alpha blending up, which the models with
+		// no material data rely on (the skydome cap's soft edge, the car shadow).
+		// With material data, blend type opaque means no blending at all: the
+		// road's alpha is its wetness mask, and blending by it makes the asphalt
+		// see-through. The punchthrough test still reads the TEV's alpha.
 		if (m->hasMaterials)
 			C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_ONE, GPU_ZERO,
 				GPU_ONE, GPU_ZERO);
@@ -5348,10 +5134,9 @@ static void drawBatches(const Model3D* m, u32 paintColor, const u32* slotPaints,
 	// these (see MAT_DEPTH).
 	C3D_DepthTest(true, GPU_GREATER, GPU_WRITE_COLOR);
 	drawBatchPass(m, paintColor, slotPaints, cutout, true, farLod);
-	// Put the depth and blend state back, because this ran last: the next
-	// caller in the frame may be another section (which sets its own state
-	// and would be fine), but it may equally be citro2d drawing the HUD, and
-	// leaving an additive blend up would make the whole overlay glow.
+	// Put the depth and blend state back, because this ran last: the next draw
+	// may be citro2d's HUD, and an additive blend left up would make the whole
+	// overlay glow.
 	setCommonState(pass);
 }
 
@@ -5433,6 +5218,8 @@ static void findTurntable(Model3D* m) {
 	m->turnPivot[1] = 0.5f * (lo[1] + hi[1]);
 }
 
+// Draws a frontend room with its turntable turned by `yaw`; a room without one is
+// drawn as it is.
 void model3d_draw_scene_turned(const Model3D* m, const C3D_Mtx* vp, float yaw,
 		float ambient, float gain, float invGamma) {
 	if (!m)
@@ -5637,8 +5424,8 @@ static void drawBakedLod(const Model3D* m, const C3D_Mtx* mvp, float ambient,
 	C3D_SetAttrInfo((C3D_AttrInfo*)&m->attr);
 	C3D_SetBufInfo((C3D_BufInfo*)&m->buf);
 
-	// Scene vertices are already in world space -- scene_pack.py folded each
-	// part's translation in -- so the view-projection is the whole transform.
+	// Scene vertices are already in world space (scene_pack.py folds each
+	// part's translation in), so the view-projection is the whole transform.
 	{
 		C3D_Mtx mo;
 		originFold(&mo, mvp);
@@ -5686,13 +5473,11 @@ static void drawCarBatches(const Model3D* m) {
 	s_partDraw = false;
 }
 
-// TireFace (Speed.elf 0x802376c0, SPEED2.EXE 0x60d700) for the two rear rims
-// of a car drawn in the world: en = (0, 1, 0) through the rim's matrix,
-// dotted with the camera's direction (Camera+0x50), against FaceCos -- 0 in
-// both builds (0x8046eec0, PC [0x8a1c5c] in .bss; TireFaceIt is 1, so the
-// test is live). Render asks it only in game (GameFlow 6, which the world
-// is: the frontend draws with model3d_draw_car) and only when the wheels'
-// level, the car's clamped to C, is A (0x8023d528).
+// Which rear rims of a car drawn in the world face away from the camera and need
+// the swapped side: bit 0 and bit 1, one per rim. The rim's outward axis is dotted
+// with the camera's direction and compared with 0. As in retail, only in the world
+// (the frontend uses model3d_draw_car) and only with the wheels at level A.
+// (TireFace, Speed.elf 0x802376c0, SPEED2.EXE 0x60d700.)
 static u8 rimSwap(const Model3D* m, const float rot[3][3]) {
 	if (!m->carLods || !m->rimAxes || s_nextCarLod != 0 || !s_carViewSet ||
 	    g_dbgNoRimSwap == 1)
@@ -5713,13 +5498,11 @@ static u8 rimSwap(const Model3D* m, const float rot[3][3]) {
 	return swap;
 }
 
-// CarPartCuller part 10, CULLABLE_CAR_PART_UNDERNEATH (CullParts, Speed.elf
-// 0x80230550; the plane table SPEED2.EXE 0x803ae0 + 10 * 0x50): type 1, so
-// the part is culled as soon as the camera, in car space and taken from the
-// part's position, is on or above either plane (dot - d >= 0, the threshold
-// 0x8033b720 being 0). The position is the average of the four wheel records
-// (the constructor, 0x802314c0), whose x and z the pivots carry; the planes
-// have no y.
+// Whether the car's underside can be seen, so it can be skipped when not. The
+// camera is taken into car space, from the average of the four wheel positions;
+// on or above either of two nearly flat planes the underside is hidden. The planes
+// have no y. (CarPartCuller part 10, CULLABLE_CAR_PART_UNDERNEATH: CullParts,
+// Speed.elf 0x80230550; the plane table SPEED2.EXE 0x803ae0 + 10 * 0x50.)
 bool model3d_car_underside_seen(const Model3D* m, const float rot[3][3],
 		const float origin[3]) {
 	static const float kN[2][3] = { { -0.07f, 0.0f, 1.0f }, { 0.07f, 0.0f, 1.0f } };
@@ -5739,7 +5522,7 @@ bool model3d_car_underside_seen(const Model3D* m, const float rot[3][3],
 	return true;
 }
 
-// Shared tail of the two car paths.
+// Draws a car with the plain lit shader (car.v.pica): one directional light.
 static void drawCarWith(const Model3D* m, const C3D_Mtx* mvp, const C3D_Mtx* normalMtx,
 		float lx, float ly, float lz) {
 	bindProg(&s_carShader.program);
@@ -5752,8 +5535,8 @@ static void drawCarWith(const Model3D* m, const C3D_Mtx* mvp, const C3D_Mtx* nor
 	drawCarBatches(m);
 }
 
-// The SH car (#166): carsh.v.pica with the car's light context, and every
-// batch's own material and gloss.
+// Draws a car with retail's lighting: carsh.v.pica with the car's light context,
+// and every batch's own material and gloss.
 static void drawCarSh(const Model3D* m, const C3D_Mtx* mvp, const float rot[3][3],
 		const float origin[3]) {
 	bindProg(&s_shShader.program);
@@ -5807,6 +5590,7 @@ void model3d_set_model_paints(Model3D* m, u32 body, const u32* rgb, const bool* 
 	}
 }
 
+// Draws a car standing at `pos` (its wheel-contact point), for the frontend.
 void model3d_draw_car(const Model3D* m, const C3D_Mtx* vp, const float pos[3],
 	float yaw, float pitch, float roll)
 {
@@ -5814,25 +5598,17 @@ void model3d_draw_car(const Model3D* m, const C3D_Mtx* vp, const float pos[3],
 		return;
 
 	// Model space out of GEOMETRY.BIN is +X front, +Y left, +Z up, centred
-	// between the axles -- the same space the room is in, at the same scale, so
-	// the car needs no normalisation to stand on a disc.
+	// between the axles, at the room's own scale.
 	//
-	// The origin is NOT on the wheel-contact plane, though: it sits a little
-	// above it, by exactly the model's own -bbmin[2] (231 mm on the 240SX, with
-	// 32 verts -- four wheels x eight -- sitting on that plane). Translating
-	// straight to `pos` would therefore bury that much tire in the disc, so the
-	// lift goes in here and `pos` gets to mean what it claims to.
+	// The origin sits a little above the wheel-contact plane, by exactly
+	// -bbmin[2], so the model is lifted by that for `pos` to be the contact point.
+	// Mtx_* with bRightSide=true post-multiplies, so these read in reverse order:
+	// lift, roll, pitch, yaw, then place. Lifting first makes the rotations pivot
+	// about the contact point; otherwise a pitched car swings its nose into the
+	// road.
 	//
-	// Mtx_* with bRightSide=true post-multiplies, so these read in reverse
-	// order of application: lift the model onto its own contact plane, roll,
-	// pitch, yaw, then place. Doing the lift FIRST is what makes the three
-	// rotations pivot about the contact point rather than about the origin
-	// hanging above it -- otherwise a pitched car swings its nose down through
-	// the road by the height of that offset.
-	//
-	// Z-up, +Y-left means the signs are not the textbook ones: rotating about
-	// +Y takes the nose down, so nose-up positive is -pitch; the right flank is
-	// -Y, so right-side-down positive is +roll.
+	// Signs: rotating about +Y takes the nose down, so nose-up positive is
+	// -pitch; the right flank is -Y, so right-side-down positive is +roll.
 	C3D_Mtx model, normalMtx;
 	Mtx_Identity(&model);
 	Mtx_Translate(&model, pos[0], pos[1], pos[2], true);
@@ -5841,9 +5617,8 @@ void model3d_draw_car(const Model3D* m, const C3D_Mtx* vp, const float pos[3],
 	Mtx_RotateX(&model, roll, true);
 	Mtx_Translate(&model, 0.0f, 0.0f, -m->bbmin[2], true);
 
-	// World-space normals against a world-space light: the light then stays
-	// put in the alley while the car turns under it, so highlights sweep along
-	// the flanks instead of being welded to the camera.
+	// World-space normals against a world-space light: the light stays put
+	// while the car turns under it, so highlights sweep along the flanks.
 	Mtx_Identity(&normalMtx);
 	Mtx_RotateZ(&normalMtx, yaw, true);
 	Mtx_RotateY(&normalMtx, -pitch, true);
@@ -5851,11 +5626,10 @@ void model3d_draw_car(const Model3D* m, const C3D_Mtx* vp, const float pos[3],
 
 	C3D_Mtx mvp;
 	Mtx_Multiply(&mvp, (C3D_Mtx*)vp, &model);
-	// The frontend's cars are lit as RenderFrontEndCars lights them: by
-	// CarRenderInfo::Render, as the world's are, under the platform's rig.
-	// The SH path wants the transform as model3d_draw_car_xform takes it --
-	// the car's axes as rows and the model origin -- which is the model
-	// matrix's columns.
+	// The frontend's cars are lit as the world's are, under the platform's own
+	// light rig (RenderFrontEndCars). The SH path wants the transform as
+	// model3d_draw_car_xform takes it, the car's axes as rows and the model
+	// origin, which are the model matrix's columns.
 	if (m->lightMat && s_carViewSet && s_shShader.ready && !g_dbgCarPlainLight) {
 		float rot[3][3], origin[3];
 		for (int i = 0; i < 3; i++) {
@@ -5867,27 +5641,23 @@ void model3d_draw_car(const Model3D* m, const C3D_Mtx* vp, const float pos[3],
 		drawCarSh(m, &mvp, (const float (*)[3])rot, origin);
 		return;
 	}
-	// `lightDir` is the direction *toward* the light (car.v.pica dots it with
-	// the world normal and clamps at zero), and world +Z is up, so this has to
-	// be Z-positive: the street lamps in Showroom hang above and slightly
-	// behind the discs. It was Z-negative, which put the light under the floor
-	// and left every up-facing panel -- the whole of the car you can see --
-	// clamped to the CAR_AMBIENT floor. Unit length.
+	// The fallback's light direction points toward the light and world +Z is
+	// up, so its z must be positive or every up-facing panel falls to
+	// CAR_AMBIENT. Unit length.
 	drawCarWith(m, &mvp, &normalMtx, 0.0f, -0.406f, 0.914f);
 }
 
+// Draws a car in the world, from its body's orientation (the car's axes as rows)
+// and the world position of its origin.
 void model3d_draw_car_xform(const Model3D* m, const C3D_Mtx* vp, const float rot[3][3],
 	const float origin[3])
 {
 	if (!m || m->shading != SHADING_LIT || !s_carShader.ready)
 		return;
-	// The car's passes set TEV stage 0 and leave 1-5 as they find them, which
-	// was pass-through only because the env faces, the headlight's beam stages
-	// or the reflection's resolve had reset them earlier in the frame. At the
-	// lowest Level of Detail none of those run, and the previous frame's 2D
-	// pass left a stage and citro2d's procedural texture live: the body came
-	// out flat and unlit (TASKS.md #363). Put them back here, as
-	// reflection.c's and fe_post.c's passes do for theirs.
+	// The car's passes set TEV stage 0 and leave 1-5 as they find them. At the
+	// lowest Level of Detail nothing earlier in the frame has reset those, and
+	// the last frame's 2D pass leaves a stage and citro2d's procedural texture
+	// live, which draws the body flat and unlit. So they are reset here.
 	C3D_ProcTexBind(0, NULL);
 	for (int i = 1; i < 6; i++) {
 		C3D_TexEnv* e = C3D_GetTexEnv(i);
@@ -5919,6 +5689,7 @@ void model3d_draw_car_xform(const Model3D* m, const C3D_Mtx* vp, const float rot
 		drawCarWith(m, &mvp, &normalMtx, 0.0f, -0.406f, 0.914f);
 }
 
+// Draws a car alone, with no room: scaled to unit size and spun by `angle`.
 void model3d_draw_car_solo(const Model3D* m, float angle, float aspect) {
 	if (!m || m->shading != SHADING_LIT || !s_carShader.ready)
 		return;
@@ -5962,8 +5733,8 @@ static u8 mortonIndex(u32 x, u32 y) {
 	            ((x & 4) << 2) | ((y & 4) << 3));
 }
 
-// `argb` box-halved in place, 2x2 to 1 with each byte the truncated mean --
-// tools/car_pack.py's box_downscale(), which made every other car mip.
+// `argb` box-halved in place, 2x2 to 1 with each byte the truncated mean, as
+// tools/car_pack.py's box_downscale() makes the packed mips.
 static void halveArgb(u32* argb, u32 w, u32 h) {
 	const u32 nw = w / 2, nh = h / 2;
 	for (u32 y = 0; y < nh; y++)
@@ -6084,10 +5855,10 @@ bool model3d_set_texture(Model3D* m, u32 hash, u32* argb, int w, int h)
 	}
 	if (cw != t->width || ch != t->height)
 		return false;
-	// #436: never written while shared -- a private texture of the same shape
-	// and state takes the borrowed one's place first. Only once the write is
-	// sure to go through (size matched above, a format writeLevel takes),
-	// since every level is written below and nothing is copied over.
+	// A shared texture is never written: a private one of the same shape and
+	// state takes its place first. Only once the write is sure to go through
+	// (the size matched above, the format is one writeLevel takes), since every
+	// level is written below and nothing is copied over.
 	if (m->texShare && m->texShare[slot] >= 0) {
 		const C3D_Tex was = *t;
 		if (was.fmt != GPU_RGBA8 && was.fmt != GPU_RGB565 && was.fmt != GPU_RGBA4)
@@ -6122,13 +5893,12 @@ void model3d_set_scenery(Model3D* m, const u8* setOn)
 		m->sceneryOn = setOn;
 }
 
-// Retail scales the matrix of every instance flagged 0x200 -- the three
-// XO_TrackBarrier models, 5622 of them in L4RA -- by -1 along its own x. The
-// port's instances are baked into the section, so the arrows turn here
-// instead: their panel is centred on that axis with u running 0..1 across it,
-// so mirrored it shows 1 - u, moving the other way as the scroll is added
-// after. The frame is the same both ways round to 2 cm. Only the barriers use
-// these two textures.
+// Turns the arrows on the track barriers round, or back. Retail mirrors the whole
+// barrier instance (flag 0x200) along its own x. The port's instances are baked into
+// the section, so the arrow panel's u becomes 1 - u instead, which is the same
+// picture because the panel is centred on that axis with u running 0..1. The scroll
+// is added after, so the arrows also move the other way. Only the barriers use these
+// two textures. Returns how many vertices changed.
 #define BARRIER_ARROWS_A 0xEFF8F36Au   // OBJ_TRACKBARRIERB_NEON_, scrolls
 #define BARRIER_ARROWS_B 0x944F4C9Cu   // the low barrier's
 
@@ -6166,133 +5936,79 @@ int model3d_mirror_barriers(Model3D* m, bool mirrored)
 
 // ------------------------------------------------------------ ground probe
 //
-// A straight-down ray test against the section's own triangles. There is no
-// separate collision mesh in the retail data for this to use -- the streamed
-// sections carry the drawn geometry and nothing else -- so the drawn road *is*
-// the collision surface, which is what NFSU2's own precomputed surface data is
-// baked from anyway.
+// A straight-down ray test against the section's own triangles. The streamed
+// sections carry no separate collision mesh, so the drawn road is the surface.
 //
-// Only near-horizontal triangles are considered: a facade the car is driving
-// past passes the 2D containment test just as happily as the tarmac under it
-// does, and letting a wall answer "the ground is here" would teleport the car
-// up the side of the building. `WALK_NZ` is the cosine of the steepest slope
-// treated as ground -- 0.35 is about 70 degrees, loose enough for the game's
-// steepest ramps and parking-garage helices.
+// Only near-horizontal triangles count, or a facade the car drives past would
+// answer as ground and lift the car up the building. WALK_NZ is the cosine of the
+// steepest slope taken as ground: about 70 degrees, enough for the steepest ramps
+// and the parking-garage helices.
 //
-// The face also has to point UP. `det` is twice the SIGNED projected area, so
-// its sign is the sign of the face normal's z, and testing `det * det` alone
-// discards it -- which let the underside of anything horizontal answer as
-// ground: a canopy soffit, a bridge deck seen from below, a shop awning. That
-// is not a corner case in this city. Over 40 sections, 44.5% of the faces
-// passing the slope test alone face DOWN, and their median centre is z 49.4
-// against 38.7 for the ones facing up -- they are the ceilings above the
-// streets, and the probe was happily standing the car on them.
+// The face must also point up. `det` is twice the signed projected area, so its
+// sign is that of the normal's z; testing only det * det lets the underside of a
+// bridge or an awning answer, and a wheel then latches onto it. Where no face
+// points up (inside buildings) there is no ground, and carsim holds its height.
+// model3d_walls_near() ignores the sign on purpose: a wall is a wall from
+// either side.
 //
-// It cost two separate bugs. At the career spawn the car was parked on the
-// underside of an overpass and fell to the street (#178, worked around there
-// by tightening that one ceiling). And while driving, one wheel of four would
-// latch onto a soffit 2.3 m up while the other three sat on flat tarmac, which
-// sampleGround() turned into a 24-degree pitch and carsim's slope term turned
-// into 4 m/s^2 of acceleration -- the car sliding off on its own with no input
-// on visibly level ground (#181). Requiring det > 0 fixes both at the source.
-//
-// Checked before changing it: over 1,464 sampled points that have ground
-// today, 86.1% get the same answer, 12.6% correctly drop to the real surface
-// (median 9.45 m below the underside they had been standing on), and 1.4% have
-// no upward face at all -- inside buildings and under roofs, where there is no
-// floor in the data and the honest answer is "no ground", which carsim already
-// handles by holding height rather than falling.
-//
-// model3d_walls_near() keeps the sign-blind form on purpose: a wall is a wall
-// from either side.
-//
-// The triangles come from the physics grid below when the model has one, and
-// from the whole pool when it does not. The pool walk was the original, on
-// the reading that a street section is 8-25k indices; C4 is 91k, and the
-// walk is what cost the world its frame rate (see the grid's own comment).
+// The triangles come from the physics grid below when the model has one, and from
+// the whole index pool, which is far slower, when it does not.
 #define WALK_NZ 0.35f
 
+// How many of the model's indices the ground and wall probes read, and its total.
 void model3d_phys_span(const Model3D* m, int* outPhys, int* outTotal)
 {
 	if (outPhys)  *outPhys  = m ? m->physIndices : 0;
 	if (outTotal) *outTotal = m ? m->numIndices  : 0;
 }
 
-// ------------------------------------------------------------ physics grid
-//
 // ------------------------------------------------- building the cull leaves
 //
-// TASKS.md #68. The GameCube build culls scenery per *instance*: a section
-// carries a tree of 0x24-byte nodes, ScenerySectionHeader::TreeCull
-// (0x80209724) walks it testing each node's box with GetVisibleStateSB, and a
-// leaf is one scenery instance handed to DrawAScenery (0x80208fa4), which
-// tests that instance's own centre/extent box before drawing it.
+// Retail culls scenery per instance: a section carries a tree of nodes, each box is
+// tested against the view, and a leaf is one scenery instance with its own box
+// (ScenerySectionHeader::TreeCull, Speed.elf 0x80209724; DrawAScenery, 0x80208fa4).
 //
-// This port cannot have leaves that fine. tools/track_pack.py merges a
-// section's subsets by (texture, flags) because a section drawn per instance is
-// "over a thousand draw calls" and four resident sections overrun the GPU
-// command buffer -- but the merge is exactly what destroys per-instance bounds:
-// the road texture's batch spans the whole section, so its box is the section's
-// box and a test against it can never reject anything. Which is why the port
-// had nothing finer than world.c's per-section test, and why the section the
-// camera stands in submitted all of itself when the frustum covers 82 degrees
-// of the 360 around it.
+// tools/track_pack.py merges a section's subsets by (texture, flags), since a draw
+// call per instance would overrun the GPU command buffer. The road texture's batch
+// then spans the whole section, and a test on its box can never reject anything.
 //
-// So: retail's tree with coarser leaves and one level instead of many. Each
-// merged batch's triangles are sorted into a grid of XY squares, each square
-// becomes a contiguous run of that batch's indices with its own box, and the
-// three states carry over unchanged -- a batch outside costs one test, one
-// fully inside is drawn whole with no cell tests at all (TreeCull's inherited
-// state 2), and only a straddling batch walks its cells. Neighbouring kept
-// cells are contiguous by construction, so a run of them coalesces back into
-// one draw call: the split costs draw calls only where it is actually cutting
-// geometry away, and the batch test above it removes more than the cells add.
+// So this is retail's tree with coarser leaves and one level. Each batch's
+// triangles are sorted into a grid of XY squares, and each square becomes a
+// contiguous run of that batch's indices with its own box. A batch outside the view
+// costs one test, one fully inside is drawn whole with no cell tests, and only a
+// straddling batch walks its cells. Neighbouring kept cells are contiguous, so a
+// run of them joins back into one draw call.
 //
-// Measured over the shipped L4RA (tools/world_cullstudy.py, 320 camera samples
-// at 40 spots x 8 yaws, reproducing world.c's own draw rules):
-//
-//                      triangles   draw calls   box tests   table
-//   as drawn before       80201         575            -        -
-//   32 m cells            37388         430         2468   7.0 KB
-//   48 m cells            38344         416         2038   5.3 KB
-//   64 m cells            39341         407         1802   4.3 KB
-//   96 m cells            41629         397         1562   3.4 KB
-//
-// 48 m: -52.2% triangles and -27.8% draw calls, for about 5 KB a section and
-// two thousand box tests a frame. Finer squares buy another 1% of triangles
-// and cost a third more tests and table, so this is where it settles.
-//
-// XY only, like the physics grid and like world.c's own distance test: the
-// camera sits near the ground looking roughly along it, so the frustum's
-// vertical spread covers nearly everything a square holds anyway.
-#define CULL_CELL      48.0f   // m, the grid square (see the table above)
+// 48 m squares halve the triangles drawn in L4RA; finer ones gain about 1% more for
+// a third more tests and table (tools/world_cullstudy.py). XY only, like the
+// physics grid: the camera is near the ground looking along it, so its frustum
+// covers nearly everything a square holds vertically.
+#define CULL_CELL      48.0f   // m, the grid square
 #define CULL_MAX_SIDE  16      // squares across a batch; past it the square grows
 #define CULL_MIN_TRIS  192     // below this a batch stays one cell
 
 // Keys fit a byte only while this holds, and the histogram is on the stack.
 _Static_assert(CULL_MAX_SIDE * CULL_MAX_SIDE <= 256, "cull key must fit a u8");
 
+// The grid column or row a coordinate falls in, clamped to the grid.
 static inline int cullCellOf(float v, float origin, float inv)
 {
 	const int c = (int)((v - origin) * inv);
 	return c < 0 ? 0 : (c >= CULL_MAX_SIDE ? CULL_MAX_SIDE - 1 : c);
 }
 
-// ------------------------------------------------- the instance table (#247)
+// ------------------------------------------------- the instance table
 //
-// A world section packed since #247 carries the instances its scenery was
-// placed from and, for every batch, the runs of its indices each instance
-// draws (track_pack.py's pack_instance_block). Those replace the grid cells as
-// the leaves of the cull -- an instance's own box is retail's leaf, the one
-// DrawAScenery asks GetVisibleState about -- and they are what lets each
-// instance take its own level of detail (see instancePick).
+// A world section carries the instances its scenery was placed from and, for every
+// batch, the runs of its indices each instance draws (track_pack.py's
+// pack_instance_block). Those replace the grid cells as the leaves of the cull: an
+// instance's own box is retail's leaf, and it lets each instance take its own level
+// of detail (see instancePick).
 //
-// The one thing kept from the cells is the cut of a large run. A road or a
-// terrain piece is one instance whose box is the section's, which no test can
-// reject, so a run of CULL_MIN_TRIS or more is sorted into squares exactly as a
-// batch is above, each piece with a box of its own. That is a finer test than
-// retail makes and never a coarser one: it changes only what is drawn off
-// screen.
+// A large run is still cut into squares. A road or a terrain piece is one instance
+// whose box is the section's, which no test can reject, so a run of CULL_MIN_TRIS
+// or more is sorted as a batch is above, each piece with its own box. That is finer
+// than retail's test and only changes what is drawn off screen.
 
 // The box over the vertices `count` indices from `first` touch. False for a
 // NaN in the pool.
@@ -6318,6 +6034,7 @@ static bool indexBox(const Model3D* m, u32 first, u32 count, float lo[3],
 	return true;
 }
 
+// Reads run `i` of the file's run table, which may be unaligned.
 static inline void fileRun(const u8* rp, u32 i, u32* first, u32* tris, u32* inst)
 {
 	u32 f;
@@ -6330,6 +6047,7 @@ static inline void fileRun(const u8* rp, u32 i, u32* first, u32* tris, u32* inst
 	*inst = n;
 }
 
+// The run and box tables while they grow.
 typedef struct {
 	ModelRun* runs;
 	u32 n, cap;
@@ -6437,8 +6155,8 @@ static bool splitRun(const Model3D* m, RunBuild* rb, u32 first, u32 tris,
 }
 
 // Parses m->instBlock into the instance, run and box tables. Returns their
-// size in bytes, or 0 -- with nothing changed but, possibly, the order of
-// triangles inside a run -- if the block does not describe this model.
+// size in bytes, or 0 if the block does not describe this model; then nothing has
+// changed but, possibly, the order of triangles inside a run.
 static size_t buildInstanced(Model3D* m)
 {
 	const u8* blk = m->instBlock;
@@ -6450,7 +6168,7 @@ static size_t buildInstanced(Model3D* m)
 	memcpy(&nInst, blk + 4, 4);
 	memcpy(&nRun, blk + 8, 4);
 	memcpy(&envSplit, blk + 12, 4);
-	// The env tier's start (#166), taken even if the rest of the table is
+	// The env tier's start, taken even if the rest of the table is
 	// refused, so that the far draw of a model left without one still stops
 	// short of it. A start that does not sit past the far run's is ignored.
 	if (magic == INST_BLOCK_MAGIC && envSplit &&
@@ -6573,7 +6291,7 @@ static size_t buildInstanced(Model3D* m)
 			m->envMaxR = in->radius;
 	}
 
-	// The reflection views' mirror rows (#296), after the runs. A row number
+	// The reflection views' mirror rows, after the runs. A row number
 	// past the table's end, or no table, leaves the model out of them.
 	{
 		const u32 at = INST_BLOCK_HDR + nInst * INST_RECORD_SIZE + nRun * INST_RUN_SIZE;
@@ -6632,14 +6350,16 @@ refuse:
 	return 0;
 }
 
+// Builds what the draw loop culls by: the instance table when the section has a
+// usable one, the grid cells otherwise. Returns the bytes used, 0 when nothing was
+// built (every batch is then drawn whole).
 size_t model3d_build_cull_cells(Model3D* m)
 {
 	if (!m || m->cells || m->runs || !m->verts || !m->indices ||
 	    m->numBatches <= 0)
 		return 0;
 	// This reorders the index pool, and the physics grid lists triangles by
-	// their number in it. Build order is the contract -- world.c's loader does
-	// the cells first -- and this is where it is enforced rather than assumed.
+	// their number in it, so the cells must be built first.
 	if (m->physGrid)
 		return 0;
 
@@ -6685,8 +6405,7 @@ size_t model3d_build_cull_cells(Model3D* m)
 		u16* ix = m->indices + bt->firstIndex;
 
 		// The batch's own box, which is also the first thing the draw loop
-		// tests. One walk of its indices, so a degenerate pool shows up here
-		// rather than as a cell that never rejects.
+		// tests.
 		float lo[3], hi[3];
 		{
 			const float* p = (const float*)(vp + (u32)ix[0] * VERTEX_SIZE);
@@ -6720,9 +6439,9 @@ size_t model3d_build_cull_cells(Model3D* m)
 		}
 
 		// Small batches are one cell. Splitting them saves a handful of
-		// triangles for a table entry each, and it is what keeps a district
-		// shell -- a few hundred triangles spread over kilometres -- from
-		// becoming very nearly one cell per triangle.
+		// triangles for a table entry each, and a district shell (a few
+		// hundred triangles over kilometres) would become nearly one cell
+		// per triangle.
 		if (nt < CULL_MIN_TRIS) {
 			memcpy(cells[n].lo, lo, sizeof(lo));
 			memcpy(cells[n].hi, hi, sizeof(hi));
@@ -6821,10 +6540,9 @@ size_t model3d_build_cull_cells(Model3D* m)
 	return (size_t)n * sizeof(CullCell);
 
 bail:
-	// Out of memory partway through. The indices already sorted are still the
-	// same triangles in a different order, which nothing minds, so the only
-	// thing to undo is the half-built table: every batch goes back to being
-	// drawn whole.
+	// Out of memory partway through. The indices already sorted are the same
+	// triangles in a different order, so only the half-built table is undone:
+	// every batch goes back to being drawn whole.
 	free(tmp);
 	free(key);
 	free(cells);
@@ -6847,33 +6565,21 @@ void model3d_inst_info(const Model3D* m, int* outInsts, int* outRuns,
 	if (outBoxes) *outBoxes = m ? (int)m->numRunBoxes : 0;
 }
 
-// The scans below used to walk every triangle under physIndices, and round
-// the spawn that was most of the frame: C4 alone is 30,334 triangles, and with
-// the car inside three or four sections' boxes the ground probe and the wall
-// gather measured 4-7 ms each (main.c's `ground` and `walls` profiler slots),
-// which is what held the world at 30 FPS there and let it run at 55 a few
-// streets away. Nearly all of it was the XY reject throwing a triangle out,
-// so the fix is not to look at those triangles at all.
+// ------------------------------------------------------------ physics grid
 //
-// A uniform grid over the section's XY box: each triangle is listed in every
-// cell its XY bounding box touches, and a query walks the cells its own box
-// touches. What a scan answers does not change -- the same triangles reach
-// the same tests -- only how many it looks at to find them.
+// A uniform grid over the section's XY box, so the ground and wall probes do not
+// walk every triangle: each triangle is listed in every cell its XY box touches, and
+// a query walks the cells its own box touches. The results are the same as a scan of
+// the whole pool.
 //
-// A triangle spanning several cells is listed in each, and a query box that
-// spans several of them would meet it several times. A const query on a
-// shared model cannot stamp triangles as seen, so instead each one is
-// answered for by exactly one cell: the one holding the low corner of the
-// overlap of its box and the query's, which in cell coordinates is the larger
-// of its low cell and the query's low cell, per axis. Both cell ranges contain
-// that cell whenever they meet at all, so every triangle a query reaches is
-// tested exactly once (physWalkOwns()).
+// A triangle in several cells would be met several times by a query spanning them,
+// and a const query cannot stamp triangles as seen. So exactly one cell answers for
+// each: the one holding the low corner of the overlap of its box and the query's,
+// which per axis is the larger of the two low cells (physWalkOwns()).
 //
-// Port-side, like the brute force it replaces. Retail answers these questions
-// from the track's TopologyTree (Speed.elf: TrackPolygon, and
-// DynamicCollisionBody::CreateTrackPolygonCollisionBodies at 0x801af514),
-// which this port has not decoded; until it has, the drawn geometry is the
-// collision surface (TASKS.md #3) and this only makes reading it cheap.
+// PORT: retail answers these queries from the track's TopologyTree (Speed.elf:
+// TrackPolygon, DynamicCollisionBody::CreateTrackPolygonCollisionBodies,
+// 0x801af514). This one reads the drawn geometry.
 #define PHYS_CELL          8.0f    // m, a couple of car lengths
 #define PHYS_MAX_CELLS     128     // per axis; past it the cell grows instead
 #define PHYS_MAX_CELL      64.0f   // m
@@ -6890,6 +6596,7 @@ static inline int physCell(float v, float origin, float inv, int n)
 	return c < 0 ? 0 : (c >= n ? n - 1 : c);
 }
 
+// The XY bounding box of triangle `t`.
 static inline void physTriBox(const u8* vp, const u16* idx, int t, float* lo, float* hi)
 {
 	const float* a = (const float*)(vp + (u32)idx[t * 3]     * VERTEX_SIZE);
@@ -6903,6 +6610,8 @@ static inline void physTriBox(const u8* vp, const u16* idx, int t, float* lo, fl
 	}
 }
 
+// Builds m->physGrid. Returns its size in bytes, or 0 when there is none (too few
+// triangles, no memory, bad geometry), and the probes then walk the whole pool.
 size_t model3d_build_phys_grid(Model3D* m)
 {
 	if (!m || m->physGrid || !m->verts || !m->indices)
@@ -6913,12 +6622,11 @@ size_t model3d_build_phys_grid(Model3D* m)
 	const u8* vp = (const u8*)m->verts;
 	const u16* idx = m->indices;
 
-	// The scenery-set batches (TASKS.md #237) are left out of the grid, so
-	// the drawn-geometry scans -- the fallback for a card without WORLD.NFST
-	// -- never collide with a race barrier, the way they never did when the
-	// packer dropped them. Retail's barriers are topology, not scenery. The
-	// grid is what keeps them out, so a model that has them gets one however
-	// few triangles it has.
+	// The scenery-set batches (race barriers) are left out of the grid, so the
+	// drawn-geometry probes, the fallback for a card without WORLD.NFST, never
+	// collide with them: retail's barriers are topology, not scenery. The grid is
+	// what keeps them out, so a model that has them gets one however few
+	// triangles it has.
 	u8* skip = NULL;
 	if (m->sceneryOn) {
 		for (int b = 0; b < m->numBatches; b++) {
@@ -7059,10 +6767,9 @@ bool model3d_phys_grid_info(const Model3D* m, int* outW, int* outH, float* outCe
 	return g != NULL;
 }
 
-// The triangles a query box can touch, each handed out once per cell it is
-// listed in; physWalkOwns() then says whether this is the visit that counts.
-// With no grid it is simply every triangle in the pool, in order, which is
-// exactly the loop the scans used to run.
+// A walk over the triangles a query box can touch, each handed out once per cell it
+// is listed in; physWalkOwns() then says whether this is the visit that counts.
+// With no grid it is every triangle in the pool, in order.
 typedef struct {
 	const PhysGrid* g;
 	int cx0, cx1, cy0, cy1;   // the query's cells
@@ -7132,6 +6839,7 @@ void model3d_bounds(const Model3D* m, float outMin[3], float outMax[3]) {
 	}
 }
 
+// The height of the highest ground under (x, y) that is not above zMax.
 bool model3d_ground_z(const Model3D* m, float x, float y, float zMax, float* outZ)
 {
 	if (!m || !m->verts || !m->indices)
@@ -7139,10 +6847,9 @@ bool model3d_ground_z(const Model3D* m, float x, float y, float zMax, float* out
 
 	const u8* vp = (const u8*)m->verts;
 	const u16* idx = m->indices;
-	// physIndices, not numIndices: the far-LOD run at the end of the pool is a
-	// coarser copy of props the near run already has, and a road that is two
-	// surfaces deep answers this query twice with two different heights. The
-	// walk stops there either way.
+	// The walk covers physIndices, not numIndices: the far-detail run at the end
+	// of the pool is a coarser copy of props the near run already has, and would
+	// give a second, different height.
 	PhysWalk pw;
 	physWalkBegin(&pw, m, x, x, y, y);
 	bool hit = false;
@@ -7181,11 +6888,9 @@ bool model3d_ground_z(const Model3D* m, float x, float y, float zMax, float* out
 		float v = (e1x * py - e1y * px) / det;
 		if (v < 0.0f || u + v > 1.0f) continue;
 
-		// Reject near-vertical faces, and faces pointing down: det is twice
-		// the SIGNED projected area, so dividing it by the true area gives the
-		// face normal's z, sign and all. Comparing squares avoids the two
-		// square roots; the separate sign test is what keeps a soffit from
-		// answering as ground (see WALK_NZ above).
+		// Reject faces pointing down and near-vertical ones: det over the
+		// triangle's true (doubled) area is the face normal's z, sign and all.
+		// Comparing squares avoids the square roots (see WALK_NZ above).
 		if (det <= 0.0f)
 			continue;
 		float nx = e1y * (c[2] - a[2]) - (b[2] - a[2]) * e2y;
@@ -7253,11 +6958,8 @@ void model3d_ground_z_multi(const Model3D* m, const float* xy, int n,
 		if (det == 0.0f)
 			continue;
 
-		// Drivability, exactly as model3d_ground_z() tests it -- and hoisted
-		// above the per-point work, because a wall is a wall for all n points.
-		// This is the one that mattered most for #181: the four wheels are n
-		// points of the same query, so one of them picking up a soffit here is
-		// what fabricated the pitch that slid the car away.
+		// The same ground test as model3d_ground_z(), above the per-point
+		// work because it is the same for all n points.
 		if (det <= 0.0f)
 			continue;
 		float nx = e1y * (c[2] - a[2]) - (b[2] - a[2]) * e2y;
@@ -7283,8 +6985,8 @@ void model3d_ground_z_multi(const Model3D* m, const float* xy, int n,
 			if (!outHit[p] || z > outZ[p]) {
 				outHit[p] = true;
 				outZ[p] = z;
-				// The face's own unit normal, up-facing because det > 0 here:
-				// the plane the suspension measures against (TASKS.md #222).
+				// The face's unit normal, up-facing because det > 0 here:
+				// the plane the suspension measures against.
 				if (outN) {
 					float il = 1.0f / sqrtf(lenSq);
 					outN[p * 3]	 = nx * il;
@@ -7298,22 +7000,16 @@ void model3d_ground_z_multi(const Model3D* m, const float* xy, int n,
 
 // ------------------------------------------------------------ wall probe
 //
-// The other half of the ground probe (TASKS.md #137). Same triangle pool, same
-// WALK_NZ threshold, opposite side of it: a face too steep to drive up is one
-// the car has to be stopped by, so every triangle in a section is either a
-// surface or a wall and the two tests can never disagree about one.
+// Gathers the walls near a point. It uses the ground probe's triangles and WALK_NZ
+// from the other side: a face too steep to drive up is one that stops the car.
 //
-// A near-vertical triangle projects onto XY to a sliver, and treating that
-// sliver as a line segment is exact to within the triangle's own lean -- a
-// centimetre for a facade, and always on the conservative side because the
-// segment is the widest chord of the projection. That reduction is what makes
-// the swept test affordable: the caller gets back a handful of 2D segments and
-// resolves a circle against them, instead of doing solid-body work per
-// triangle per substep.
+// A near-vertical triangle projects onto XY to a sliver, which is taken as a line
+// segment along its widest edge. That is within the triangle's own lean, about a
+// centimetre for a facade, and leaves the caller a handful of 2D segments to
+// resolve a circle against.
 //
-// Walks the physics grid like the ground probe, over the cells the gather
-// radius reaches, and only the sections whose box the car is inside are
-// asked at all. A gather runs once per frame, not once per substep.
+// Appends to `out` from `count` and returns the new count; once `max` is reached, a
+// closer wall replaces the farthest one.
 int model3d_walls_near(const Model3D* m, float x, float y, float radius,
 	float zLo, float zHi, Model3DWall* out, int count, int max)
 {
@@ -7349,10 +7045,9 @@ int model3d_walls_near(const Model3D* m, float x, float y, float radius,
 		if (!physWalkOwns(&pw, txLo, lo))
 			continue;
 
-		// Then the height band. A kerb face is a wall by slope and would stop
-		// the car dead if it were allowed to; what excludes it is that it ends
-		// below the body band the caller asks about, so the ground probe gets
-		// to climb it instead.
+		// Then the height band. A kerb face is a wall by slope; what keeps it
+		// from stopping the car is that it ends below the band the caller asks
+		// about, so the ground probe gets to climb it instead.
 		float zlo = a[2] < b[2] ? a[2] : b[2]; if (c[2] < zlo) zlo = c[2];
 		if (zlo > zHi) continue;
 		float zhi = a[2] > b[2] ? a[2] : b[2]; if (c[2] > zhi) zhi = c[2];

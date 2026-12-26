@@ -1,11 +1,8 @@
-; The in-world car's reflection (TASKS.md #166, #309): carsh.v.pica's `envp`
-; pass as a program of its own, straight through with no flow control and
-; each output written once.
+; The in-world car's reflection, added over its lit pass: a straight-line
+; program with no flow control and each output written once.
 ;
-; In carsh it was an `ifu envp` block inside the `ifu gloss` one. On the 3DS
-; the GPU never finished a list that took that inner branch -- with texture
-; units 1 and 3 off as well -- and Azahar ran it. The same instructions
-; without the branches are what follows.
+; Don't fold this back into carsh.v.pica as a branch inside its `ifu gloss`
+; block: the 3DS GPU hangs on that, though Azahar runs it.
 ;
 ; The declarations up to the outputs are carsh.v.pica's, in its order, so
 ; picasso gives every uniform and constant the same register: the uniforms
@@ -16,7 +13,7 @@
 ; out.a   = CLR0.a                            stored, as the gloss pass has it
 ; texcoord1 = 0.5 n + 0.5, n the normal through TEXMTX1, normalized
 ;
-; PORT (#312): the reflection's strength is SPEED2.EXE's. Its car material
+; PORT: the reflection's strength is SPEED2.EXE's. Its car material
 ; setter (0x5bd4a0) uploads EnvmapMin = K0 / 2 and EnvmapRange = (K1 - K0) / 2,
 ; and car_fixed_envmap's ps_1_1 (file 0x43b0a8) adds
 ;   2 (2 tex.a D.a) 2 cube(R) (EnvmapMin + EnvmapRange d^Pe),  D.a = CLR0.a / 2,
@@ -115,6 +112,6 @@
 	end
 .end
 
-; #352: one of the shared worldsh blob's programs (shaders.h); its
-; main has the file's name so the blob can hold them all.
+; One of the programs in the shared worldsh blob (shaders.h); main has the
+; file's name so the blob can hold them all.
 .entry main_carenv

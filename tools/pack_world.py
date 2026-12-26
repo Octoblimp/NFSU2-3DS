@@ -26,13 +26,13 @@ Add --topology to rebuild WORLD.NFST (the retail collision set) as well; it is
 left alone by default because it is independent of the art and takes a while.
 
 Last, it rewrites WORLD.NFSZ, the compressed archive of the sections and the
-bank that the runtime reads in their place (world_archive.py, TASKS.md #270).
+bank that the runtime reads in their place (world_archive.py).
 That step is not optional: the runtime can only tell an archive is stale when
 WORLD.NFSX changed, so an archive left over from before a repack that kept the
 index the same -- a bank-only change, say -- would go on serving the old
 textures. The runtime reads nothing else, so once the archive is verified the
-loose sections and WORLD.NFSB are deleted (--prune): the user zips Azahar's
-sdmc for testers and wants no unread files in it (2026-10-29).
+loose sections and WORLD.NFSB are deleted (--prune), so no unread files end up
+in the data folder handed to testers.
 """
 import argparse
 import os
@@ -42,12 +42,13 @@ import sys
 HERE = os.path.dirname(os.path.abspath(__file__))
 
 # The shipped settings. Anything not named here is the tool's own default.
-WORLD_MAXDIM = 256      # TASKS.md #192/#193; track_pack.py's own default is 128
+WORLD_MAXDIM = 256      # track_pack.py's own default is 128
 SKY_TIME = "night"
 SKY_MAXDIM = 512
 
 
 def run(script, args):
+    """Run one of the packers beside this script; stop if it fails."""
     cmd = [sys.executable, "-u", os.path.join(HERE, script)] + args
     print("\n=== %s ===" % " ".join(cmd[2:]), flush=True)
     r = subprocess.run(cmd)
@@ -69,9 +70,8 @@ def main():
     ap.add_argument("--skip-sky", action="store_true")
     ap.add_argument("--skip-shadow", action="store_true")
     ap.add_argument("--skip-afx", action="store_true")
-    # ETC1 is the default since TASKS.md #427: the 16-bit bank (~112 MB on
-    # L4RA) is too big for the world budget and drew at its 128px mip; the
-    # ETC1 one (~31 MB) fits at 256px. --no-etc1 packs the old RGB565/4444.
+    # ETC1 is the default because the 16-bit bank (~112 MB on L4RA) does not
+    # fit the world's memory budget at 256 px; the ETC1 one (~31 MB) does.
     ap.add_argument("--no-etc1", dest="etc1", action="store_false",
                     help="pack the world texture bank as RGB565 / RGBA4444 "
                          "instead of ETC1 / ETC1A4 (track_pack.py --etc1)")

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The track's world animations (CWorldAnim*, TASKS.md #239) for the 3DS port.
+"""The track's world animations (CWorldAnim*) for the 3DS port.
 
 Retail draws the jets, the elevated graffiti trains, the tower cranes, the
 sweeping spotlights and the pub's sails through the world-animation system,
@@ -11,14 +11,13 @@ The spec and the addresses are in tools/re/wip239/NOTES.md.
 
 track_pack.py uses this module twice:
   * `WorldAnims.door_models` -- the models of the zone-triggered trees (the
-    shop roll-up doors). Retail's scenery never draws their instances (0x10
-    with no group); the door trees do, and since #408 so does the port, so
-    track_pack.py leaves those scenery instances out like the rest.
+    shop roll-up doors). The door trees draw them, as in retail, so
+    track_pack.py leaves their scenery instances out.
   * the distinct models of every tree -- the moving ones and the doors -- are
     baked into one pinned section, WANIM.nfsc, each at a dummy translation of
     its own, and WORLD.NFSW (written here) tells the runtime (worldanim.c) the
     trees, the per-frame poses and the instances. A door tree holds frame 0
-    until a shop NIS's DOOR_POSITION event names its trigger zone (#408).
+    until a shop NIS's DOOR_POSITION event names its trigger zone.
 
 WORLD.NFSW, little-endian:
     +0   "NFWA"
@@ -47,7 +46,7 @@ WORLD.NFSW, little-endian:
     ids        x {u32 instance id (WorldAnimInstance +0)}               4 B
                one per instance (v4): GetAnimPosition (Speed.elf
                0x80055E80) finds an entity by these two, which the world's
-               plane and train sounds follow (TASKS.md #509)
+               plane and train sounds follow
 
 A matrix is retail's bMatrix4 minus its last column: four rows of three, the
 X/Y/Z axes then the translation, applied to row vectors (v' = v * M).
@@ -66,6 +65,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "re", "nis"))
 import nisanim  # noqa: E402
 
+# Chunk types: tree entity, instance, end-of-tree marker, EAGL anim bank.
 CH_ENT, CH_INST, CH_MARK, CH_BANK = 0x37080, 0x37090, 0x37110, 0x00E34010
 
 NFSW_NAME = "WORLD.NFSW"
@@ -79,12 +79,14 @@ DUMMY_STEP = 100.0
 
 
 def bstring_hash(s, h=0xFFFFFFFF):
+    """Retail's bStringHash. Pass a hash as `h` to append to its string."""
     for c in s.encode("latin1"):
         h = (h * 33 + c) & 0xFFFFFFFF
     return h
 
 
 def _chunks(d):
+    """(offset, type, size) of each top-level chunk."""
     off = 0
     while off + 8 <= len(d):
         t, n = struct.unpack_from("<II", d, off)
@@ -93,7 +95,8 @@ def _chunks(d):
 
 
 def _rec(off):
-    # Each payload starts at (chunk + 0x17) & ~0xF (Speed.elf 0x80049040).
+    # A record starts at the 16-byte boundary after its chunk's header, as
+    # Speed.elf 0x80049040 finds it.
     return (off + 0x17) & ~0xF
 
 
@@ -110,14 +113,18 @@ def _qmat(q):
 
 
 def sqt_matrix(s, q, t):
+    """Four rows of three: the scaled rotation axes, then the translation."""
     r = _qmat(q)
     return [[r[i][j] * s[i] for j in range(3)] for i in range(3)] + [list(t)]
 
 
+# One bone's still pose: scale (4 floats), quaternion x y z w, translation (4).
 IDENT = [1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0]
 
 
 class WorldAnims(object):
+    """Reads a track's .BUN: anim banks, animation trees and their instances,
+    sorted into moving ones and shop doors, then writes WORLD.NFSW."""
     def __init__(self, bun_path):
         d = open(bun_path, "rb").read()
         self.banks = {}
@@ -170,6 +177,7 @@ class WorldAnims(object):
         zone_trees = set(i["tree"] for i in self.instances if i["zone_a"] or i["zone_b"])
         self.door_models = set(e["model"] for th in zone_trees
                                for e in self.trees.get(th, ()) if e["drawn"])
+        # Drawn from the start: everything placed that no zone triggers.
         self.moving = [i for i in self.instances
                        if not (i["zone_a"] or i["zone_b"]) and i["tree"] in self.trees]
         for i in self.moving:
@@ -180,9 +188,9 @@ class WorldAnims(object):
                 raise ValueError("world anim instance of tree %08x uses an "
                                  "unported feature (flags 0x%x)" % (i["tree"], i["flags"]))
         self.moving_trees = sorted(set(i["tree"] for i in self.moving))
-        # The doors (#408): CWorldAnimEntityTree +1c / +20 is the trigger
-        # zone's hash, which BroadcastEventToWorldAnims (0x8004a104) matches
-        # against the shop's TrackPathZone +0x30.
+        # The doors: CWorldAnimEntityTree +1c / +20 is the trigger zone's
+        # hash, which BroadcastEventToWorldAnims (0x8004a104) matches against
+        # the shop's TrackPathZone +0x30.
         self.doors = [i for i in self.instances
                       if (i["zone_a"] or i["zone_b"]) and i["tree"] in self.trees]
         for i in self.doors:
@@ -190,12 +198,14 @@ class WorldAnims(object):
                 raise ValueError("door instance of tree %08x uses an unported feature "
                                  "(flags 0x%x)" % (i["tree"], i["flags"]))
         self.door_trees = sorted(set(i["tree"] for i in self.doors) - set(self.moving_trees))
+        # The distinct models of all of them, in tree order.
         models = []
         for th in self.moving_trees + self.door_trees:
             for e in self.trees[th]:
                 if e["drawn"] and e["model"] not in models:
                     models.append(e["model"])
         self.models = models
+        # Model-space boxes, filled in by set_bounds().
         self.bounds = [((0.0, 0.0, 0.0), (0.0, 0.0, 0.0))] * len(models)
 
     def set_bounds(self, k, lo, hi):
@@ -204,6 +214,7 @@ class WorldAnims(object):
         self.bounds[k] = (tuple(lo), tuple(hi))
 
     def dummy_pos(self, k):
+        """Where model k is baked in WANIM.nfsc."""
         return (DUMMY_STEP * (k + 1), 0.0, 0.0)
 
     def _bake(self, e):
@@ -284,6 +295,7 @@ class WorldAnims(object):
         return match, total
 
     def write(self, out_dir):
+        """Writes WORLD.NFSW (layout above) and returns its size."""
         ents, trees, keys, names = [], [], [], []
         tree_index = {}
         for th in self.moving_trees + self.door_trees:

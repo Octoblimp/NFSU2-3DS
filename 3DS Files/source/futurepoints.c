@@ -1,5 +1,5 @@
-// Retail's FuturePoints racing line (TASKS.md #549); futurepoints.h has the
-// overview, tools/re/wip549fp/SPEC.md the decode.
+// Builds the AI racers' line from the TrackRoutes ahead of them. futurepoints.h has the
+// overview, tools/re/wip549fp/SPEC.md the decode of the retail code.
 #include "futurepoints.h"
 
 #include <math.h>
@@ -9,31 +9,32 @@
 #include "aidriver.h"
 #include "trackroute_int.h"
 
-#define FP_MAX       40     // FuturePoints holds 0x28
-#define FP_CORNERS   5      // InterpolatedCornerInfo slots
-#define FP_FILL_MIN  10     // FillUpArray: count > 9
-#define FP_FILL_STEPS 100
-#define FP_DT_MAX    20     // FillUpDriveTarget's 20 points
+#define FP_MAX       40     // points kept, as retail
+#define FP_CORNERS   5      // corners tracked at once
+#define FP_FILL_MIN  10     // fillUp makes at least this many points
+#define FP_FILL_STEPS 100   // and walks at most this many steps
+#define FP_DT_MAX    20     // points in a drive target
 
-#define FP_REDUCE    0.04f  // ReduceFixup per metre
-// PORT: across one of the race's hops (fp_set_race) the line carries on from
-// where it was and eases onto the new route's at this rate, as the AiLine's
-// own ramps do, instead of jumping sideways onto the new route's line.
-#define FP_HOP_RATE  0.15f  // 0.4 jinked the line 22 degrees at each hop (4045B 1,260 m)
-#define FP_SIGN_SKIP 3.0f   // 0x80318530
-#define FP_FAR_ENOUGH 5.0f  // 0x80318558 (10 in drag: PORT, racers only)
-#define FP_INTERP    8.0f   // 0x80318564, 1 / 0.125
-#define FP_CORNER_AGAIN 30.0f // 0x803184FC
-#define FP_APEX      3.536f // 2.5 * sqrt 2
-#define FP_APEX_LANE 1.2f
-#define FP_PAD       3.0f
-#define FP_CORNER_RUN 75.0f // InterpLinesForCorner's -75 / +75
-#define FP_CORNER_SPEED 60.0f
+#define FP_REDUCE    0.04f  // how fast a fixup eases away, metres per metre
+// PORT: after one of the race's hops (fp_set_race) the line carries on from where it
+// was and eases onto the new route's line at this rate, instead of jumping sideways.
+#define FP_HOP_RATE  0.15f  // much higher puts a visible jink in the line at a hop
+#define FP_SIGN_SKIP 3.0f   // least gap (m) to the first point past a sign, 0x80318530
+#define FP_FAR_ENOUGH 5.0f  // least gap (m) between plain points, 0x80318558 (10 in drag)
+#define FP_INTERP    8.0f   // spacing (m) of the points filled in between
+#define FP_CORNER_AGAIN 30.0f // least distance (m) between corner signs, 0x803184FC
+#define FP_APEX      3.536f // apex inset (m): 2.5 * sqrt 2
+#define FP_APEX_LANE 1.2f   // kept clear of a lane's line when cutting the apex
+#define FP_PAD       3.0f   // spacing (m) of the points laid round an apex
+#define FP_CORNER_RUN 75.0f // how far (m) either side of a corner the line is reshaped
+#define FP_CORNER_SPEED 60.0f // the most a corner is ever planned at, m/s
 #define FP_NO_CORNER (-99999.0f)
-// KeepFuturePointsBehindMe keeps 20 (10 in race types 0 / 7) behind the car.
-// PORT: 4 -- the port fills to the 40 from the car on, not from 20 back.
+// Points kept behind the car. PORT: retail keeps 20 (10 in some race types), but with
+// 4 more of the 40 are ahead of the car, where they are useful.
 #define FP_KEEP_BEHIND 4
 
+// One FuturePoint. fixup is metres right of the route's own line; minL / maxL are the
+// road's edges as metres right of the line with the fixup; speed is m/s, -1 not set.
 typedef struct {
 	float fixup, minL, maxL, speed;
 	float D, p54;          // +0x50, +0x54: along from point 0, and along its route point
@@ -43,15 +44,18 @@ typedef struct {
 	bool fwd, interp;
 } FP;
 
+// A corner being cut: five points across it, and which FuturePoints each of the four
+// stretches between them covers.
 typedef struct {
 	float pos[5][2];       // far before, near before, apex, near after, far after
 	float D[5];
 	float cornerD;
 	int idx;               // the FP before the corner's own
 	int segS[4], segE[4];
-	bool inside;           // InterpolatedCornerInfo's flag: the apex on the min side
+	bool inside;           // the apex is on the min (left) side
 } FPCorner;
 
+// One point of the drive target.
 typedef struct {
 	float x, y, D, L;
 } FPTarget;
@@ -60,18 +64,18 @@ struct FuturePoints {
 	const TrackRouteSet* s;
 	FPForkFn fork;
 	void* forkCtx;
-	FP fp[FP_MAX];
+	FP fp[FP_MAX];         // the walk, nearest first
 	int n;
 	FPCorner c[FP_CORNERS];
 	int nc;
-	float lastCornerD;
+	float lastCornerD;     // D of the last corner sign taken, or FP_NO_CORNER
 	u8* decided;           // per Signpost: 0 not yet, 1 no, 2 yes
 	bool seeded;
 	int seedRoute, seedPoint;
 	bool seedFwd;
-	FPTarget dt[FP_DT_MAX];
+	FPTarget dt[FP_DT_MAX];   // the drive target, kept between frames
 	int ndt;
-	const TrackRouteHop* hops;
+	const TrackRouteHop* hops;   // the race's changes of route (fp_set_race)
 	int nHops;
 	bool hopLoop;
 	int hopCur;            // the walk's head: the next hop it is to make
@@ -83,7 +87,7 @@ struct FuturePoints {
 };
 
 // ---------------------------------------------------------------------------
-// The route point under a FuturePoint, and its frame.
+// Helpers: the route point under a FuturePoint, and positions in its frame.
 
 static const TRPoint* rpAt(const FuturePoints* f, int route, int point) {
 	return &f->s->pts[f->s->routes[route].first + point];
@@ -92,8 +96,8 @@ static const TRPoint* rpOf(const FuturePoints* f, const FP* p) {
 	return rpAt(f, p->route, p->point);
 }
 
-// Forwards: the route point's own direction. Backwards: the one before it,
-// turned round (FuturePointBackwards; -own at the route's first point).
+// The way the walk drives at a route point: its own direction going forwards, or the
+// previous point's reversed going backwards.
 static void dirAt(const FuturePoints* f, int route, int point, bool fwd, float d[2]) {
 	const TRPoint* q = rpAt(f, route, point);
 	if (fwd) {
@@ -109,6 +113,8 @@ static void dirOf(const FuturePoints* f, const FP* p, float d[2]) {
 	dirAt(f, p->route, p->point, p->fwd, d);
 }
 
+// The route's own racing line, metres right of the route point's centre, and the same
+// with the fixup added.
 static float lineOff(const FuturePoints* f, const FP* p) {
 	const TRPoint* q = rpOf(f, p);
 	return p->fwd ? q->off[0] : q->off[1];
@@ -124,8 +130,7 @@ static float halfLeft(const FuturePoints* f, const FP* p) {
 	return p->fwd ? q->halfL : q->halfR;
 }
 
-// The road's height at D: the route point's, on up its slope (forwards), or
-// down the one before's (backwards).
+// The road's height at D, following the slope from the route point.
 static float fpZ(const FuturePoints* f, const FP* p, float D) {
 	const TRPoint* q = rpOf(f, p);
 	const float a = D - p->D + p->p54;
@@ -134,7 +139,7 @@ static float fpZ(const FuturePoints* f, const FP* p, float D) {
 	return q->z - a * b->slope;
 }
 
-// GetPosition: along D - fp.D + p54 from the route point, L right of the line.
+// The world position at D along the walk and L right of the line (GetPosition).
 static void fpPos(const FuturePoints* f, const FP* p, float D, float L, float out[2]) {
 	const TRPoint* q = rpOf(f, p);
 	float d[2];
@@ -143,6 +148,7 @@ static void fpPos(const FuturePoints* f, const FP* p, float D, float L, float ou
 	out[0] = q->x + a * d[0] + l * d[1];
 	out[1] = q->y + a * d[1] - l * d[0];
 }
+// The reverse: a world position's D along the walk, and its L right of the line.
 static float fpGetD(const FuturePoints* f, const FP* p, const float pos[2]) {
 	const TRPoint* q = rpOf(f, p);
 	float d[2];
@@ -155,12 +161,11 @@ static float fpGetL(const FuturePoints* f, const FP* p, const float pos[2]) {
 	dirOf(f, p, d);
 	return (pos[0] - q->x) * d[1] - (pos[1] - q->y) * d[0] - lineL(f, p);
 }
-// A route point's own position along an FP's frame, L 0 off its line
-// (the line's own point at the FP's D).
+// The world position of the racing line at the point itself.
 static void fpLinePos(const FuturePoints* f, const FP* p, float out[2]) {
 	fpPos(f, p, p->D, 0.0f, out);
 }
-// FuturePoint::GetLength: to the next FP, or the rest of the route point.
+// Metres to the next point, or to the end of the route point's own segment.
 static float fpLength(const FuturePoints* f, int i) {
 	const FP* p = &f->fp[i];
 	if (i + 1 < f->n) return f->fp[i + 1].D - p->D;
@@ -170,12 +175,13 @@ static float fpLength(const FuturePoints* f, int i) {
 	return len - p->p54;
 }
 
+// Works out how far the road runs either side of the line.
 static void minMax(const FuturePoints* f, FP* p) {
 	const float l = lineL(f, p);
 	p->maxL = halfRight(f, p) - l;
 	p->minL = -halfLeft(f, p) - l;
 }
-// ClampFixups (0x803187EC: 1 m inside either edge).
+// Keeps the line at least 1 m inside either edge of the road.
 static void clampFixup(const FuturePoints* f, FP* p) {
 	const float o = lineOff(f, p);
 	const float lo = -halfLeft(f, p) - o + 1.0f, hi = halfRight(f, p) - o - 1.0f;
@@ -184,6 +190,7 @@ static void clampFixup(const FuturePoints* f, FP* p) {
 	else if (p->fixup > hi) p->fixup = hi;
 }
 
+// A blank point on a route, with no speed or sign yet.
 static void fpInit(FP* p, int route, int point, bool fwd) {
 	memset(p, 0, sizeof(*p));
 	p->route = route;
@@ -285,12 +292,14 @@ bool fp_seed(FuturePoints* f, const float pos[3], const float heading[2], int pr
 // ---------------------------------------------------------------------------
 // The walk.
 
-// SignPostDecision (DecideSignpostAsRacer 0x8000A914), kept per sign.
+// Whether the racer takes this sign; decided once and remembered per sign
+// (retail DecideSignpostAsRacer, 0x8000A914).
 static bool signDecision(FuturePoints* f, int si) {
 	if (f->decided && f->decided[si]) return f->decided[si] == 2;
 	const TRSign* g = &f->s->signs[si];
 	const u32 type = g->fpType;
 	bool take = false;
+	// Type 3 is never taken, 2 always, and 4 is a fork, put to the callback.
 	if (type == 3u) take = false;
 	else if (type == 2u) take = true;
 	else {
@@ -306,17 +315,17 @@ static bool signDecision(FuturePoints* f, int si) {
 	return take;
 }
 
-#define FP_HOP (-2)
+#define FP_HOP (-2)   // advance()'s `sign` when it made one of the race's hops
 
-// The race's hops are made in order (PORT): the walk's next, or the one after
-// it where that one's point was not walked over. -1 past the last.
+// PORT: the race's hops are made in order. Index of the walk's next hop (k 0), or the
+// one after it (k 1) in case the next one's point was skipped over. -1 past the last.
 static int hopIndex(const FuturePoints* f, int k) {
 	const int h = f->hopCur + k;
 	if (h < f->nHops) return h;
 	return f->hopLoop && f->nHops > 0 ? h % f->nHops : -1;
 }
 
-// Whether the race's next hop leaves `route` (driven `fwd`) for `to`: its index, or -1.
+// The index of an upcoming hop that leaves `route` (driven `fwd`) for `to`, or -1.
 static int hopTo(const FuturePoints* f, int route, bool fwd, int to) {
 	for (int k = 0; k < 2; k++) {
 		const int h = hopIndex(f, k);
@@ -325,10 +334,11 @@ static int hopTo(const FuturePoints* f, int route, bool fwd, int to) {
 			return h;
 	}
 	return -1;
-}   // advance's sign for one of the race's hops
+}
 
-// AdvancePoint: across a sign the racer takes, else one point on. 0 when the
-// walk ends; *sign the sign taken (-1 for none, FP_HOP for a race hop).
+// Moves the walk on one point, or across a sign or race hop that starts here. False
+// when the walk ends. *sign is the sign taken, -1 for none, FP_HOP for a race hop
+// (retail AdvancePoint).
 static bool advance(FuturePoints* f, int* route, int* point, bool* fwd, int* sign) {
 	const TrackRouteSet* s = f->s;
 	const TRPoint* q = rpAt(f, *route, *point);
@@ -337,7 +347,7 @@ static bool advance(FuturePoints* f, int* route, int* point, bool* fwd, int* sig
 		const int si = q->sign[k];
 		if (si == 0xFFFF || si >= s->nSigns) continue;
 		const TRSign* g = &s->signs[si];
-		// InitTrackRoutes' race pass sorted it past the end (racepass.c).
+		// Dropped by the race's own pass over the signs (racepass.c).
 		if (g->fpGone) continue;
 		const u32 type = g->fpType;
 		const bool side = (g->bits >> 18) & 1u;
@@ -355,10 +365,9 @@ static bool advance(FuturePoints* f, int* route, int* point, bool* fwd, int* sig
 		if (!take) continue;
 		const int nr = trackroute_route_by_num(s, g->newRn);
 		if (nr < 0 || g->newPt < 0 || g->newPt >= s->routes[nr].count) continue;
-		// PORT: on the race's routes, the race's own changes are its hops; a
-		// sign is taken there only as one of its forks (fp_set_race), or onto
-		// the route a hop from this one takes, so a corner sign the race
-		// turns at keeps its corner (InterpolateFuturePointsForCorner).
+		// PORT: on the race's routes, take a sign only if it is one of the race's
+		// forks, or leads where the race's next hop goes. The hop is then made by
+		// the sign, so a corner sign still gets its corner.
 		const int viaHop = f->onRace && f->onRace[*route] ? hopTo(f, *route, *fwd, nr) : -1;
 		if (f->onRace && f->onRace[*route] && type != 4u && viaHop < 0) continue;
 		if (viaHop >= 0) f->hopCur = viaHop + 1;
@@ -384,7 +393,7 @@ static bool advance(FuturePoints* f, int* route, int* point, bool* fwd, int* sig
 		*sign = FP_HOP;
 		return true;
 	}
-	// IncrementPointForwards / Backwards.
+	// Otherwise one point along the route.
 	if (*fwd) {
 		if (*point + 1 >= s->routes[*route].count) return false;
 		(*point)++;
@@ -395,11 +404,12 @@ static bool advance(FuturePoints* f, int* route, int* point, bool* fwd, int* sig
 	return true;
 }
 
+// Appends a point, if there is room.
 static void addPoint(FuturePoints* f, const FP* p) {
 	if (f->n < FP_MAX) f->fp[f->n++] = *p;
 }
 
-// AddInterpolatedPoints: copies of the last every 8 m up to the new one.
+// Fills the gap up to the new point with copies of the last, every 8 m.
 static void addInterpolated(FuturePoints* f, const FP* nw) {
 	if (f->n < 1) return;
 	const FP last = f->fp[f->n - 1];
@@ -416,7 +426,8 @@ static void addInterpolated(FuturePoints* f, const FP* nw) {
 	}
 }
 
-// FarEnoughFromPrevPoint.
+// Whether a new point is far enough past the last to be worth keeping. Points that
+// have a sign or change route always are.
 static bool farEnough(const FuturePoints* f, const FP* last, const FP* nw) {
 	const TRPoint* q = rpOf(f, nw);
 	if (q->sign[0] != 0xFFFF || q->tInt != 0x3F || nw->route == last->route) return true;
@@ -425,7 +436,7 @@ static bool farEnough(const FuturePoints* f, const FP* last, const FP* nw) {
 	return fpGetD(f, last, p) - last->D > FP_FAR_ENOUGH;
 }
 
-// The lane-0 road edges at an FP's own D (min side, max side).
+// The world positions of the road's edges at a point (min side, max side).
 static void edges(const FuturePoints* f, const FP* p, float mn[2], float mx[2]) {
 	const TRPoint* q = rpOf(f, p);
 	float d[2];
@@ -437,7 +448,9 @@ static void edges(const FuturePoints* f, const FP* p, float mn[2], float mx[2]) 
 	mx[1] = q->y + a * d[1] - l1 * d[0];
 }
 
-// InterpolateFuturePointsForCorner.
+// Turns a corner sign into points: finds the apex between the old road's edges and
+// the new road's, lays points up to it, and puts the new route's point just past it
+// (retail InterpolateFuturePointsForCorner).
 static void cornerPoints(FuturePoints* f, FP nw) {
 	if (f->n < 1) {
 		addPoint(f, &nw);
@@ -453,7 +466,7 @@ static void cornerPoints(FuturePoints* f, FP nw) {
 	const float d21 = fpGetD(f, &nw, c8), d22 = fpGetD(f, &nw, c0);
 	const float e8 = fpGetD(f, last, b8), e0 = fpGetD(f, last, b0);
 	const float d24 = e8 < e0 ? e8 : e0;
-	// The cut: no more than 2.5 m each way, less where a lane runs nearer the edge.
+	// How far in to cut: up to 2.5 m each way, less where a lane runs near the edge.
 	float inset = FP_APEX;
 	{
 		const TRPoint* q = rpOf(f, last);
@@ -486,8 +499,8 @@ static void cornerPoints(FuturePoints* f, FP nw) {
 	const bool inside = d22 >= d21;
 	float apex[2];
 	fpPos(f, lp, d24 + FP_APEX, inside ? lp->maxL - FP_APEX : lp->minL + FP_APEX, apex);
-	// The corner's own point sits 3 m past the apex, on whichever route point
-	// of the new route that is.
+	// The new route's point sits 3 m past the apex; walk on if that is past the
+	// end of its segment.
 	float d[2];
 	{
 		const TRPoint* q = rpOf(f, &nw);
@@ -528,14 +541,15 @@ static void cornerPoints(FuturePoints* f, FP nw) {
 	}
 }
 
-// ReduceFixup: the fixup eases back onto the route's line, 4 cm a metre.
+// Eases a fixup toward zero over `gap` metres (retail ReduceFixup).
 static float reduceFixup(float fx, float gap) {
 	const float k = gap * FP_REDUCE;
 	if (fx > 0.0f) return fx > k ? fx - k : 0.0f;
 	return -fx > k ? fx + k : 0.0f;
 }
 
-// FillUpArray.
+// Extends the walk until it reaches `maxD` with enough points, or runs out of road or
+// room (retail FillUpArray).
 static void fillUp(FuturePoints* f, float maxD) {
 	if (f->n < 1) return;
 	const FP* last = &f->fp[f->n - 1];
@@ -544,7 +558,7 @@ static void fillUp(FuturePoints* f, float maxD) {
 	float fixup = last->fixup;
 	float D = last->D, cornerResetD = 0.0f;
 	f->hopCur = last->hop;
-	// Easing off a hop's carried fixup (FP_HOP_RATE) until it is gone.
+	// True while the line is still easing off a race hop's carried fixup.
 	bool hopEase = last->fixup != 0.0f && f->hopEase;
 	for (int step = 0; step < FP_FILL_STEPS; step++) {
 		if ((D > maxD && f->n >= FP_FILL_MIN && D >= cornerResetD) || f->n >= FP_MAX) return;
@@ -567,6 +581,8 @@ static void fillUp(FuturePoints* f, float maxD) {
 			} else if (rt->lineHas[l][0] || rt->lineHas[l][1])
 				fixup = reduceFixup(fixup, gap);
 		} else if (sign == FP_HOP || !((f->s->signs[sign].bits >> 26) & 1u)) {
+			// A plain sign or a race hop: skip points of the new route that are not
+			// yet clearly ahead of the old one.
 			const TRPoint* oq = rpAt(f, oRoute, oPoint);
 			float od[2];
 			dirAt(f, oRoute, oPoint, oFwd, od);
@@ -594,11 +610,11 @@ static void fillUp(FuturePoints* f, float maxD) {
 		fpInit(&nw, route, point, fwd);
 		nw.hop = f->hopCur;
 		nw.sign = sign >= 0 ? sign : -1;
-		// Between signs the gap is from the last FP kept (FarEnough may drop one).
+		// Between signs the gap is from the last point kept, as some are dropped.
 		nw.D = (sign < 0 ? last->D : D) + gap;
 		nw.fixup = fixup;
 		if (sign == FP_HOP) {
-			// Where the line was, across the new route.
+			// Start from where the line was, seen from the new route.
 			float lp[2];
 			fpLinePos(f, last, lp);
 			nw.fixup = 0.0f;
@@ -624,17 +640,18 @@ static void fillUp(FuturePoints* f, float maxD) {
 			fwd = last->fwd;
 			fixup = last->fixup;
 			D = cornerResetD = last->D + gap;
-			// PORT: the walk carries on from the corner's own point, whose
-			// along is past its route point's start; D tracks the point.
+			// PORT: carry on from the corner's own point, which is already past its
+			// route point's start.
 			D = last->D;
 		}
 	}
 }
 
 // ---------------------------------------------------------------------------
-// Keeping the array.
+// Keeping the array as the car moves.
 
-// ShiftLeft: drops the first k points and counts D from the new first.
+// Drops the first k points and re-counts every D from the new first one. Decisions on
+// dropped signs are forgotten, so they are made afresh next lap.
 static void shiftLeft(FuturePoints* f, int k) {
 	if (k <= 0) return;
 	if (k > f->n) k = f->n;
@@ -668,20 +685,22 @@ static void shiftLeft(FuturePoints* f, int k) {
 	for (int i = 0; i < f->ndt; i++) f->dt[i].D -= d0;
 }
 
-// RemoveInterpolatedPointsFromFront: the tail past the last plain point goes
-// (a corner's own point and its padding are rebuilt).
+// Drops the points at the end that are part-way along a route point (fill-ins, and a
+// corner's own), since the walk rebuilds them from the last plain one.
 static void removeTail(FuturePoints* f) {
 	const int n0 = f->n;
 	while (f->n > 1 && fabsf(f->fp[f->n - 1].p54) > 0.001f) f->n--;
 	while (f->nc > 0 && f->c[f->nc - 1].idx + 1 >= f->n) f->nc--;
-	// PORT: the corner sign that built the tail is walked again from the
-	// point before it; the D it set must not hold that sign off for 30 m.
+	// PORT: the corner sign that built the tail will be walked again, so it must not
+	// be held off by its own FP_CORNER_AGAIN distance.
 	if (f->n < n0 && f->n > 0 && f->lastCornerD >= f->fp[f->n - 1].D - 0.001f)
 		f->lastCornerD = FP_NO_CORNER;
 }
 
-// GetClosestPoint: by distance off the FP's line point, plus ten times the
-// height difference. flags 1: on to the first point `thresh` ahead of pos.
+// Index of the point nearest `pos`, counting height differences ten times over so a
+// road above or below does not win. -1 for none. Flag 1 then moves on to the first
+// point at least `thresh` m ahead of pos; flag 2 moves back to one at most `thresh`
+// ahead (retail GetClosestPoint).
 static int closest(const FuturePoints* f, const float pos[3], int flags, float thresh, int start) {
 	if (f->n < 1) return -1;
 	if (start < 0) start = 0;
@@ -715,6 +734,7 @@ static int closest(const FuturePoints* f, const float pos[3], int flags, float t
 // ---------------------------------------------------------------------------
 // Speeds.
 
+// The car's acceleration at speed v (m/s), from its table.
 static float accelOf(const FPCar* car, float v) {
 	if (!car || !(car->accelTop > 0.0f)) return 4.0f;   // aidriver.c's AISPEED_ACCEL_NONE
 	float x = v / car->accelTop * (float)(CARSIM_ACCEL_N - 1);
@@ -726,8 +746,8 @@ static float accelOf(const FPCar* car, float v) {
 }
 static float sqrtPos(float v2) { return v2 > 5e-11f ? sqrtf(v2) : 0.0f; }
 
-// ScrubSpeeds: no point faster than braking from the one after it (back) or
-// accelerating from the one before it (forwards) allows.
+// Limits speeds from point i on: forwards, to what the car can accelerate to from the
+// one before; backwards, to what it can brake to for the one after (ScrubSpeeds).
 static void scrub(FuturePoints* f, int i, bool fwd) {
 	const FPCar* car = f->car;
 	if (!car || f->n < 1) return;
@@ -754,7 +774,7 @@ static void scrub(FuturePoints* f, int i, bool fwd) {
 	}
 }
 
-// FillInDrivingLineSpeeds: the route point's own line speed for the new ones.
+// Gives new points their route point's own speed, then limits them.
 static void fillSpeeds(FuturePoints* f) {
 	int first = -1;
 	for (int i = 0; i < f->n; i++) {
@@ -770,6 +790,7 @@ static void fillSpeeds(FuturePoints* f) {
 // ---------------------------------------------------------------------------
 // Splines.
 
+// A point on a cubic Hermite curve, at t 0..1 from p0 to p1 with tangents m0 and m1.
 static void hermite(const float p0[2], const float m0[2], const float p1[2], const float m1[2],
 		float t, float out[2]) {
 	const float t2 = t * t, t3 = t2 * t;
@@ -777,6 +798,7 @@ static void hermite(const float p0[2], const float m0[2], const float p1[2], con
 	const float h01 = -2.0f * t3 + 3.0f * t2, h11 = t3 - t2;
 	for (int k = 0; k < 2; k++) out[k] = h00 * p0[k] + h10 * m0[k] + h01 * p1[k] + h11 * m1[k];
 }
+// Scales a vector to length `len`.
 static void setLen(float v[2], float len) {
 	const float l = sqrtf(v[0] * v[0] + v[1] * v[1]);
 	if (l < 1e-6f) {
@@ -786,14 +808,15 @@ static void setLen(float v[2], float len) {
 	v[0] *= len / l;
 	v[1] *= len / l;
 }
-// The FP's driving direction (forwards: its own; the route's first FP
-// backwards: GetBackwardDirection turned round).
+// The driving direction at a point.
 static void fpDir(const FuturePoints* f, const FP* p, float d[2]) { dirOf(f, p, d); }
 
-// InterpolateDrivingLinesBetweenFuturePointsUsingSplines.
+// Curves the line through the filled-in points between real ones, from `from` on
+// (retail InterpolateDrivingLinesBetweenFuturePointsUsingSplines).
 static void splineBetween(FuturePoints* f, int from) {
 	if (f->n < 2) return;
 	int a = from < 0 ? 0 : (from >= f->n ? f->n - 1 : from);
+	// Start two real points back, so the curve joins up with the old points.
 	for (int back = 0; back < 2 && a > 0;) {
 		a--;
 		if (!f->fp[a].interp) back++;
@@ -843,7 +866,9 @@ static int clampIdx(const FuturePoints* f, int i) {
 	return i < 0 ? 0 : (i >= f->n ? f->n - 1 : i);
 }
 
-// InterpLinesForCorner: the points 37.5 m and 75 m before (p < 0) or after it.
+// Sets a corner's two entry points (p < 0) or exit points (p > 0): half of |p| metres
+// from it, out toward the outside of the bend, and |p| metres from it, back on the
+// route's own line (retail InterpLinesForCorner).
 static void cornerLines(FuturePoints* f, FPCorner* c, float p) {
 	const bool before = p <= 0.0f;
 	const int i8 = c->idx + (before ? 0 : 1);
@@ -896,7 +921,8 @@ static void cornerLines(FuturePoints* f, FPCorner* c, float p) {
 	fpPos(f, ff, farD, -ff->fixup, c->pos[pf]);
 }
 
-// InterpolateSplineDrivingLinesForCorner: far -> near -> apex -> near -> far.
+// Curves the line through the corner's five points: far, near, apex, near, far
+// (retail InterpolateSplineDrivingLinesForCorner).
 static void cornerSplines(FuturePoints* f, const FPCorner* c) {
 	for (int j = 0; j < 4; j++) {
 		const int s = c->segS[j], e = c->segE[j];
@@ -933,7 +959,8 @@ static void cornerSplines(FuturePoints* f, const FPCorner* c) {
 	}
 }
 
-// FinishInterpolatingCorners: each corner's lines, then its speed.
+// Shapes the line through each corner, then sets its speed from the curvature and
+// limits the points either side (retail FinishInterpolatingCorners).
 static void finishCorners(FuturePoints* f) {
 	const FPCar* car = f->car;
 	for (int ci = 0; ci < f->nc; ci++) {
@@ -967,6 +994,7 @@ static void finishCorners(FuturePoints* f) {
 // ---------------------------------------------------------------------------
 // Update.
 
+// Restarts the walk from the seed point.
 static void buildArray(FuturePoints* f) {
 	if (!f->seeded) return;
 	FP p;
@@ -1022,13 +1050,14 @@ float fp_lateral(const FuturePoints* f, const float pos[2]) {
 	return c < 0 ? 0.0f : fpGetL(f, &f->fp[c], pos);
 }
 
-// The last FP at or before D.
+// The last point at or before D.
 static int fpAtD(const FuturePoints* f, float D) {
 	int i = 0;
 	while (i + 1 < f->n && f->fp[i + 1].D <= D) i++;
 	return i;
 }
 
+// The D of a world position.
 static float carD(const FuturePoints* f, const float pos[2]) {
 	const float p3[3] = { pos[0], pos[1], f->carZ };
 	const int c = closest(f, p3, 0, 0.0f, 0);
@@ -1042,8 +1071,7 @@ bool fp_point_ahead(const FuturePoints* f, const float pos[2], float ahead, floa
 	return true;
 }
 
-// InterpolateDrivingLineSpeed: between this route point's FP and the next
-// route point's.
+// Interpolates between this route point's start and the next route point's.
 float fp_speed_ahead(const FuturePoints* f, const float pos[2], float ahead) {
 	if (!f || f->n < 2) return -1.0f;
 	const float D = carD(f, pos) + ahead;
@@ -1068,7 +1096,7 @@ void fp_drive_target_clear(FuturePoints* f) {
 	if (f) f->ndt = 0;
 }
 
-// ChangeCurrentL: toward the target, at most `step`.
+// Moves L toward the target by at most `step` (retail ChangeCurrentL).
 static float changeL(float L, float target, float step) {
 	if (L < target) return L + step < target ? L + step : target;
 	return L - step > target ? L - step : target;
@@ -1078,7 +1106,8 @@ int fp_drive_target(FuturePoints* f, const float pos[3], float speed, float targ
 		float rate, float margin, float out[][2], int max) {
 	if (!f || f->n < 2 || max < 1) return 0;
 	const float cd = carD(f, pos);
-	// Keep last frame's points still ahead, out to half a second's run (30 m).
+	// Keep last frame's points that are still ahead, out to half a second's travel
+	// (at least 30 m).
 	float keep = 0.5f * speed;
 	if (keep < 30.0f) keep = 30.0f;
 	int k0 = 0;
@@ -1089,6 +1118,7 @@ int fp_drive_target(FuturePoints* f, const float pos[3], float speed, float targ
 		f->dt[m++] = f->dt[i];
 	}
 	f->ndt = m;
+	// Carry on from the last point kept, or start from the car.
 	int start;
 	float L;
 	if (f->ndt > 0) {
@@ -1105,6 +1135,7 @@ int fp_drive_target(FuturePoints* f, const float pos[3], float speed, float targ
 		while (start < f->n && f->fp[start].D <= cd) start++;
 		L = c < 0 ? 0.0f : fpGetL(f, &f->fp[c], pos);
 	}
+	// Add points, moving across toward targetL but never past the road's margins.
 	const float dir = targetL > L ? 1.0f : -1.0f;
 	for (int i = start; i < f->n && f->ndt < FP_DT_MAX; i++) {
 		FP* p = &f->fp[i];

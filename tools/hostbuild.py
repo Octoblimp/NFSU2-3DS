@@ -1,17 +1,15 @@
 #!/usr/bin/env python3
 r"""Build a `3DS Files/source` module for the host, so it can be tested.
 
-The modules under `3DS Files/source` that only parse data -- bchunk, texpack,
-bfont, langtab -- are deliberately free of <3ds.h>, so the same code that will
-run on the handheld can be compiled here and checked against the Python tools
-that cracked the formats. This is the compile half of that; the harnesses live
-in tools/src/ and the checkers next to this file.
+Some modules under `3DS Files/source` are free of <3ds.h>, so the same code
+that runs on the handheld can be compiled here and tested. This is the compile
+half of that; the harnesses live in tools/src/ and the *_check.py scripts that
+run them next to this file.
 
-On this machine the only host compiler is the one inside devkitPro's msys2,
-and it finds its own /usr/include only when it runs in that environment --
-invoked from Git Bash it cannot even locate stdio.h. So: try `cc` directly,
-then retry through the msys2 login shell, which is what tools/build_cia.ps1
-does for `make` and for the same underlying reason.
+The host compiler may only be the one inside devkitPro's msys2, and that finds
+its own /usr/include only when it runs in that environment -- invoked from Git
+Bash it cannot even locate stdio.h. So: try `cc` directly, then retry through
+the msys2 login shell, as tools/build_cia.ps1 does for `make`.
 
 Every source is compiled on its own into an object cached by its content --
 see "the object cache" below -- so a mutation pass rebuilds the one file it
@@ -30,13 +28,13 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 SRC = ROOT / "3DS Files" / "source"
+# Backslash and newline, spelled so that no escape sequence is needed below
 BS = chr(92)
 NL = chr(10)
 
 MSYS_BASH = Path("C:/devkitPro/msys2/usr/bin/bash.exe")
-# -ffp-contract=off so the host cannot fuse a multiply and an add into
-# one rounding step. The PS2 does not fuse, and a checker that let the
-# host do it would report a diff that only exists on this machine.
+# -ffp-contract=off so the host cannot fuse a multiply and an add into one
+# rounding step, which would show up as a difference that only exists here.
 FLAGS = ["-O2", "-std=c11", "-Wall", "-Wextra", "-ffp-contract=off"]
 
 
@@ -49,22 +47,20 @@ def msys(path):
 
 
 def quote(path):
+    """A path as a single-quoted msys2 shell word."""
     return "'" + msys(path).replace("'", "'" + BS + "''") + "'"
 
 
 # ------------------------------------------------------------------ mutants
 #
 # Every *_check.py --mutate writes a mutant into a ported source and puts the
-# original back in a `finally`. A process that is killed -- TaskStop, a closed
-# terminal -- never reaches the `finally`, and the source keeps the mutant.
-# That happened once: drivetarget.c kept `sr-count-signed` through a whole
-# session. The mutant was an equivalent one, so every plain run stayed clean,
-# and only the next --mutate run's PATTERN NOT FOUND gave it away.
+# original back in a `finally`. A process that is killed -- a closed terminal,
+# say -- never reaches the `finally`, and the source would keep the mutant.
 #
 # So the first write a process makes to a file parks the file's original
-# beside it as `<name>.<pid>.mutate-backup` (gitignored), and the write that
-# puts the original back removes it. build(), which every checker calls
-# before it runs anything, restores each backup whose process has gone.
+# beside it as `<name>.<pid>.mutate-backup`, and the write that puts the
+# original back removes it. build(), which every checker calls before it runs
+# anything, restores each backup whose process has gone.
 #
 # Windows returns EINVAL for a write to a file the OneDrive client has open
 # behind us, and a retry gets through -- hence WRITE_TRIES.
@@ -78,9 +74,7 @@ def _write(path, text):
     for attempt in range(WRITE_TRIES):
         try:
             # newline="" both ways, always: the tree mixes CRLF and LF, and a
-            # translating write turns a CRLF original into CR CR LF on
-            # restore. camera_check and trackroute_check did exactly that to
-            # three sources, one extra CR per line per pass.
+            # translating write turns a CRLF original into CR CR LF on restore.
             path.write_text(text, encoding="utf-8", newline="")
             return
         except OSError:
@@ -90,6 +84,7 @@ def _write(path, text):
 
 
 def _alive(pid):
+    """Is the process still running?"""
     if os.name != "nt":
         try:
             os.kill(pid, 0)
@@ -118,6 +113,7 @@ def _alive(pid):
 
 
 def _backup_path(path, pid):
+    """Where process `pid` parks the original of `path`."""
     return path.with_name("%s.%d%s" % (path.name, pid, BACKUP_SUFFIX))
 
 
@@ -126,8 +122,8 @@ def _backups():
     for d in BACKUP_DIRS:
         for b in d.rglob("*" + BACKUP_SUFFIX):
             base, _, pid = b.name[:-len(BACKUP_SUFFIX)].rpartition(".")
-            # bslotpool_mutate/geometry_mutate park `<name>.mutate-backup`,
-            # with no pid, and recover it themselves.
+            # A backup with no pid in its name belongs to a checker that
+            # recovers it by itself.
             if base and pid.isdigit():
                 yield b, b.with_name(base), int(pid)
 
@@ -171,22 +167,19 @@ def write_source(path, text):
 
 # ------------------------------------------------------------ the object cache
 #
-# A mutation pass builds its harness once per mutant, and every mutant
-# changes one file of the twenty-odd the harness links; compiling them all
-# at -O2 each time was most of the pass. So each source is compiled alone,
+# A mutation pass builds its harness once per mutant, and every mutant changes
+# one file of the many the harness links. So each source is compiled alone,
 # with -c, and the object is kept under a key that covers everything the
-# compile reads that can change: the flags, the source's path and bytes,
-# and every header and .inc in `3DS Files/source` and beside each source.
-# System headers are taken as fixed. Changing any one header recompiles
-# everything, which is the safe way round. Nothing is cross-module at -O2
-# without LTO, so the objects link to the same program the single
-# `gcc a.c b.c ...` did.
+# compile reads that can change: the flags, the source's path and bytes, and
+# every header and .inc in `3DS Files/source` and beside each source. System
+# headers are taken as fixed. Changing any one header recompiles everything,
+# which is the safe way round.
 #
-# Sources inside `tmp` -- generated harnesses -- are compiled every time
-# and never kept. The misses compile in parallel. The cache lives in the
-# system temp directory, not the tree, which OneDrive syncs; entries
-# nothing has used for a week are dropped. HOSTBUILD_NO_CACHE=1 builds the
-# old way, in one gcc invocation.
+# Sources inside `tmp` -- generated harnesses -- are compiled every time and
+# never kept. The misses compile in parallel. The cache lives in the system
+# temp directory rather than the tree, which may be a synced folder; entries
+# nothing has used for a week are dropped. HOSTBUILD_NO_CACHE=1 skips it all
+# and builds in one gcc invocation.
 
 CACHE = Path(os.environ.get("HOSTBUILD_CACHE")
              or Path(tempfile.gettempdir()) / "nfsu2-hostbuild")
@@ -195,14 +188,14 @@ CACHE_DAYS = 7
 _pruned = False
 # "direct" or "msys", once a build that compiled something has told them
 # apart. A build whose objects all come from the cache only links, and the
-# link works outside msys2 where a compile cannot find <stddef.h>, so it
-# decides nothing. It once did: a --mutate pass whose first build was all
-# hits went direct, and every mutant after it failed to compile and was
-# counted as caught.
+# link works outside msys2 where a compile cannot find <stddef.h>, so it must
+# not decide: every later mutant would then fail to compile and be counted as
+# caught.
 _mode = None
 
 
 def _headers_digest(dirs):
+    """One hash over every header the compile could include."""
     h = hashlib.sha256()
     for d in sorted(set(Path(x).resolve() for x in dirs)):
         files = d.rglob("*") if d == SRC.resolve() else d.glob("*")
@@ -214,6 +207,7 @@ def _headers_digest(dirs):
 
 
 def _key(src, flags, headers):
+    """The cache key of one source's object."""
     h = hashlib.sha256()
     for part in (chr(1).join(flags), str(src.resolve()), headers):
         h.update(part.encode() + bytes(1))
@@ -230,6 +224,7 @@ def _inside(path, d):
 
 
 def _prune():
+    """Drop stale cache entries, once per process."""
     global _pruned
     if _pruned:
         return
@@ -258,16 +253,15 @@ def _keep(obj, cached):
 
 
 class BuildEnvironmentError(RuntimeError):
-    """The toolchain failed and said nothing about the code: a locked
-    object on OneDrive, a shell that did not start. A mutation pass counts
-    a failed compile as a catch, so this is raised rather than exited --
-    it is not caught there, and the pass stops instead of scoring a broken
-    environment. One pass once reported nineteen mutants in a row as "did
-    not compile" with no diagnostic; rerun, all nineteen were caught on
-    the transcript."""
+    """The toolchain failed and said nothing about the code: a locked object
+    file, a shell that did not start. A mutation pass counts a failed compile
+    as a catch, so this is raised rather than exited: it is not caught there,
+    and the pass stops instead of scoring a broken environment."""
 
 
 def _fail(err, what, quiet=False):
+    """Report a failed build: exit if the compiler named an error, else raise
+    BuildEnvironmentError."""
     if not quiet:
         sys.stderr.write(err)
     if "error" not in err.lower():
@@ -277,6 +271,7 @@ def _fail(err, what, quiet=False):
 
 
 def _compile_direct(cc, flags, todo, exe, objs, inc):
+    """Compile `todo` in parallel with `cc` and link. Returns (ok, output)."""
     env = dict(os.environ)
     env.setdefault("TMPDIR", "/tmp")
     incs = [a for d in inc for a in ("-I", str(d))]
@@ -297,6 +292,7 @@ def _compile_direct(cc, flags, todo, exe, objs, inc):
 
 
 def _compile_msys(tmp, flags, todo, exe, objs, inc):
+    """The same through a generated script in msys2's login shell."""
     fl = " ".join(flags)
     incs = " ".join("-I " + quote(d) for d in inc)
     lines = ["fail=0"]
@@ -320,6 +316,7 @@ def _compile_msys(tmp, flags, todo, exe, objs, inc):
 
 
 def _build_cached(tmp, srcs, exe, flags, quiet=False):
+    """build() by way of the object cache."""
     tmp = Path(tmp)
     CACHE.mkdir(parents=True, exist_ok=True)
     _prune()
@@ -400,6 +397,7 @@ def build(tmp, sources, name="hosttest", flags=None, quiet=False):
     exe = Path(tmp) / (name + (".exe" if os.name == "nt" else ""))
     if not os.environ.get("HOSTBUILD_NO_CACHE"):
         return _build_cached(tmp, srcs, exe, flags, quiet)
+    # No cache: everything in one compiler call.
     direct_err = ""
 
     cc = (os.environ.get("CC") or shutil.which("cc") or shutil.which("gcc")

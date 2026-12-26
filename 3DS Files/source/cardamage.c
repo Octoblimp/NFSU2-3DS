@@ -1,39 +1,36 @@
-// CarDamage, BodyDamage and the breakable items (TASKS.md #324). See
-// cardamage.h. Decompiles: tools/re/wip296dmg/damage.c (Speed.elf) and
-// damage_ps.c (SpeedPS.elf, where the GC image's are bad data).
+// Car damage: how hard each of 32 sectors round the body has been hit, and which
+// breakable items (windows, lights, mirrors...) that has broken. See cardamage.h.
+// Follows retail's CarDamage and BodyDamage; decompiles in tools/re/wip296dmg/damage.c
+// (Speed.elf) and damage_ps.c (SpeedPS.elf, where the GC image's are bad data).
 #include "cardamage.h"
 
 #include <math.h>
 #include <string.h>
 
-// BodyDamage::SetDamage (0x8024B744) keeps each sector as a byte, the amount
-// x 128 (0x8033E3D4) clamped to 0..1; GetVisibleDamageAmount reads it back
-// x 1/128 (0x8033E408).
+// A sector's damage is kept as a byte: the 0..1 amount x 128 (BodyDamage::SetDamage
+// 0x8024B744).
 #define DMG_SCALE    128.0f
-// CarCollisionBody::AddDamage (0x801B0488): the impulse's size x
-// ImpactDamageIntensityScale (0x8046E33C).
+// Damage per unit of impulse (retail ImpactDamageIntensityScale, 0x8046E33C).
 #define DMG_IMPACT   0.013f
-// CarDamage::AddDamage (0x8024C5B0): nothing under 0.05 (0x8033E5A8); the hit
-// sector takes it all, and the four either side of it half as much again
-// each step round (0x8033E5AC).
+// A hit below DMG_MIN does nothing. The hit sector takes it all, and the four on either
+// side take DMG_FALLOFF of the one before, step by step (CarDamage::AddDamage 0x8024C5B0).
 #define DMG_MIN      0.05f
 #define DMG_FALLOFF  0.5f
 #define DMG_SPREAD   5
-// AddDamageToSector (0x8024C748): a hit under 0.2 (0x8033E5C4) that would
-// change what is broken is taken back.
+// A hit weaker than this can't break anything: if it would, the sector is put back
+// (AddDamageToSector 0x8024C748).
 #define DMG_BREAK    0.2f
-// SetDamageToFull (0x8024C988): every sector by 1.0 (0x8033E5C8), as a hit of
-// 9999 (0x8033E5CC).
+// SetDamageToFull (0x8024C988): what every sector gets, and the "hit" it counts as, large
+// enough to break everything.
 #define DMG_FULL     1.0f
 #define DMG_FULL_HIT 9999.0f
-// CarCollisionBody::ApplyImpulse (0x801B0350): a body whose inverse mass
-// (RigidBody +0x154) is over 0.5405405 (0x80331F44) has the impulse scaled
-// by 0.5405405 / it first -- the collision took the car as 1.85 t.
+// 1 / 1.85 t. Impulses on a lighter car are scaled down as if it weighed this much, to
+// match what the collision code did (CarCollisionBody::ApplyImpulse 0x801B0350).
 #define DMG_INV_MASS 0.5405405f
 
-// BreakableCarDamageInfoTable (Speed.elf 0x80372120, SPEED2.EXE 0x8036F8 --
-// the same 15 rows, 0x24 bytes each): +4 the marker, +0xC..+0x14 the
-// amounts at which the item reaches level 1, 2 and 3 (+8 is 0).
+// The breakable items: the marker that places each on the car's model, and the sector
+// damage at which it reaches level 1, 2 and 3 (retail BreakableCarDamageInfoTable,
+// Speed.elf 0x80372120, SPEED2.EXE 0x8036F8, the same 15 rows).
 static const struct {
 	u32 marker;
 	float level[3];
@@ -55,21 +52,23 @@ static const struct {
 	{ 0x68100815u, { 0.70f, 0.85f, 0.95f } },  // Radiator
 };
 
+// The markers of kItem again, in the same order, for the model loader.
 const u32 cardamage_item_marker[CARDAMAGE_ITEMS] = {
 	0xC4EC23C8u, 0x0BEA251Bu, 0xAA35C17Fu, 0xC805F7E0u, 0x9DB90133u,
 	0xD09091C6u, 0x31A66786u, 0xBF700A79u, 0x6EC7E79Fu, 0x3F68F920u,
 	0x3DF28F69u, 0xE898CFAAu, 0x64B0BB1Cu, 0x2F96D0FDu, 0x68100815u,
 };
 
+// Whether this race collects damage at all (cardamage_set_collecting).
 static bool s_collecting = true;
 
 void cardamage_set_collecting(bool on) {
 	s_collecting = on;
 }
 
-// BodyDamage::GetSectorNumber (0x8024B81C): the point's place in the box on
-// an 8 x 8 grid, then which of the box's four sides it is nearest, numbered
-// round the car: 16 - x along one side, 8 - y, y + 16, x + 24.
+// The sector a car-space point belongs to: its cell in the box on an 8 x 8 grid, then the
+// nearest of the four sides, numbered round the car (BodyDamage::GetSectorNumber
+// 0x8024B81C).
 static int sectorOf(const CarDamage* d, const float p[2]) {
 	const float wx = d->hi[0] - d->lo[0], wy = d->hi[1] - d->lo[1];
 	const float fx = wx > 1e-6f ? (p[0] - d->lo[0]) / wx : 0.5f;
@@ -84,13 +83,14 @@ static int sectorOf(const CarDamage* d, const float p[2]) {
 	return 1.0f - fy < fx ? 8 - iy : 16 - ix;
 }
 
-// GetVisibleDamageAmount (0x8024B8F8): 0 while nothing collects.
+// A sector's damage, 0..1; reads 0 while nothing collects (GetVisibleDamageAmount
+// 0x8024B8F8).
 static float visibleAmount(const CarDamage* d, int s) {
 	return s_collecting ? (float)d->sector[s] * (1.0f / DMG_SCALE) : 0.0f;
 }
 
-// RecalculateBreakableDamage (0x8024C6A4): each item with a sector, the
-// highest level its sector's amount has reached.
+// Works out every item's level (2 bits each) from its sector's damage, 0 for an item the
+// car has no marker for (RecalculateBreakableDamage 0x8024C6A4).
 static u32 recalc(const CarDamage* d) {
 	u32 st = 0;
 	for (int i = 0; i < CARDAMAGE_ITEMS; i++) {
@@ -105,25 +105,26 @@ static u32 recalc(const CarDamage* d) {
 	return st;
 }
 
+// Stores a sector's damage, clamped to 0..1.
 static void setSector(CarDamage* d, int s, float v) {
 	if (v > 1.0f) v = 1.0f;
 	if (v < 0.0f) v = 0.0f;
 	d->sector[s] = (u8)(int)(v * DMG_SCALE);
 }
 
-// BreakableCarDamageInfoTable (0x80372120) +0x1C, by item: the CarEffect
-// each one triggers -- the CARFX_BREAK_* effects 15..29 (no 23, the centre
-// brakelight, which no item has) and the radiator's CARFX_DAM_RADIATOR (6).
+// The CarEffect each item sets off when it breaks: CARFX_BREAK_* 15..29 (not 23, the
+// centre brakelight, which is no item) and CARFX_DAM_RADIATOR (6) for the radiator
+// (BreakableCarDamageInfoTable +0x1C).
 static const u8 kItemEffect[CARDAMAGE_ITEMS] = {
 	15, 16, 17, 18, 19, 20, 21, 22, 24, 25, 26, 27, 28, 29, 6,
 };
 const float cardamage_break_intensity[4] = { 0.0f, 0.1f, 0.4f, 1.0f };
 
-// CarDamage::ApplyDamage (0x8024C850), while the damage shows: the items
-// moved to their new levels, each one moved to a level above 0 marked for
-// its TriggerEffect (cardamage_take_breaks), and UpdateCarReplacementTextures.
-// PORT: its PlayGlass is empty in retail, and BodyDamage::ApplyDamage has no
-// vertex data in any PC car.
+// Makes the current damage the one on show, if damage is visible, and marks the items
+// that moved to a new level above 0 so the caller can fire their effects
+// (CarDamage::ApplyDamage 0x8024C850).
+// PORT: no glass sound (PlayGlass is empty in retail) and no body deformation (no PC car
+// has the vertex data).
 static void apply(CarDamage* d) {
 	if (!d->visible)
 		return;
@@ -154,8 +155,8 @@ int cardamage_item_effect(int item) {
 	return item >= 0 && item < CARDAMAGE_ITEMS ? kItemEffect[item] : 0;
 }
 
-// AddDamageToSector (0x8024C748): `amount` onto sector `s`, `hit` the size of
-// the hit it came from.
+// Adds `amount` to sector `s`. `hit` is the size of the whole hit, which decides whether
+// it may break items (AddDamageToSector 0x8024C748).
 static void addSector(CarDamage* d, float amount, float hit, int s) {
 	const float cur = (float)d->sector[s] * (1.0f / DMG_SCALE);
 	float v = cur + amount;
@@ -200,7 +201,7 @@ void cardamage_impulse(CarDamage* d, const CarSim* s, const float pos[3], const 
 	const float amount = j * DMG_IMPACT;
 	if (amount < DMG_MIN)
 		return;
-	// The contact from the body's centre, turned into the car's frame.
+	// The contact point from the body's centre, turned into the car's frame.
 	const float r[3] = { pos[0] - s->rbPos[0], pos[1] - s->rbPos[1], pos[2] - s->rbPos[2] };
 	const float p[2] = {
 		s->rot[0][0] * r[0] + s->rot[0][1] * r[1] + s->rot[0][2] * r[2],
@@ -224,7 +225,7 @@ void cardamage_full(CarDamage* d) {
 }
 
 void cardamage_zero(CarDamage* d) {
-	// BodyDamage::RepairAllDamage (0x8024B7AC).
+	// As BodyDamage::RepairAllDamage (0x8024B7AC).
 	memset(d->sector, 0, sizeof(d->sector));
 	apply(d);
 }

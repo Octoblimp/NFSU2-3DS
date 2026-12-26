@@ -13,6 +13,9 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
 
+// One-off for the GameCube Speed.elf's FEngine renderer: decompiles every caller of
+// FEngine::RenderObject, plus any function whose name mentions MakeRenderMatrix,
+// RenderGroup or RenderChildren. Writes to $DECOMPILE_OUT (default decompile_out.c).
 public class DecompileFunc extends GhidraScript {
 
     @Override

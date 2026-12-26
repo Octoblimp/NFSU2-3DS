@@ -1,3 +1,5 @@
+// Loads the game's .ffn font metrics and measures text with them. See ffn.h for
+// the chunk layout and for why only the metrics are used.
 #include "ffn.h"
 
 #include <ctype.h>
@@ -7,7 +9,7 @@
 #include <strings.h>
 
 #define FFN_CHUNK_ID 0x30201u
-#define FFN_HDR_OFS 0x200u
+#define FFN_HDR_OFS 0x200u // the FNTF header's offset in the chunk
 #define FFN_MAX_FONTS 8
 
 struct FfnFont {
@@ -15,12 +17,12 @@ struct FfnFont {
 	char name[32];
 	u8* hdr;      // the FNTF header and the tables after it
 	u32 size;
-	u16 count;
+	u16 count;    // glyphs
 	u32 stride;   // 16 bytes with flag 0x40000, else 12
-	u32 glyphOfs;
+	u32 glyphOfs; // both offsets are from hdr
 	u32 kernOfs;
-	int lineH;
-	float c2dScale;
+	int lineH;        // font units
+	float c2dScale;   // see ffn_c2d_scale()
 };
 
 static FfnFont s_fonts[FFN_MAX_FONTS];
@@ -33,13 +35,15 @@ u32 ffn_name_hash(const char* name) {
 	size_t n = strlen(name);
 	if (n >= 4 && strcasecmp(name + n - 4, ".ffn") == 0)
 		n -= 4;
-	// FEHashUpper (Speed.elf 0x80141ac8), which FEngFont keys its fonts by.
+	// The key FEngFont looks its fonts up by (retail FEHashUpper, Speed.elf 0x80141ac8).
 	u32 h = 0xFFFFFFFFu;
 	for (size_t i = 0; i < n; i++)
 		h = (u32)toupper((unsigned char)name[i]) + h * 0x21u;
 	return h;
 }
 
+// Copies one font chunk into the table. False if it is malformed, already
+// loaded, or there is no room.
 static bool add_font(const u8* chunk, u32 size) {
 	if (s_count >= FFN_MAX_FONTS || size < FFN_HDR_OFS + 0x30)
 		return false;
@@ -91,7 +95,7 @@ int ffn_load_file(const char* path) {
 				added++;
 			free(buf);
 		}
-		// A container's chunks follow its header directly.
+		// Step into containers (top bit set): their chunks follow the header directly.
 		off += (id & 0x80000000u) ? 8 : 8 + (long)size;
 	}
 	fclose(fp);
@@ -115,8 +119,9 @@ const char* ffn_name(const FfnFont* f) { return f ? f->name : ""; }
 int ffn_count(void) { return s_count; }
 const FfnFont* ffn_at(int i) { return (i >= 0 && i < s_count) ? &s_fonts[i] : NULL; }
 
-// RealFontOld::BSearch (0x802c6e64) over the code-sorted glyph table, after
-// FEngFont's direct-index shortcut (glyph code - 0x20) misses.
+// Looks up a character's glyph record, or NULL. Tries the direct index
+// (code - 0x20) first, then a binary search of the code-sorted table (retail
+// RealFontOld::BSearch, 0x802c6e64).
 static const u8* find_glyph(const FfnFont* f, u32 code) {
 	const u8* t = f->hdr + f->glyphOfs;
 	if (code >= 0x20 && code - 0x20 < f->count && rd16(t + (code - 0x20) * f->stride) == code)
@@ -138,8 +143,8 @@ static const u8* find_glyph(const FfnFont* f, u32 code) {
 int ffn_char_width(const FfnFont* f, u32 code, int prev) {
 	if (!f)
 		return 0;
-	// GetLineWidth's own remaps: Windows-1252 TM and oe to their Unicode
-	// glyphs, and anything past 0xff7f to its low byte.
+	// Retail's own remaps (GetLineWidth): Windows-1252 TM and oe to their
+	// Unicode glyphs, and anything past 0xff7f to its low byte.
 	if (code > 0xff7fu)
 		code &= 0xffu;
 	if (code == 0x99u)
@@ -150,9 +155,9 @@ int ffn_char_width(const FfnFont* f, u32 code, int prev) {
 	if (!g)
 		return 0;
 	int w = (s16)rd16(g + 0x0e);
-	// RealFontOld::Font::GetKern (0x802c6dd0): the glyph's own run of
-	// (previous character, adjustment) pairs. 16-byte fonts key it by a u16,
-	// the 12-byte ones by a byte pair; every shipped font is the former.
+	// Kerning: the glyph's own run of (previous character, adjustment) pairs
+	// (retail GetKern, 0x802c6dd0). 12-byte fonts key it by a byte pair instead,
+	// which is not handled as no shipped font uses it.
 	const u32 nk = g[0x0b];
 	if (prev >= 0 && nk && f->stride == 16) {
 		const u32 first = rd16(g + 0x0c);
@@ -175,7 +180,7 @@ int ffn_text_width(const FfnFont* f, const char* utf8, size_t len) {
 	while (i < len) {
 		u32 code = 0;
 		ssize_t n = decode_utf8(&code, (const uint8_t*)utf8 + i);
-		if (n <= 0) {
+		if (n <= 0) { // bad UTF-8: take the byte as it is
 			code = (u8)utf8[i];
 			n = 1;
 		}

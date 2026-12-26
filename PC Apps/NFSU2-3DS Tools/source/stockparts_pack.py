@@ -63,7 +63,7 @@ CARINFO_STOCK_PAINT = 0x84C
 
 NUM_SLOTS = 0xAA
 PROFILE_SLOTS = NUM_SLOTS + 1    # PresetCarSlot: [0] = the car's name hash
-ANY_LEVEL = -1
+ANY_LEVEL = -1                   # get_part: do not filter on upgrade level
 
 SLOT_PAINT = 0x3F
 SLOT_DOOR_FIRST = 0x11           # ..0x16, derived from slot 6
@@ -98,6 +98,7 @@ HOODUNDER = bstring_hash("HOODUNDER")
 VINYL_COLOURS = ("VINYL_L1_COLOR09", "VINYL_L1_COLOR02", "VINYL_L2_COLOR11",
                  "VINYL_L1_COLOR01")
 
+# The .nfss file; its layout is on pack().
 MAGIC = b"NFSS"
 VERSION = 1
 HDR = 0x10
@@ -109,6 +110,7 @@ def u32(d, o):
 
 
 def chunk(data, cid):
+    """(body offset, size) of the top-level chunk `cid`."""
     for c, body, size in pp.top_chunks(data):
         if c == cid:
             return body, size
@@ -116,10 +118,14 @@ def chunk(data, cid):
 
 
 class Part:
+    """One record of the parts database. pid is the part id SLOT_MAP gives a slot,
+    type an index into Db.car_types, attrs a list of (key hash, value)."""
     __slots__ = ("index", "hash", "pid", "level", "type", "name", "attrs")
 
 
 class Db:
+    """The GLOBALB.BUN car tables and the retail lookups over them. A car or
+    car-type is always given as the bStringHash of its name."""
     def __init__(self, data):
         # Car types: CarTypeInfo[i] starts with its name; the array sits at the
         # chunk header rounded up to 16 (LoaderCarInfo: (chunk + 0x17) & ~0xf).
@@ -189,21 +195,25 @@ class Db:
     # -------------------------------------------------- CarPartDatabase
 
     def attr(self, part, key, default=0):
+        """The part's first value for the attribute `key` (GetFirstAppliedAttribute)."""
         for k, v in part.attrs:
             if k == key:
                 return v
         return default
 
     def type_hash(self, part):
+        """The car-type the part belongs to."""
         return self.car_types[part.type]
 
     def types_from_slot(self, slot, car_hash):
+        """The two car-types to look for a slot's parts under, in order; 0 = none."""
         for c, s, t0, t1 in self.overrides:
             if c == car_hash and s == slot:
                 return (t0, t1)
         return tuple(car_hash if t == 0xFFFFFFFF else t for t in self.slot_types[slot])
 
     def first_of_type(self, type_hash):
+        """The index of the first part record of a car-type, or None."""
         try:
             idx = self.car_types.index(type_hash)
         except ValueError:
@@ -216,6 +226,8 @@ class Db:
         return None
 
     def get_direct(self, type_hash, pid, part_hash, prev, level):
+        """GetCarPartDirect: the next part after `prev` of one car-type with this
+        part id, and with this name hash and level when they are given."""
         if prev is None:
             start = self.first_of_type(type_hash)
             if start is None:
@@ -239,6 +251,7 @@ class Db:
         return None
 
     def get_part(self, car_hash, slot, part_hash=0, prev=None, level=ANY_LEVEL):
+        """NewGetCarPart: the same for a car's slot, over both its car-types."""
         types = self.types_from_slot(slot, car_hash)
         pid = SLOT_MAP[slot]
         first = 0
@@ -257,6 +270,7 @@ class Db:
         return None
 
     def find_with_level(self, car_hash, slot, level):
+        """FindPartWithLevel: the slot's first part of an upgrade level."""
         p = self.get_part(car_hash, slot)
         while p is not None and p.level != level:
             p = self.get_part(car_hash, slot, prev=p)
@@ -265,10 +279,13 @@ class Db:
     # ----------------------------------------------------------- RideInfo
 
     def stock_parts(self, car):
+        """SetStockParts for car index `car`: (the PresetCarSlot's u32s, the Part
+        or None in each slot)."""
         name, stock_paint = self.cars[car]
         ch = bstring_hash(name)
         ride = [None] * NUM_SLOTS
 
+        # UpdatePartsEnabled: the slots derived from the hood and the body.
         def update_enabled():
             for i in range(NUM_SLOTS):
                 v = ride[i]
@@ -324,6 +341,8 @@ def pack(entries):
 
 
 def check(db, table, save_path):
+    """Prints how each career car in a save differs from its stock fill. Slots
+    that differ are parts the player changed, or a mistake here."""
     import profile_dump as pd
     raw = open(save_path, "rb").read()
     b = raw[pd.PAYLOAD_OFF:pd.PAYLOAD_OFF + pd.PROFILE_PAYLOAD_SIZE]

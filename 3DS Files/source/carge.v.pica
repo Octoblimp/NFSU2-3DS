@@ -1,13 +1,10 @@
-; The in-world car's gloss and reflection in one pass (TASKS.md #431).
+; The in-world car's gloss and reflection in one pass.
 ;
-; carsh.v.pica's gloss arm and carenv.v.pica, straight through with no flow
-; control and each output written once (#309, #327). The two passes were each
-; a full draw of every opaque batch the light material lights up; the user's
-; New 3DS trace put each at about the opaque pass's own cost (1.3 / 1.3 /
-; 1.0-1.2 ms on the player's car), most of it per vertex, not per pixel. Both
-; add over the first pass with the same blend and depth, so one draw can add
-; both -- which is what the GameCube's ps_Model mode 7 does in its one TEV
-; pass.
+; carsh.v.pica's gloss arm and carenv.v.pica joined, with no flow control and
+; each output written once (the GPU hangs otherwise). Both passes add over the
+; first one with the same blend and depth, and most of their cost is per vertex,
+; so one draw that adds both saves nearly a whole pass. The GameCube's ps_Model
+; mode 7 likewise does it all in its one TEV pass.
 ;
 ; The declarations up to the outputs are carsh.v.pica's, in its order, so
 ; picasso gives every uniform and constant the same register (see
@@ -139,3 +136,4 @@
 .end
 
 .entry main_carge
+; ^ one of the programs in the shared worldsh blob (shaders.h).

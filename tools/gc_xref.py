@@ -24,6 +24,8 @@ ELF = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
 
 
 def load():
+    """Speed.elf's bytes, its sections, and its named symbols as sorted
+    (address, size, name)."""
     data = open(ELF, 'rb').read()
     e_shoff, = struct.unpack_from('>I', data, 0x20)
     e_shentsize, e_shnum, e_shstrndx = struct.unpack_from('>HHH', data, 0x2e)
@@ -57,6 +59,7 @@ def load():
 
 
 def resolve(syms, what):
+    """A 0x address, or a symbol's: an exact name first, then any containing it."""
     if what.lower().startswith('0x'):
         return int(what, 16)
     hit = [s for s in syms if s[2] == what]
@@ -70,6 +73,7 @@ def resolve(syms, what):
 
 
 def owner(syms, addr):
+    """Name of the symbol `addr` falls inside."""
     lo, hi = 0, len(syms)
     best = None
     for val, size, name in syms:
@@ -80,6 +84,7 @@ def owner(syms, addr):
 
 
 def text_words(data, secs):
+    """Yields (address, instruction word) over the code sections."""
     for s in secs:
         if s['typ'] == 8 or not (s['name'].startswith('.text') or
                                  s['name'] == '.init'):

@@ -1,3 +1,4 @@
+// The world's block of linear memory and its allocator. See linarena.h.
 #include "linarena.h"
 
 #include <stdbool.h>
@@ -35,12 +36,12 @@ typedef struct {
 	u8  used;   // 0 free, else the ArenaSide it was placed from
 } Block;
 
-static u8*    s_base;
+static u8*    s_base;    // the arena's memory, NULL when there is none
 static u32    s_size;
-static u32    s_used;
-static Block* s_blk;
-static int    s_count;
-static int    s_live;
+static u32    s_used;    // bytes in used blocks
+static Block* s_blk;     // the block list, ARENA_MAX_BLOCKS long
+static int    s_count;   // entries in it, used and free
+static int    s_live;    // used ones
 // arena_make_run()'s working space, allocated with the block list.
 static u32*   s_hole;   // free stretches outside a window
 static u8*    s_mov;    // per block: free, or used and movable
@@ -119,7 +120,7 @@ static int place(u32 size, u32 align, int side, int skip, u32 skipLen, u32* star
 	return pick;
 }
 
-// Cuts [st, st + size) out of free block i; what is left either side stays
+// Allocates [st, st + size) out of free block i; what is left either side stays
 // free.
 static void cut(int i, u32 st, u32 size, u8 side, u32 tag) {
 	const Block b = s_blk[i];
@@ -139,6 +140,7 @@ static void cut(int i, u32 st, u32 size, u8 side, u32 tag) {
 	s_live++;
 }
 
+// Allocates from the given side; NULL when nothing fits.
 static void* arenaAlloc(u32 size, u32 align, int side) {
 	if (!size)
 		size = 1;
@@ -155,6 +157,7 @@ static void* arenaAlloc(u32 size, u32 align, int side) {
 	return s_base + st;
 }
 
+// Frees a block and merges it with a free neighbour on either side.
 static void arenaFree(void* p) {
 	const int i = findBlock((u32)((u8*)p - s_base));
 	if (i < 0 || !s_blk[i].used)
@@ -269,6 +272,8 @@ bool arena_fits2(u32 a, u32 b) {
 	return place(b, ARENA_ALIGN, ARENA_HIGH, i, st - s_blk[i].off, &st) >= 0;
 }
 
+// Each block's run is itself plus everything beside it that is free or is the
+// other block.
 u32 arena_run_if_freed(const void* p, const void* q) {
 	if (!s_base)
 		return 0;
@@ -387,6 +392,8 @@ static bool moveOut(u32 from, u32 lo, u32 hi, const ArenaMover* mv) {
 	return true;
 }
 
+// Picks the cheapest windows first, then empties the first one whose blocks all
+// have somewhere to go.
 ArenaRun arena_make_run(u32 need, u32 maxBytes, const ArenaMover* mv, u32* movedOut) {
 	if (movedOut)
 		*movedOut = 0;
@@ -454,6 +461,7 @@ ArenaRun arena_make_run(u32 need, u32 maxBytes, const ArenaMover* mv, u32* moved
 		}
 	}
 
+	// Empty the first candidate that can be, largest block first, up to maxBytes.
 	static u32 off[RUN_MAX_MOVES], len[RUN_MAX_MOVES];
 	for (int c = 0; c < nc; c++) {
 		const u32 lo = cLo[c], hi = cLo[c] + need;
@@ -478,7 +486,7 @@ ArenaRun arena_make_run(u32 need, u32 maxBytes, const ArenaMover* mv, u32* moved
 }
 
 // ---------------------------------------------------------------- the wrap
-
+// Every linearAlloc / linearMemAlign / linearFree in the program lands here.
 void* __wrap_linearAlloc(size_t size) {
 	if (s_route != ARENA_OFF && s_base)
 		return arenaAlloc((u32)size, ARENA_ALIGN, s_route);
@@ -491,9 +499,10 @@ void* __wrap_linearMemAlign(size_t size, size_t alignment) {
 	return __real_linearMemAlign(size, alignment);
 }
 
-// #521 round 4: frees held back while the GPU is still drawing from the heap
-// (linarena_hold_frees). The sim a frame ahead runs with this frame's kicked
-// lists in flight, and a block it frees may be one they read.
+// Frees held back while the GPU is still drawing from the heap
+// (linarena_hold_frees). The sim can run while the current frame's command lists
+// are in flight, and a block it frees may be one they read. Past HOLD_MAX the
+// block is freed at once.
 #define HOLD_MAX 256
 static void* s_hold[HOLD_MAX];
 static int   s_holdN;

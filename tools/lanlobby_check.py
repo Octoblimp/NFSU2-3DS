@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Checks the LAN lobby (`3DS Files/source/lanlobby.c`, TASKS.md #321b).
+"""Checks the LAN lobby (`3DS Files/source/lanlobby.c`).
 
 One console hosts the LAN server over local wireless; the others join it,
 make games and join them, and the creator starts one (the PC's flow,
@@ -56,6 +56,7 @@ def build_harness(tmp):
 
 
 def faults(lines):
+    """The harness's own count from its last "faults N" line, -1 if none."""
     for ln in reversed(lines):
         if ln.startswith("faults "):
             return int(ln.split()[1])
@@ -76,9 +77,11 @@ def diff(base, got, quiet=False):
 
 
 def M(name, before, after):
+    """One mutation: in lanlobby.c, `before` becomes `after`."""
     return (name, LL, before, after)
 
 
+# Each `before` must match lanlobby.c's text exactly, comments included.
 MUTATIONS = [
     # -- names and passwords
     M("ll-name-cut", "    if (n > LAN_NAME_TYPED)\n        n = LAN_NAME_TYPED;\n", ""),
@@ -202,6 +205,7 @@ MUTATIONS = [
       "    *out = L->ev[(L->evHead + L->evCount - 1) % LAN_EVENTS];\n"),
 ]
 
+# Mutations no test can catch, and why they are harmless.
 EQUIVALENT = {
     "ll-leave-tell":
         "A creator told its own game closed: it is the one leaving, so its "
@@ -215,6 +219,8 @@ def run_harness(exe, out, timeout):
 
 
 def mutate_pass(only=None, jobs=None):
+    """Run the unbroken lobby, then every mutation, and report any the harness
+    did not notice. Returns the exit code."""
     todo = [m for m in MUTATIONS if only is None or m[0] in only]
     if only:
         unknown = set(only) - {m[0] for m in MUTATIONS}

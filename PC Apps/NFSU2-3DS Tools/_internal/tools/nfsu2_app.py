@@ -23,10 +23,12 @@ import os
 import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+# `gui <word>` -> the window nfsu2_gui.main() opens.
 WINDOWS = {"mods": "mods", "mod": "mods", "setup": "setup"}
 
 
 def tools_dir():
+    """Where the packers are: beside this file, or unpacked in a frozen app."""
     if getattr(sys, "frozen", False):
         return os.path.join(sys._MEIPASS, "tools")
     return HERE
@@ -52,6 +54,7 @@ def run_script(path, args):
 
 
 def gui(mode):
+    """Open the Data Setup ("setup") or Mod Packer ("mods") window."""
     sys.path.insert(0, tools_dir())
     import nfsu2_gui
     nfsu2_gui.main(mode)
@@ -59,12 +62,14 @@ def gui(mode):
 
 
 def usage(code):
+    """Print the docstring above, with this program's own name in it."""
     prog = os.path.splitext(os.path.basename(sys.argv[0]))[0]
     print(__doc__.replace("nfsu2-3ds ", prog + " ", 4).strip())
     return code
 
 
 def main(argv):
+    """Work out which window, command or packer was asked for, and run it."""
     # The bundled dspenc / vgmstream-cli / ffmpeg ahead of anything installed,
     # for this process and every packer it starts (tools/toolbin.py).
     sys.path.insert(0, tools_dir())

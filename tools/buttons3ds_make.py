@@ -4,19 +4,17 @@ r"""Draws the port's 3DS button icons: `3DS Files/data/buttons3ds.bin`.
 NFSU2 draws this sheet in the frontend's $JOY_EVENT_FENG_*$ slots, the help
 text's icons and the engage widget (main.c's drawPadGlyph*).
 
-#467 (the user: "UG2-looking icons"): the style is the GameCube UG2's own
-button set (GlobalTexturesGAMECUBE.tpk's GAMECUBE_*; tools/gc_tpk_dump.py
-dumps them for reference) -- flat outlines in UG2's lime green, see-through
-inside, bold upright letters, every stroke edged in a thin dark halo so it
-reads over any background. Nothing is copied from those textures: every icon
-here is drawn from shapes, and the shapes are the New 3DS's buttons (round
-A / B / X / Y, corner L / R, ZL / ZR pills, the Circle Pad, the C-Stick, the
-+Control Pad, SELECT and START), which the GameCube pad does not have.
+The style is the GameCube UG2 button set's (GAMECUBE_* in
+GlobalTexturesGAMECUBE.tpk; tools/gc_tpk_dump.py dumps them for reference): flat
+lime green outlines, see-through inside, bold upright letters, and a thin dark
+halo round every stroke so it reads over any background. Nothing is copied from
+those textures: every icon is drawn from shapes, and the shapes are the New
+3DS's buttons.
 
-Each icon is drawn 26 x 23 and set 3 rows down a 26 x 28 cell with an
-advance of 26, as before, so a line of text keeps its width. The sheet is
-128 x 128 RGBA8, row 0 at the top, cell i at ((i % 4) * 26, (i / 4) * 28) in
-ICONS order, which main.c's PAD_GLYPH_KEYS mirrors.
+Each icon is drawn 26 x 23 and set 3 rows down a 26 x 28 cell with an advance
+of 26, which main.c relies on for line widths. The sheet is 128 x 128 RGBA8,
+row 0 at the top, cell i at ((i % 4) * 26, (i / 4) * 28) in ICONS order, which
+main.c's PAD_GLYPH_KEYS mirrors.
 
 The letters are set in Arial Bold (Windows' arialbd.ttf).
 
@@ -56,11 +54,13 @@ FACE_RGB = {                             # --face-colours: the New 3DS's
     "Y": (80, 200, 100),
 }
 
+# The supersampled canvas and its centre.
 W, H = CELL_W * SS, ART_H * SS
 CX, CY = 13.0 * SS, 11.5 * SS
 
 
 def P(v):
+    """Icon pixels to canvas pixels."""
     return v * SS
 
 
@@ -72,11 +72,13 @@ class Ink:
         self.layers = []
 
     def layer(self, rgb, alpha=255):
+        """Adds a layer and returns its ImageDraw; draw with fill=255."""
         m = Image.new("L", (W, H), 0)
         self.layers.append((m, rgb, alpha))
         return ImageDraw.Draw(m)
 
     def render(self):
+        """The icon at its final size, RGBA."""
         union = Image.new("L", (W, H), 0)
         for m, _, _ in self.layers:
             union = Image.composite(m, union, m)
@@ -152,6 +154,7 @@ def shoulder(right):
 
 
 def pill(x0, y0, x1, y1):
+    """Returns a function drawing a filled pill, for outline()."""
     def fn(d):
         d.rounded_rectangle([P(x0), P(y0), P(x1), P(y1)],
                             radius=(P(y1) - P(y0)) / 2.0, fill=255)
@@ -159,6 +162,7 @@ def pill(x0, y0, x1, y1):
 
 
 def cross(arm, half):
+    """The same for a D-pad cross: arm length and half-width."""
     def fn(d):
         d.rounded_rectangle([CX - P(arm), CY - P(half), CX + P(arm), CY + P(half)],
                             radius=P(1.2), fill=255)
@@ -168,6 +172,7 @@ def cross(arm, half):
 
 
 def icon(name, face_colours):
+    """Draws one ICONS entry."""
     ink = Ink()
     if name in ("A", "B", "X", "Y"):
         ring(ink.layer(LIME), CX, CY, 9.5)
@@ -204,6 +209,7 @@ def icon(name, face_colours):
 
 
 def sheet(face_colours):
+    """The whole 128 x 128 sheet."""
     out = Image.new("RGBA", (SHEET, SHEET), (0, 0, 0, 0))
     for i, name in enumerate(ICONS):
         out.paste(icon(name, face_colours),

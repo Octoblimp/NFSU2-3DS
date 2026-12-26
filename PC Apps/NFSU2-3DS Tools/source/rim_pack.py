@@ -70,7 +70,7 @@ from track_pack import bstring_hash  # noqa: E402
 
 NFSR_MAGIC = b"NFSR"
 NFSR_VERSION = 1
-NFSR_HDR = 0x30
+NFSR_HDR = 0x30     # sizes of the header, a texture record and a part record
 NFSR_TEX = 20
 NFSR_PART = 12
 
@@ -105,6 +105,7 @@ def b_plane(w, h, px):
 
 
 def pack(pc_root):
+    """Build WHEELS.nfsr from the PC data. Returns (its bytes, a summary line)."""
     exe = os.path.join(pc_root, "SPEED2.EXE")
     hd = huff.HuffDecompressor(exe)
     db = kp.PartsDb(open(os.path.join(pc_root, pp.GLOBAL_BUN), "rb").read())
@@ -195,6 +196,8 @@ def composite(img, mask, colour):
 
 
 def render(args):
+    """Composite one part's rim or spinner from a packed file into a PNG, as a
+    reference for what the runtime should draw."""
     import numpy as np
     from PIL import Image
     d = open(args.nfsr, "rb").read()

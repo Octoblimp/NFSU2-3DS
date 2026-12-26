@@ -1,4 +1,5 @@
-// The in-game NIS player -- see nis.h (TASKS.md #343).
+// The in-game NIS player: loads a scene's header and camera track and works out
+// the camera at a given time. See nis.h.
 #include "nis.h"
 
 #include <math.h>
@@ -6,14 +7,15 @@
 #include <stdlib.h>
 #include <string.h>
 
+// Chunk ids, and constants from the GameCube executable (their addresses there).
 #define NIS_SCENE_HEADER   0x00037030u
 #define NIS_CAMERA_SET     0x8003B201u
 #define NIS_KEY_SIZE       0x88
 #define NIS_FPS            30.0f      // DAT_80319220
-#define NIS_LENS_K         15.96f     // DAT_8031BADC / DAT_8031BAE4
+#define NIS_LENS_K         15.96f     // half the film's size in mm: tan(fov/2) = K / lens
 #define NIS_LENS_DELTA     0.01f      // DAT_8031BAE8
 #define NIS_FOV_DELTA      100.0f     // DAT_8031BAF8
-#define NIS_LETTERBOX_UNIT 0.00125f   // DAT_8031C1B0
+#define NIS_LETTERBOX_UNIT 0.00125f   // DAT_8031C1B0: letterbox byte to share of the height
 
 static uint32_t rd32(const uint8_t* p) {
 	return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
@@ -33,7 +35,8 @@ uint32_t nis_hash(const char* s) {
 	return h;
 }
 
-// The 0x37030 header anywhere in [p, end), containers (bit 31) walked into.
+// Finds chunk `want` anywhere in [p, end), looking inside containers (bit 31) too.
+// Returns its 8-byte header, NULL when absent.
 static const uint8_t* findChunk(const uint8_t* p, const uint8_t* end, uint32_t want) {
 	while (p + 8 <= end) {
 		const uint32_t id = rd32(p), size = rd32(p + 4);
@@ -52,6 +55,7 @@ static const uint8_t* findChunk(const uint8_t* p, const uint8_t* end, uint32_t w
 	return NULL;
 }
 
+// The whole file, malloc'd; NULL when missing or unreadable.
 static uint8_t* readFile(const char* path, long* len) {
 	FILE* f = fopen(path, "rb");
 	if (!f)
@@ -68,8 +72,8 @@ static uint8_t* readFile(const char* path, long* len) {
 	return b;
 }
 
-// The camera set is a top-level chunk of a 370 KB bundle: walked by header,
-// and only it read.
+// Reads the body of one top-level chunk, seeking past the others: the camera set is
+// a small part of a 370 KB bundle.
 static uint8_t* readTopChunk(const char* path, uint32_t want, uint32_t* outSize) {
 	FILE* f = fopen(path, "rb");
 	if (!f)
@@ -99,6 +103,7 @@ uint8_t* nis_read_chunk(const char* path, uint32_t want, uint32_t* size) {
 	return readTopChunk(path, want, size);
 }
 
+// One camera key out of its 0x88 bytes (the offsets are in nis.h).
 static void parseKey(NisCamKey* k, const uint8_t* p) {
 	memcpy(k->flags, p, 4);
 	k->space[0] = p[4];
@@ -117,7 +122,7 @@ static void parseKey(NisCamKey* k, const uint8_t* p) {
 	}
 }
 
-// The header fields out of a 0x37030 chunk (its 8-byte header first).
+// Reads the scene's header fields from a 0x37030 chunk; `hdr` is its 8-byte header.
 static bool takeHeader(NisScene* s, const uint8_t* hdr) {
 	if (!hdr || rd32(hdr + 4) < 0x34)
 		return false;
@@ -127,16 +132,17 @@ static bool takeHeader(NisScene* s, const uint8_t* hdr) {
 	s->type = (int)rd32(hdr + 0x18);
 	s->frames = (int)rd32(hdr + 0x28);
 	s->length = (float)s->frames / NIS_FPS;
-	// CAnimScene::BindToGame (SpeedPS.elf 0x8004BBB8): the StartCountdown
-	// marker at +0x30 and, for a scene with property 0, the countdown's GO at
-	// +0x2C, both in 30 Hz frames.
+	// The race-start marks, in 30 Hz frames: when the countdown starts (+0x30)
+	// and, for a scene with property 0, its GO (+0x2C). Retail
+	// CAnimScene::BindToGame, SpeedPS.elf 0x8004BBB8.
 	s->goFrames = (int)rd32(hdr + 0x2C);
 	s->countdownFrames = (int)rd32(hdr + 0x30);
 	return true;
 }
 
-// DragCameraGroup::GetTrack(track) out of the camera set: the group of the
-// scene's hash, its tracks back to back from +0x10, 0x20 + keys x 0x88 each.
+// Finds the scene's camera group (same hash) in the camera set and loads one track's
+// keys (retail DragCameraGroup::GetTrack). A group's tracks lie back to back from
+// +0x10, 0x20 + keys x 0x88 bytes each.
 static bool takeTrack(NisScene* s, const char* camBun, int track, void (*log)(const char*)) {
 	char b[192];
 	uint32_t size = 0;
@@ -146,11 +152,10 @@ static bool takeTrack(NisScene* s, const char* camBun, int track, void (*log)(co
 		const uint32_t sub = rd32(cs + p + 4);
 		const uint32_t n = rd32(cs + p + 0xC);
 		if (rd32(cs + p + 8) == s->hash) {
-			// #523: the track is the one NAMED "Track <n>" (+0x12), not the
-			// n-th: IntroNis10's only track is "Track 1" (candidate 17 asks
-			// for 1), IntroNis26's are "Track 2" then "Track 1" (candidates
-			// 39 and 40). Everywhere else the name and the position agree.
-			// With no such name, the n-th as before.
+			// The track wanted is the one NAMED "Track <n>" (+0x12), which is not
+			// always the n-th: IntroNis10's only track is "Track 1" and
+			// IntroNis26 has "Track 2" before "Track 1". Fall back to the n-th
+			// when no track has that name.
 			char want[14];
 			snprintf(want, sizeof(want), "Track %d", track);
 			const uint8_t* t = NULL;
@@ -212,8 +217,7 @@ bool nis_load(NisScene* s, const char* sceneBun, const char* camBun, void (*log)
 		log(b);
 		return false;
 	}
-	// "Track 0" -- the scene's own (the track number at r13-0x7E18 is 0 for a
-	// shop NIS).
+	// Scenes loaded this way (shop scenes) always play track 0.
 	return takeTrack(s, camBun, 0, log);
 }
 
@@ -234,9 +238,8 @@ void nis_set_scene_matrix(NisScene* s, const float m[4][3]) {
 	memcpy(s->scene, m, sizeof(s->scene));
 }
 
-// A Scene-space (3) point: the cubic's value times the scene matrix (row
-// vectors; CAnimScene +0xC4, applied where the mover sets its desired eye and
-// look). Car and Hybrid are still taken as World.
+// Moves a Scene-space (3) point into the world with the scene matrix (row vectors;
+// retail CAnimScene +0xC4). Car and Hybrid points are taken as World already.
 static void toWorld(const NisScene* s, int space, float v[3]) {
 	if (space != 3)
 		return;
@@ -246,7 +249,8 @@ static void toWorld(const NisScene* s, int space, float v[3]) {
 	memcpy(v, o, sizeof(o));
 }
 
-// tCubic1D::MakeCoeffs and GetVal: Hermite from (p0, d0) to (p1, d1).
+// Hermite cubic from value p0 and slope d0 to p1 and d1, at t in 0..1 (retail
+// tCubic1D::MakeCoeffs and GetVal).
 static float cubic(float p0, float d0, float p1, float d1, float t) {
 	const float dl = p1 - p0;
 	const float a = d0 + d1 - (dl + dl);
@@ -254,15 +258,18 @@ static float cubic(float p0, float d0, float p1, float d1, float t) {
 	return ((a * t + b) * t + d0) * t + p0;
 }
 
-// bATan(x, y) as a bAngle, 65536 to the turn.
+// The angle of (x, y) as a bAngle, 65536 to the turn. Note the x-first order.
 static int bATan(float x, float y) {
 	return (int)(atan2f(y, x) * (65536.0f / (2.0f * (float)M_PI))) & 0xFFFF;
 }
 
+// Lens length in mm to field of view as a bAngle.
 static int lensToFov(float lens) {            // 0x80069F78
 	return (bATan(lens, NIS_LENS_K) & 0x7FFF) << 1;
 }
 
+// How a small change `d` of the lens length changes the field of view: the slope of
+// the lens cubic turned into one for the FOV cubic.
 static float lensDeltaToFovDelta(float lens, float d) {   // 0x80069FF8
 	const int16_t s0 = (int16_t)(bATan(lens, NIS_LENS_K) << 1);
 	const int16_t s1 = (int16_t)(bATan(d * NIS_LENS_DELTA + lens, NIS_LENS_K) << 1);
@@ -274,8 +281,8 @@ void nis_view(const NisScene* s, float t, NisView* v) {
 	if (!s->loaded || s->keyCount <= 0)
 		return;
 	const float param = s->length > 0.0f ? t / s->length : 1.0f;
-	// GetKeyNumber: the last key that has started; its interval runs to the
-	// next one's start, the last's to 1.
+	// The current key is the last one that has started. It runs to the start of the
+	// next one, the last key's to 1 (retail GetKeyNumber).
 	int k = 0;
 	while (k + 1 < s->keyCount && s->key[k + 1].t <= param)
 		k++;
@@ -285,8 +292,8 @@ void nis_view(const NisScene* s, float t, NisView* v) {
 	if (f < 0.0f) f = 0.0f;
 	if (f > 1.0f) f = 1.0f;
 	v->key = k;
-	// GetSlope, unshared: (end - start) x tangent scale, none when the key is
-	// not smooth.
+	// The slopes at the key's two ends: (end - start) x tangent scale, or none when
+	// the key is not smooth (retail GetSlope, unshared case).
 	float sl[2];
 	for (int i = 0; i < 2; i++)
 		sl[i] = key->flags[0] ? key->tan[i] : 0.0f;
@@ -299,7 +306,7 @@ void nis_view(const NisScene* s, float t, NisView* v) {
 			? cubic(key->look[0][c], dk * sl[0], key->look[1][c], dk * sl[1], f)
 			: key->look[0][c] * (1.0f - f) + key->look[1][c] * f;
 	}
-	// The FOV cubic over bAngles, GetFOV's & 0xFFFF.
+	// The FOV is interpolated as a bAngle, then masked to 16 bits as in GetFOV.
 	const float dl = key->lens[1] - key->lens[0];
 	const float fov0 = (float)lensToFov(key->lens[0]), fov1 = (float)lensToFov(key->lens[1]);
 	float fov = key->flags[2]
@@ -309,22 +316,20 @@ void nis_view(const NisScene* s, float t, NisView* v) {
 	toWorld(s, key->space[0], v->eye);
 	toWorld(s, key->space[1], v->look);
 	v->fovDeg = (float)((int)fov & 0xFFFF) * (360.0f / 65536.0f);
-	// The letterbox cubic, its slopes left at 0 (the ctor's DAT_8031C140).
+	// The letterbox cubic, its slopes 0.
 	v->letterbox = cubic((float)key->letterbox[0], 0.0f, (float)key->letterbox[1], 0.0f, f) *
 		NIS_LETTERBOX_UNIT;
-	// The focal distance and aperture cubics (SetDesired's mover +0x48 and
-	// +0x4C, from the key's +0x68 floats and +0x70 bytes), the same way.
+	// The focal distance and aperture cubics, the same way.
 	v->focal = cubic(key->focal[0], 0.0f, key->focal[1], 0.0f, f);
 	v->aperture = cubic((float)key->aperture[0], 0.0f, (float)key->aperture[1], 0.0f, f);
 }
 
-// IceCameraMover::Update (SpeedPS.elf 0x800753B0, its tail): the lens length
-// in mm (ConvertFovAngleToLensLength 0x80069FA4, 15.96 over the half-angle's
-// tangent), the f-stop (ConvertApertureNumberToFStop 0x8006A098: a table of
-// 2^(n/6), n the aperture rounded into 0..36), the hyperfocal distance
-// H = L^2 / (N x 0.03 mm) + L, and the near and far limits of focus about
-// the focal distance (at least 0.01 m) -- far "infinite", 100 km, once the
-// focus is past H. The camera keeps their middle and their span.
+// Turns the view's lens into the sharp range, the way real optics do: lens length in
+// mm from the field of view, the f-stop N = 2^(aperture / 6), the hyperfocal
+// distance H = L^2 / (N x 0.03 mm) + L, then the near and far limits of focus about
+// the focal distance (100 km for "infinite", once the focus is past H). The camera
+// keeps their middle and their span. From the end of IceCameraMover::Update
+// (SpeedPS.elf 0x800753B0).
 bool nis_dof(const NisView* v, float* focus, float* span) {
 	*focus = 0.0f;
 	*span = 0.0f;

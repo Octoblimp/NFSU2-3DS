@@ -1,5 +1,5 @@
 // Builds "3DS Files/source/lanrace.c" and runs up to six consoles of it in
-// one process over a fake star (TASKS #321c): the server, console 0, and
+// one process over a fake star: the server, console 0, and
 // its clients, each link a FIFO of reliable messages with a window (as
 // wlproto's) and a lossy channel for the unreliable ones. Each scenario
 // begins a race (lanlobby's GO), lets each racer load after its own time,
@@ -17,7 +17,7 @@
 //     race (LANRACE_EV_ABORT); a racer's own leave is told to the rest;
 //   - nothing goes over a link that is down, and no message is longer than
 //     WL_MSG_MAX;
-//   - an Outrun (#488, the room's mode 8): the server's lead game -- the pole
+//   - an Outrun (the room's mode 8): the server's lead game -- the pole
 //     leads, a racer 305 m back is out, one that passes within 30 m takes
 //     the lead, the last one near wins, the time limit ends it -- told to
 //     every racer the same, through a lossy link and a small window.
@@ -33,10 +33,10 @@
 
 #define MAXC   LAN_CONSOLES
 #define STEP   16          // ms a frame
-#define QMAX   4096
+#define QMAX   4096        // messages in flight at once
 
 static int g_faults, g_verbose;
-static const char *g_scen;
+static const char *g_scen;      // the running scenario's name, for fault()
 
 static void fault(const char *fmt, ...)
 {
@@ -49,6 +49,7 @@ static void fault(const char *fmt, ...)
     g_faults++;
 }
 
+// One message on its way.
 typedef struct Msg {
     int      from, to, reliable;
     uint32_t at;           // delivered from this time on
@@ -62,8 +63,8 @@ static int      g_qn;
 static uint32_t g_now;
 static int      g_up[MAXC];        // client c's link to the server
 static int      g_window = 8;       // reliable in flight on a link, at most
-static int      g_lossPct;
-static int      g_latency = STEP;
+static int      g_lossPct;         // unreliable messages lost, percent
+static int      g_latency = STEP;  // ms
 static uint32_t g_rng = 1;
 
 static uint32_t lcg(void)
@@ -72,6 +73,7 @@ static uint32_t lcg(void)
     return g_rng >> 8;
 }
 
+// One console: the module under test, its script, and what it was told.
 typedef struct Con {
     LanRace      R;
     LanRaceNet   net;
@@ -96,7 +98,9 @@ typedef struct Con {
 
 static Con C[MAXC];
 static int g_cons;
+static int g_every;
 
+// Reliable messages on their way from one console to another.
 static int in_flight(int from, int to)
 {
     int i, n = 0;
@@ -105,12 +109,15 @@ static int in_flight(int from, int to)
     return n;
 }
 
+// Whether the link between two consoles is up; one of them is the server.
 static int link_up(int a, int b)
 {
     const int client = a == 0 ? b : a;
     return client > 0 && client < g_cons && g_up[client];
 }
 
+// LanRaceNet.send: checks the message goes somewhere legal, then queues it. A
+// lost unreliable one still returns 1, as a real send would.
 static int fake_send(void *ctx, int console, uint8_t type, const void *data,
                      size_t n, int reliable)
 {
@@ -131,6 +138,7 @@ static int fake_send(void *ctx, int console, uint8_t type, const void *data,
     }
     if (!link_up(from, console)) return 0;
     if (reliable && in_flight(from, console) >= g_window) return 0;
+    if (reliable && g_every && g_now / STEP % (uint32_t)g_every) return 0;
     if (g_qn == QMAX) { fault("queue full"); return 0; }
     if (!reliable && (int)(lcg() % 100) < g_lossPct) return 1;
     m = &g_q[g_qn++];
@@ -152,6 +160,7 @@ static void logline(const char *line)
     if (g_verbose) printf("    %s\n", line);
 }
 
+// Hands over every message whose time has come, in order.
 static void deliver(void)
 {
     int i, k = 0;
@@ -167,6 +176,8 @@ static void deliver(void)
     g_qn = k;
 }
 
+// A car and a state whose fields all follow from the console and the sequence
+// number, so a receiver's copy can be checked.
 static void make_car(LanRaceCar *c, int id)
 {
     int k;
@@ -222,6 +233,7 @@ typedef struct Scenario {
     int         finishAfter[MAXC];
     int         leaveAfter[MAXC];
     int         loss, window, latency;
+    int         every;         // reliable sends find room one frame in this many, 0 always
     int         ms;            // how long it runs
     // expected
     int         expectAbort;   // the racers left get ABORT, no START
@@ -254,8 +266,16 @@ static const Scenario S[] = {
     { .name = "two, the server not racing, one client of three leaves",
       .consoles = 4, .serverRaces = 0, .loadMs = {0, 100, 200, 300},
       .leaveAfter = {0, 0, 50, 0}, .finishAfter = {0, 200, 0, 220}, .ms = 10000 },
+    // The link is full most of the time: START, LOADED, FINISH and LEFT must wait for it.
+    { .name = "four, a link mostly full", .consoles = 4, .serverRaces = 1,
+      .loadMs = {100, 200, 300, 400}, .leaveAfter = {0, 0, 50, 0},
+      .finishAfter = {150, 200, 0, 200}, .every = 7, .ms = 14000 },
+    { .name = "three, a link mostly full, the racing server leaves", .consoles = 3,
+      .serverRaces = 1, .loadMs = {100, 200, 300}, .leaveAfter = {60, 0, 0},
+      .finishAfter = {0, 300, 300}, .every = 7, .ms = 14000 },
 };
 
+// Plays one scenario frame by frame, then checks what every console was told.
 static void run(const Scenario *sc)
 {
     LanGo go;
@@ -271,6 +291,7 @@ static void run(const Scenario *sc)
     g_lossPct = sc->loss;
     g_window = sc->window ? sc->window : 8;
     g_latency = sc->latency ? sc->latency : STEP;
+    g_every = sc->every;
     for (c = 0; c < MAXC; c++) g_up[c] = c < g_cons;
 
     memset(&go, 0, sizeof go);
@@ -310,7 +331,11 @@ static void run(const Scenario *sc)
         for (c = 0; c < g_cons; c++) {
             Con *k = &C[c];
             LanRaceEvent e;
-            if (k->gone && c != 0) continue;
+            if (k->gone && c != 0) {
+                // One that left is back in the lobby, which still runs its link.
+                if (g_up[c]) lanrace_frame(&k->R, g_now);
+                continue;
+            }
             if (sc->carLate[c] > 0 && t == (uint32_t)sc->carLate[c])
                 lanrace_begin(&k->R, &go, c, c == 0, k->racing ? &k->car : NULL, g_now);
             lanrace_frame(&k->R, g_now);
@@ -479,6 +504,8 @@ static float otr_x(int plan, int c, uint32_t ms, float *v)
     return 25.0f * s - 5.0f * (float)c;
 }
 
+// Runs a three-console Outrun on `plan`, and checks that every console heard
+// the same winner, outs (in order) and number of lead changes.
 static void run_outrun(const char *name, int plan, int timeIdx, int loss,
                        int window, uint32_t ms, int wantWon,
                        const int *wantOutOrder, int nOut, int wantLeads)
@@ -497,6 +524,7 @@ static void run_outrun(const char *name, int plan, int timeIdx, int loss,
     g_cons = 3;
     g_lossPct = loss;
     g_window = window;
+    g_every = 0;
     g_latency = STEP;
     for (c = 0; c < MAXC; c++) g_up[c] = c < g_cons;
     memset(&go, 0, sizeof go);

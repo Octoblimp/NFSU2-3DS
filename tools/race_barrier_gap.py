@@ -32,6 +32,7 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from topo_probe import Topo, K_WALL, plane_z, point_in_poly  # noqa: E402
 
+# Chunks of a track's Paths<track>.bin
 PATHS_CONTAINER = 0x80034147
 CH_POINTS = 0x00034148
 CH_PATHS = 0x00034149
@@ -39,6 +40,7 @@ CH_GROUPS = 0x0003414C
 
 
 def walk(blob, want, off=0, end=None, depth=0, out=None):
+    """(offset, size) of every `want` chunk's data, looking inside container chunks too."""
     if out is None:
         out = []
     end = len(blob) if end is None else end
@@ -55,11 +57,12 @@ def walk(blob, want, off=0, end=None, depth=0, out=None):
 
 
 def load_route(paths_dir, track):
-    """The track's route group, its waypoints, and the whole point graph.
+    """The track's route group, its waypoints, and the whole point graph:
+    (waypoints or None, is a loop, points, paths).
 
-    A point carries its three neighbours at +0x0C (race.h), which is the same
-    adjacency BuildPathConnectionsRecursive walks. That graph is enough to lay
-    the route down point by point without reimplementing the connection tree.
+    A point carries its three neighbours at +0x0C (race.h), the adjacency
+    BuildPathConnectionsRecursive walks. That graph is enough to lay the route
+    down point by point without reimplementing the connection tree.
     """
     path = os.path.join(paths_dir, "Paths%d.bin" % track)
     with open(path, "rb") as f:
@@ -117,6 +120,7 @@ def load_route(paths_dir, track):
 
 
 def nearest_point(pts, x, y):
+    """(index, distance) of the path point closest to (x, y)."""
     best, bi = 1e30, -1
     for i, rec in enumerate(pts):
         px, py = rec[0], rec[1]
@@ -204,6 +208,7 @@ def race_groups(t, track):
 
 
 def walls(t):
+    """Every wall polygon, in any group."""
     for p in t.polys:
         if p.kind & K_WALL:
             yield p
@@ -279,12 +284,10 @@ def main():
 def route_heights(t, line):
     """The surface the route itself runs on, point by point.
 
-    Most of this circuit is stacked two and three deep -- the leg past the
-    Bronx lot has road at z 8, a deck at 15 and another at 21 -- so a question
-    about what is beside the route has to know which of them the route is.
-    The first point takes the lowest candidate; after that each point takes
-    whichever candidate is nearest the last, which is what following a ramp
-    down through a stack looks like.
+    A route can be stacked two and three deep with other roads, so a question
+    about what is beside it has to know which of them it is on. The first
+    point takes the lowest candidate; after that each point takes whichever
+    candidate is nearest the last, which follows a ramp through a stack.
     """
     zs = []
     last = None
@@ -350,6 +353,8 @@ def ring(t, line, on, args):
 
 
 def write_map(t, line, bar, always, args, on):
+    """The --map PNG: world walls grey, the race's barriers orange, the route
+    white and the --cross line blue."""
     xs = [p[0] for p in line]
     ys = [p[1] for p in line]
     if args.centre:

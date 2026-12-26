@@ -1,5 +1,5 @@
-// See carneon.h. Every constant below is Speed.elf's, and the comments name
-// the addresses they were read from.
+// Draws the neon tubes under a car and in its engine bay and trunk. See carneon.h. The
+// constants are Speed.elf's, each with the address it was read from.
 #include "carneon.h"
 #include "shaders.h"
 
@@ -8,6 +8,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+// NEON.nfsn's layout: record sizes and texture formats (tools/neon_pack.py).
 #define NEON_MAGIC     0x4E53464Eu  // 'NFSN' little-endian
 #define NEON_VERSION   1
 #define NEON_HDR       0x30
@@ -16,40 +17,38 @@
 #define TEXFMT_RGB565  0
 #define TEXFMT_RGBA8   2
 
-// RenderNeon's underglow call (0x80237864): the tube's half-width, its alpha
-// scale, and the flag that shortens the second tube.
+// The underglow: a tube's half-width in metres and its alpha scale (RenderNeon's call at
+// 0x80237864).
 #define NEON_WIDTH     0.045f       // 0x8033c03c
 #define NEON_ALPHA_MUL 1.0f         // 0x8033c040
-// Its engine and trunk calls (#506): each set twice, a thin bright tube then
-// a wide one at a share of the alpha, faded by the hood's / trunk's
-// animation time (0 shut: 0x8033c044), never shortened.
+// The engine and trunk sets are each drawn twice, a thin bright tube then a wide one at a
+// share of the alpha. Both fade with how far the hood or trunk is open.
 #define NEON_ENGINE_W1 0.0175f      // 0x8033c048
 #define NEON_ENGINE_W2 0.175f       // 0x8033c05c
 #define NEON_ENGINE_A2 0.3f         // 0x8033c058
 #define NEON_TRUNK_W1  0.0225f      // 0x8033c060
 #define NEON_TRUNK_W2  0.07875f     // 0x8033c068
 #define NEON_TRUNK_A2  0.35f        // 0x8033c064
-// 0x80237cac: the fade. Both distances are scaled by (13018 / fov)^2, which
-// is 1.0 at the chase camera's 0x32DC, so ~10 m and ~75 m there. In between
-// the tube fades out while it widens to twenty times its width.
+// Distance fade: full up to NEAR and gone at FAR (metres), the tube widening up to GROW
+// times on the way. Both distances are scaled by (NEON_FOV_REF / fov)^2, which is 1 at
+// the chase camera's fov.
 #define NEON_FOV_REF   13018.0f     // 0x8033c088
 #define NEON_NEAR      10.0f        // 0x8033c08c
 #define NEON_FAR       75.0f        // 0x8033c090
 #define NEON_GROW      20.0f        // 0x8033c094
 #define NEON_DIST_EPS  5e-11f       // 0x8033c06c: below this, distance 0
-// 0x80237ef0: with the flag set, tube 1 loses 6% of its length at each end,
-// so it does not overlap the two front corner tubes it meets.
+// The underglow's tube 1 loses this share of its length at each end, so it does not
+// overlap the two front corner tubes it meets (0x80237ef0).
 #define NEON_SHRINK    0.06f        // 0x8033c0a0
-// Render's pulse (0x8023ad88): WorldTimer counts 4000 ticks a second
-// (0x8033c1cc = 0.00025), and three sines of it at these rates, each wrapped
-// to one turn first (0x8033c1dc, 0x8033c1e0).
+// The colour pulses with three sines of the world time in seconds, at these rates
+// (Render, 0x8023ad88).
 #define NEON_RATE_A    6.1f         // 0x8033c1d0
 #define NEON_RATE_B    7.2f         // 0x8033c1d4
 #define NEON_RATE_C    4.7f         // 0x8033c1d8
 #define NEON_FLICKER   1.2f         // 0x8033c1a4
 #define NEON_TWO_PI    6.2831855f
 #define NEON_PI        3.1415927f
-// Every packed channel is clamped to 0..0xFE (0x8023b014).
+// Every colour channel is clamped to this (0x8023b014).
 #define NEON_CHAN_MAX  0xFE
 
 // Four quads a tube, two triangles a quad.
@@ -57,12 +56,9 @@
 // One car's most: the underglow, and the engine and trunk sets twice each.
 #define NEON_VERTS     ((CARKIT_NEON_SEGMENTS + 2 * CARKIT_ENGINE_NEON + \
                          2 * CARKIT_TRUNK_NEON) * NEON_TUBE_VERTS)
-// The vertices of the draws in flight: every car's, once per eye (stereo.h),
-// so a frame's vertices are never rewritten while the GPU may still read
-// them. Each draw takes the next run of the pool it needs, back to the start
-// when the rest is too short: room for sixteen underglows (two buffers taken
-// in turn were overwritten as soon as a third car had neon) and one frontend
-// car's every set in both eyes.
+// Ring buffer for all cars' vertices, both eyes and the frames in flight. It has to be
+// big enough that a draw never overwrites vertices the GPU has yet to read: this holds
+// sixteen underglows plus one frontend car with every set, in both eyes.
 #define NEON_POOL      (16 * CARKIT_NEON_SEGMENTS * NEON_TUBE_VERTS + 2 * NEON_VERTS)
 
 typedef struct {
@@ -71,12 +67,12 @@ typedef struct {
 	float uv[2];
 } NeonVert;
 
+// The two colours of a NEON part, which the pulse moves between.
 typedef struct {
 	u32 hash;
-	u8  base[4];   // UpdateNeonColours: RED, GREEN, BLUE, ALPHA
-	u8  delta[4];  // and RED2 - RED etc., stored as a byte and read back
-	               // unsigned (lbz, 0x8023aef0), so a darker second colour
-	               // wraps rather than dims -- no shipped part has one
+	u8  base[4];   // first colour, r g b a
+	u8  delta[4];  // second minus first, as an unsigned byte like retail: a darker second
+	               // colour would wrap round instead of dimming, but no part has one
 } NeonColour;
 
 static void (*s_log)(const char*);
@@ -87,7 +83,7 @@ static bool s_texOk;
 static NeonVert* s_vbuf;    // NEON_POOL vertices
 static int s_used;          // the pool's next free vertex
 
-static DVLE_s*         s_dvle;   // the shared blob\'s (shaders.h, #352)
+static DVLE_s*         s_dvle;   // owned by the shared shader blob (shaders.h)
 static shaderProgram_s s_prog;
 static int             s_uMvp = -1;
 static bool            s_shader;
@@ -123,8 +119,8 @@ static bool initShader(void) {
 
 static bool isPow2(u32 v) { return v && !(v & (v - 1)); }
 
-// NEONBLUR's mip chain, already tiled by the packer, one C3D_TexLoadImage per
-// level the way afx.c and model3d.c upload theirs.
+// Loads the NEONBLUR texture and its mips, which the packer has already tiled. `h` is
+// the file header.
 static bool loadTex(FILE* f, const u8* h, long size) {
 	const u32 w = rd32(h + 0x10), ht = rd32(h + 0x14), fld = rd32(h + 0x18);
 	const u32 off = rd32(h + 0x1c), bytes = rd32(h + 0x20);
@@ -240,6 +236,7 @@ void carneon_close(void) {
 	s_vbuf = NULL;
 }
 
+// A part's colours by hash, NULL if unknown; the table is sorted by hash.
 static const NeonColour* lookup(u32 hash) {
 	int lo = 0, hi = s_nCols;
 	while (lo < hi) {
@@ -277,7 +274,7 @@ void carneon_tick(CarNeon* n, float dt) {
 		n->clock += dt;
 }
 
-// x less its whole turns, as Render wraps each phase before bSin.
+// Removes whole turns from an angle in radians.
 static float wrapTurn(float x) {
 	const int k = (int)(x / NEON_TWO_PI);
 	return x - (float)(k + k) * NEON_PI;
@@ -287,9 +284,9 @@ static int clampChan(int v) {
 	return v <= 0 ? 0 : v > NEON_CHAN_MAX ? NEON_CHAN_MAX : v;
 }
 
-// Render, 0x8023ad88-0x8023b0b8: the underglow's packed colour this frame
-// (+0x358). The third sine scales the part's second-minus-first colour in;
-// the product of the other two adds a flicker of at most one step to alpha.
+// A part's colour at this moment, packed R | G << 8 | B << 16 | A << 24. One sine blends
+// toward the second colour; the product of the other two adds a flicker of at most one
+// step to alpha (Render, 0x8023ad88-0x8023b0b8).
 static u32 pulse(const NeonColour* c, double clock) {
 	const float t = (float)clock;
 	const float a = wrapTurn(t * NEON_RATE_A);
@@ -308,10 +305,8 @@ u32 carneon_colour(const CarNeon* n) {
 	return col ? pulse(col, n->clock) : 0;
 }
 
-// Render's +0x364 / +0x37c: the engine's and the trunk's pulsed colours, by
-// the same pulse as the underglow's (one phase for all three), 0 without the
-// part. The constructor zeroes them, and Render writes each only with its
-// part, so 0 is what the light add then reads.
+// The pulsed colour of the engine (b = 0) or trunk (b = 1) neon, in phase with the
+// underglow. 0 without the part.
 static u32 bayColour(const CarNeon* n, int b) {
 	const u32 part = b ? n->trunkPart : n->enginePart;
 	const NeonColour* col = s_cols && part ? lookup(part) : NULL;
@@ -324,24 +319,21 @@ void carneon_bay_light(const CarNeon* n, float out[2][3]) {
 		if (!n->bayLit[b])
 			continue;
 		const u32 c = bayColour(n, b);
-		// Speed.elf 0x8033c1fc and the double at 0x8033c200 (read as a float
-		// it looks like 0.9375; SPEED2.EXE's twin at 0x7a88b0 is the same
-		// double): 1/256 on every channel.
+		// Channels and alpha are scaled by 1/256, not 1/255 (0x8033c200, a double).
 		const float a = (float)(c >> 24) * (1.0f / 256.0f);
 		for (int ch = 0; ch < 3; ch++)
 			out[b][ch] = (float)((c >> (8 * ch)) & 0xff) * (1.0f / 256.0f) * a;
 	}
 }
 
-// Car space to world, the transform the body is drawn with: p * rot + origin.
+// Car space to world: p * rot + origin.
 static void toWorld(float out[3], const float p[3], const float rot[3][3],
 		const float origin[3]) {
 	for (int i = 0; i < 3; i++)
 		out[i] = p[0] * rot[0][i] + p[1] * rot[1][i] + p[2] * rot[2][i] + origin[i];
 }
 
-// GetScreenPosition, kept to the one thing RenderNeon uses it for: a direction
-// in top-screen pixels. False for a point at or behind the eye.
+// Projects a point to top-screen pixels from the centre. False at or behind the eye.
 static bool screenPos(const CarNeonView* v, const float p[3], float* sx, float* sy) {
 	const float d[3] = { p[0] - v->eye[0], p[1] - v->eye[1], p[2] - v->eye[2] };
 	const float z = d[0] * v->fwd[0] + d[1] * v->fwd[1] + d[2] * v->fwd[2];
@@ -352,6 +344,7 @@ static bool screenPos(const CarNeonView* v, const float p[3], float* sx, float* 
 	return true;
 }
 
+// Writes one vertex.
 static void put(NeonVert* q, const float p[3], const u8 rgba[4], float u, float tv) {
 	memcpy(q->pos, p, sizeof(q->pos));
 	memcpy(q->rgba, rgba, 4);
@@ -359,7 +352,7 @@ static void put(NeonVert* q, const float p[3], const u8 rgba[4], float u, float 
 	q->uv[1] = 1.0f - tv;   // the PICA's V runs up the texture
 }
 
-// Corners in RenderNeon's order, as the two triangles 0-1-2 and 0-2-3.
+// Writes a quad as the two triangles 0-1-2 and 0-2-3; returns the next free vertex.
 static NeonVert* quad(NeonVert* q, const float c[4][3], const float uv[4][2],
 		const u8 rgba[4]) {
 	static const int k[6] = { 0, 1, 2, 0, 2, 3 };
@@ -409,10 +402,10 @@ void carneon_light_env_end(void) {
 	C3D_TexEnvInit(C3D_GetTexEnv(2));
 }
 
-// RenderNeon's one set (0x80237af4): the tubes seg[0..segs), `width` wide
-// and alpha-scaled by `alphaMul` at this distance, in `packed`; `shrink`
-// shortens tube 1 (the underglow's flag). Into `q`, which it returns past
-// what it wrote.
+// Builds one set of tubes as screen-facing capsules (two sides and two end caps each) and
+// returns the next free vertex. `width` is the half-width and `alphaMul` the alpha scale
+// for this set, `packed` its colour; `scale` and `fade` come from the distance. `shrink`
+// shortens tube 1, for the underglow (RenderNeon, 0x80237af4).
 static NeonVert* emitSet(NeonVert* q, const CarKitNeonSeg* seg, int segs, float width,
 		float alphaMul, u32 packed, bool shrink, const CarNeonView* v,
 		const float rot[3][3], const float origin[3], float scale, float fade) {
@@ -420,9 +413,8 @@ static NeonVert* emitSet(NeonVert* q, const CarKitNeonSeg* seg, int segs, float 
 	int alpha = (int)((float)(packed >> 24) * (fade * alphaMul));
 	if (alpha == 0)
 		return q;
-	// PORT: SPEED2.EXE's RenderNeon (0x60d996) doubles the tube's alpha
-	// before the clamp, where Speed.elf's (0x80237d88) takes it as it is. The
-	// PC is the base, and without it the tubes add half what they do there.
+	// PORT: the alpha is doubled as on the PC (SPEED2.EXE 0x60d996); the GameCube does
+	// not, and its tubes add half as much light.
 	alpha += alpha;
 	if (alpha >= NEON_CHAN_MAX)
 		alpha = NEON_CHAN_MAX;
@@ -442,8 +434,8 @@ static NeonVert* emitSet(NeonVert* q, const CarKitNeonSeg* seg, int segs, float 
 				B[j] -= e;
 			}
 		}
-		// The tube's direction on screen, then Q along it and P across it,
-		// both lying in the screen's plane.
+		// The tube's direction on screen, then Q along it and P across it, both in the
+		// screen's plane and `w` long.
 		float ax, ay, bx, by;
 		if (!screenPos(v, A, &ax, &ay) || !screenPos(v, B, &bx, &by))
 			continue;
@@ -463,6 +455,7 @@ static NeonVert* emitSet(NeonVert* q, const CarKitNeonSeg* seg, int segs, float 
 			c[0][j] = A[j];         c[1][j] = B[j];
 			c[2][j] = B[j] - P[j];  c[3][j] = A[j] - P[j];
 		}
+		// The two sides, then the caps at A and B.
 		q = quad(q, c, uvSide, rgba);
 		for (int j = 0; j < 3; j++) {
 			c[2][j] = B[j] + P[j];  c[3][j] = A[j] + P[j];
@@ -482,8 +475,7 @@ static NeonVert* emitSet(NeonVert* q, const CarKitNeonSeg* seg, int segs, float 
 	return q;
 }
 
-// The second call's colour: the alpha cut to `k` of itself (the int cast
-// RenderNeon packs back in), the colour as it is.
+// `packed` with its alpha scaled by `k`, for a set's second, wide pass.
 static u32 cutAlpha(u32 packed, float k) {
 	return (packed & 0xFFFFFFu) | ((u32)(int)((float)(packed >> 24) * k) << 24);
 }
@@ -493,10 +485,8 @@ void carneon_draw(const CarNeon* n, const C3D_Mtx* vp, const CarNeonView* v,
 		const float bayT[2]) {
 	if (!n || !s_texOk || !s_shader || !s_vbuf || !v || !v->fov)
 		return;
-	// RenderNeon (0x802377f0): which sets draw. The underglow with its
-	// part; the engine's with its part and the hood not shut, the trunk's
-	// with its part and the trunk not shut (its animation time is 0 shut,
-	// which fades the tubes out whatever retail's other trunk tests say).
+	// Which sets draw: the underglow with its part, the engine's and the trunk's with
+	// theirs and the panel at least partly open (RenderNeon, 0x802377f0).
 	const NeonColour* col = n->segs > 0 ? lookup(n->part) : NULL;
 	const float hoodT = bayT ? bayT[0] : 0.0f, trunkT = bayT ? bayT[1] : 0.0f;
 	const bool eng = n->engineSegs > 0 && hoodT > 0.0f && n->enginePart;
@@ -504,7 +494,7 @@ void carneon_draw(const CarNeon* n, const C3D_Mtx* vp, const CarNeonView* v,
 	if (!col && !eng && !trk)
 		return;
 
-	// 0x80237bbc: how far the eye is from the car, against the fov's distances.
+	// Distance fade and widening (0x80237bbc).
 	const float dx = origin[0] - v->eye[0], dy = origin[1] - v->eye[1],
 	            dz = origin[2] - v->eye[2];
 	const float d2 = dx * dx + dy * dy + dz * dz;
@@ -564,8 +554,8 @@ void carneon_draw(const CarNeon* n, const C3D_Mtx* vp, const CarNeonView* v,
 
 	C3D_CullFace(GPU_CULL_NONE);
 	C3D_AlphaTest(false, GPU_ALWAYS, 0);
-	// NEONBLUR is alphaBlendType 2 (additive) and writes no depth: the tubes
-	// test against the car and the street but never hide anything.
+	// Additive, and no depth written: the tubes are hidden by the car and the street but
+	// never hide anything themselves.
 	C3D_DepthTest(true, GPU_GREATER, GPU_WRITE_COLOR);
 	carneon_light_env(gain);
 	C3D_TexBind(0, &s_tex);

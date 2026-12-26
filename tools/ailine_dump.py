@@ -1,7 +1,7 @@
 # Builds race.c and trackroute.c on the PC and prints the AI line a race's
-# field drives (trackroute.h, TASKS.md #272): which posted TrackRoute each
-# stretch of the race route was matched to, as laterals across the race route.
-# Needs a host gcc -- devkitPro's MSYS2 one is used if gcc is not on PATH.
+# field drives (trackroute.h): which posted TrackRoute each stretch of the race
+# route was matched to, as laterals across the race route.
+# Needs a host gcc; devkitPro's MSYS2 one is used if gcc is not on PATH.
 #
 # Usage:
 #   python tools/ailine_dump.py <track> [--reverse] [--from M] [--to M] [--every N]
@@ -11,12 +11,10 @@
 #
 # --speed builds aidriver.c's cornering profile (aispeed_build) twice, once
 # along the racing line and once along the race route's own spline, and prints
-# what the field would be held to either way. That is the measurement behind
-# TASKS.md #272's "the limits come off a line no car drives": on the spline a
-# corner that is not on the AI's road still slows them, and a corner that is
-# does not. Comparing lap times from Azahar cannot answer it -- a driver
-# re-rolls its lookahead every 5 s, so two runs of the same race differ by
-# tens of seconds.
+# what the field would be held to either way: on the spline, a corner that is
+# not on the AI's road still slows them, and a corner that is does not. Lap
+# times cannot answer this, because a driver re-rolls its lookahead every 5 s
+# and two runs of the same race differ by tens of seconds.
 #
 # The data comes from "PC Files/TRACKS/ROUTESL4RA", the files the SD copy is
 # made from. The code is the shipping source, compiled as it is; <3ds.h> is
@@ -42,6 +40,7 @@ typedef int8_t s8; typedef int16_t s16; typedef int32_t s32; typedef int64_t s64
 typedef s32 Result; typedef u32 Handle;
 """
 
+# The driver compiled around the shipping sources; its argv is listed in main().
 MAIN_C = r"""
 #include <stdio.h>
 #include <stdlib.h>
@@ -142,6 +141,7 @@ def find_gcc():
 
 
 def build(out):
+    """Compile the driver and the game sources in `out`; (exe path, environment)."""
     os.makedirs(os.path.join(out, "inc"), exist_ok=True)
     with open(os.path.join(out, "inc", "3ds.h"), "w", encoding="utf-8") as f:
         f.write(STUB_3DS_H)
@@ -162,6 +162,7 @@ def build(out):
 
 
 def run(exe, env, track, reverse, frm, to, every, quiet, speed_class=None):
+    """Run it on one track and return what it printed."""
     paths = os.path.join(DATA, "Paths%d.bin" % track)
     routes = os.path.join(DATA, "Routes%d%s.bin" % (track, "B" if reverse else "F"))
     argv = [exe, paths, routes, str(track), "1" if reverse else "0",

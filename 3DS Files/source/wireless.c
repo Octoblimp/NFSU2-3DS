@@ -1,4 +1,5 @@
-// wireless -- the local wireless link over UDS: see wireless.h.
+// The local wireless link over UDS: making, finding, joining and leaving the network, and
+// passing packets between it and each console's wlproto link. See wireless.h.
 
 #include "wireless.h"
 
@@ -9,18 +10,19 @@
 #define SHAREDMEM      0x3000     // udsInit's, 0x1000-aligned
 #define SCAN_BUF       0x4000
 #define STATUS_POLL_MS 250        // the status read even with no event
-#define JOIN_QUIET_MS  (2 * WL_TIMEOUT_MS)   // joined, and nothing heard
-#define PULLS_A_PUMP   128        // seven clients' packets and more
+#define JOIN_QUIET_MS  (2 * WL_TIMEOUT_MS)   // a new peer never heard is lost
+#define PULLS_A_PUMP   128        // most packets read in one wireless_pump
 
-// The beacon's appdata: the tag, wlproto's version, the length of the
-// caller's bytes, then those.
+// The beacon's appdata starts with this tag, wlproto's version and the length of the
+// caller's bytes, which follow.
 static const uint8_t kTag[4] = { 'N', 'F', 'U', '2' };
 #define APPDATA_HEAD 6
 
-// Every network of the port's has this one: the beacon's comm ID and the
-// tag already keep other games out.
+// The same for every network of the port's. It is not a secret: the beacon's comm ID and
+// tag are what keep other games out.
 static const char kPassphrase[] = "NFSU2-3DS local race";
 
+// One other console. A place outlives its console (alive 0), so the race can tell who went.
 typedef struct Peer {
     uint16_t node;
     int      alive;
@@ -35,19 +37,19 @@ static struct {
     int                 up;
     int                 network;      // made or joined
     int                 host;
-    int                 open;         // the host's: lets clients in
-    int                 rejoin;       // and those lost back (37g-2)
+    int                 open;         // the host's: lets new clients in
+    int                 rejoin;       // the host's: lets lost ones back in
     WirelessRejoinFn    rejoinOk;
     udsBindContext      bind;
     WirelessState       state;
     uint16_t            self;
     char                selfName[WIRELESS_NAME_MAX];   // read once per network
-    uint16_t            goneMask;     // the host's: nodes let go, still on
+    uint16_t            goneMask;     // the host's: nodes let go but still in the status
     uint8_t             hostMac[6];   // a client's host, from its join
     int                 hostKnown;
     char                hostName[WIRELESS_NAME_MAX];
     int                 rejoins;      // tries since the host was lost
-    int                 deaf;         // the test's: hears and sends nothing
+    int                 deaf;         // wireless_test_deaf: hears and sends nothing
     uint32_t            deafUntil;
     Peer                peers[WIRELESS_MAX_PEERS];
     int                 numPeers;     // places taken, in the order they came
@@ -64,7 +66,7 @@ static uint8_t s_scanBuf[SCAN_BUF];
 
 #define LOG(...) do { if (W.log) W.log(__VA_ARGS__); } while (0)
 
-// The test's deafness (wireless_test_deaf), over once its time is.
+// Whether wireless_test_deaf's silence is still on; ends it once its time is up.
 static int deaf(void)
 {
     if (W.deaf && (int32_t)(W.now - W.deafUntil) >= 0) {
@@ -74,7 +76,7 @@ static int deaf(void)
     return W.deaf;
 }
 
-// Each link's ctx is its console's node.
+// A link's `send`. Its ctx is the node number of the console it talks to.
 static void send_packet(void *ctx, const uint8_t *buf, size_t n)
 {
     uint16_t node = (uint16_t)(uintptr_t)ctx;
@@ -105,6 +107,7 @@ static void clear_peers(void)
 }
 
 static Peer *add_peer(uint16_t node, const char *name)
+// A place and a fresh link for a new console, NULL when every place is a live one's.
 {
     Peer *p = NULL;
     int   i;
@@ -112,7 +115,7 @@ static Peer *add_peer(uint16_t node, const char *name)
     if (W.numPeers < WIRELESS_MAX_PEERS) {
         p = &W.peers[W.numPeers++];
     } else {
-        // Every place taken: the first of a console that went.
+        // Every place is taken: reuse the first whose console went.
         for (i = 0; i < W.numPeers && p == NULL; i++)
             if (!W.peers[i].alive)
                 p = &W.peers[i];
@@ -140,8 +143,8 @@ static Peer *alive_peer(uint16_t node)
     return NULL;
 }
 
-// The host sends a client that went quiet off the network, and takes
-// no node it has let go for a new one until the status has it gone.
+// Marks a peer gone. The host also takes it off the network (`eject`) and remembers its
+// node, so it isn't taken for a new client before the status shows it gone.
 static void peer_lost(Peer *p, const char *why, int eject)
 {
     p->alive = 0;
@@ -178,7 +181,7 @@ int wireless_start(WirelessLogFn log, uint32_t nowMs)
     return 1;
 }
 
-#define NETWORK_STATE_DISABLED 7
+#define NETWORK_STATE_DISABLED 7   // the shared page's value with wireless turned off
 
 int wireless_radio_off(void)
 {
@@ -229,7 +232,7 @@ int wireless_host(int consoles, const void *appdata, size_t n)
     r = udsSetApplicationData(beacon, APPDATA_HEAD + n);
     if (R_FAILED(r))
         LOG("wireless: udsSetApplicationData %08lx", (unsigned long)r);
-    // No spectators: the race is its consoles' alone.
+    // No spectators: only the racing consoles belong on the network.
     udsEjectSpectator();
     LOG("wireless: hosting for %d", consoles);
     return 1;
@@ -307,8 +310,8 @@ int wireless_scan(WirelessHost *out, int max)
         h->scanIndex   = (int)i;
         count++;
     }
-    // What the scans see, each time it changes: a host the joiner never
-    // takes shows here as not the port's, or full.
+    // Log what the scan saw when it changes, so a host that never gets listed can be told
+    // apart as not the port's, or full.
     if ((int)W.numScan != lastSeen || count != lastCount
         || foreign != lastForeign || full != lastFull) {
         lastSeen    = (int)W.numScan;
@@ -345,7 +348,7 @@ int wireless_join(int scanIndex)
     W.statusAt = W.now - STATUS_POLL_MS;
     clear_peers();
     add_peer(UDS_HOST_NETWORKNODEID, name);
-    // Its host, to find again should it be lost (37g-2).
+    // Remember the host, for wireless_rejoin.
     memcpy(W.hostMac, W.scan[scanIndex].network.host_macaddress,
            sizeof W.hostMac);
     memcpy(W.hostName, name, sizeof W.hostName);
@@ -367,7 +370,7 @@ int wireless_rejoin(void)
         return 0;
     if (W.rejoins++ == 0)
         LOG("wireless: looking for \"%s\" again", W.hostName);
-    // Off the network the host sent it from, with nothing of it kept.
+    // Leave the old network first, keeping nothing of it.
     if (W.network) {
         udsDisconnectNetwork();
         udsUnbind(&W.bind);
@@ -420,8 +423,12 @@ void wireless_test_deaf(uint32_t ms)
 
 void wireless_leave(void)
 {
-    if (!W.network)
+    if (!W.network) {
+        // A failed wireless_rejoin() has left the network already but still reads as lost.
+        if (W.state == WIRELESS_LOST)
+            W.state = WIRELESS_IDLE;
         return;
+    }
     if (W.host)
         udsDestroyNetwork();
     else
@@ -439,9 +446,9 @@ void wireless_leave(void)
     LOG("wireless: left");
 }
 
-// A console back in a race (37g-2): the place of one lost with its name
-// (and seed, when both have one), which the race still holds for, with a
-// new link.
+// Gives a console that dropped out of a race its old place back, with a new link. It must
+// have the same name (and friend code seed, when both are known), and the race must still
+// be holding for it. NULL when no place matches.
 static Peer *take_back(uint16_t node, const char *name, uint64_t seed)
 {
     int i;
@@ -469,8 +476,8 @@ static Peer *take_back(uint16_t node, const char *name, uint64_t seed)
     return NULL;
 }
 
-// A client new to the host's network: a place with a link, while it is
-// open; once it is closed, out again, unless the race takes it back.
+// A new node on the host's network. It gets a place while the network is open; after that
+// it is sent away, unless take_back() finds it the place it lost.
 static void client_came(uint16_t node)
 {
     udsNodeInfo info;
@@ -504,9 +511,9 @@ static void client_came(uint16_t node)
         (unsigned long long)seed);
 }
 
-// Who is on the network: the host gives each client that comes a place
-// and marks each that goes; a client marks the link lost when the host's
-// node goes.
+// Follows who is on the network. The host adds the clients that came and marks those that
+// went; a client marks its link lost when the host's node goes. Runs on a status event, and
+// every STATUS_POLL_MS without one.
 static void read_status(void)
 {
     udsConnectionStatus st;
@@ -550,8 +557,7 @@ static void read_status(void)
     }
 }
 
-// The receive queue anew (see wireless_pump): the bind made with the
-// network, made again on its channel.
+// Drops the receive queue by binding again, for a frame that can't be pulled off it.
 static void rebind(void)
 {
     Result r;
@@ -575,8 +581,8 @@ void wireless_pump(uint32_t nowMs)
     if (!W.network)
         return;
     read_status();
-    // What came, each packet to its sender's link; anything from a node
-    // with none, or one that has gone, is let go.
+    // Hand each packet that came to its sender's link. Those from a node that isn't a
+    // live peer are dropped.
     for (i = 0; i < PULLS_A_PUMP; i++) {
         size_t   got = 0;
         uint16_t src = 0;
@@ -588,12 +594,10 @@ void wireless_pump(uint32_t nowMs)
             if (W.stats.pullErrors <= 8 || W.stats.pullErrors % 300 == 0)
                 LOG("wireless: udsPullPacket %08lx (%lu so far)",
                     (unsigned long)r, (unsigned long)W.stats.pullErrors);
-            // #321b: a frame too big for the buffer stays at the head of
-            // the queue (Azahar does not pop it) and every pull after it
-            // fails. A new bind drops the queue; wlproto sends again
-            // whatever went unacked. (The case seen, a client's zero-length
-            // LEAVE, failed again on every bind: lanlobby's send_to now
-            // never sends an empty message.)
+            // A frame too big for the buffer stays at the head of the queue (Azahar does
+            // not pop it), so every later pull would fail too. Binding again drops the
+            // queue, and wlproto resends whatever was not acked. An empty message does
+            // the same on every bind, so none may be sent (lanlobby.c's send_to).
             if (R_DESCRIPTION(r) == RD_TOO_LARGE)
                 rebind();
             break;
@@ -610,6 +614,7 @@ void wireless_pump(uint32_t nowMs)
         wl_link_packet_in(&p->link, s_in, got);
     }
     for (i = 0; i < W.numPeers; i++) {
+        // Tick the links, which sends, and drop the peers that have gone quiet.
         Peer *p = &W.peers[i];
 
         if (!p->alive)

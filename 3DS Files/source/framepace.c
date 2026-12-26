@@ -1,5 +1,5 @@
-// framepace.c -- the world's frames paced on the present, not on a fresh
-// vblank (framepace.h, TASKS.md #349, #352).
+// framepace.c -- paces the world's frames on the present rather than on a fresh
+// vblank. See framepace.h.
 #include <3ds.h>
 #include <citro3d.h>
 
@@ -7,11 +7,13 @@
 
 bool g_framePace = true;
 
+// citro3d's own functions; the linker's --wrap sends every call to the __wrap_
+// versions below.
 bool __real_C3D_FrameBegin(u8 flags);
 void __real_C3D_FrameEnd(u8 flags);
 
 static bool s_paced;       // the open frame was begun without C3D_FrameSync()
-static u64  s_waitTicks;
+static u64  s_waitTicks;   // spent in __wrap_C3D_FrameEnd's wait since last taken
 
 // Linear blocks whose free waits for the GPU (framepace_free_after_gpu).
 #define DEFER_MAX 16
@@ -42,8 +44,7 @@ void framepace_free_after_gpu(void* p)
 	if (!p)
 		return;
 	if (s_deferN == DEFER_MAX) {
-		// Never reached (the movie player hands over 7 at most); freeing now
-		// is the old behaviour.
+			// Not expected: the movie player hands over 7 at most.
 		linearFree(p);
 		return;
 	}

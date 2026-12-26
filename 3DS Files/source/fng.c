@@ -1,4 +1,6 @@
-﻿#include "fng.h"
+﻿// Parser for the game's .fng frontend screens (menus, dialogs, HUD) into a flat
+// widget list. See fng.h for the format notes and what each field means.
+#include "fng.h"
 #include <math.h>
 #include <string.h>
 #include "ffn.h"
@@ -9,6 +11,7 @@ typedef struct {
 	u32 nameOffset; // byte offset into the RsNm blob captured by this package's Res\xCC chunk
 } FngResRecord;
 
+// Working state of one fng_parse() call.
 typedef struct {
 	FngResRecord records[FNG_MAX_RES_RECORDS];
 	int recordCount;
@@ -25,15 +28,10 @@ typedef struct {
 #define FNG_SCRIPT_INIT 0x001744B3u // FEHashUpper("INIT")
 #define FNG_SCRIPT_HIDE 0x0016A259u // FEHashUpper("HIDE")
 
-// C port of the real engine's LoadResources__5cFEngP9FEPackagelP17FEResourceRequest
-// (Speed_gekko_import.elf @ 8014d644), decompiled to find where a resource record's
-// texture-pack hash (FEObject+0x24, consumed by GetTextureInfo/RenderImage) actually
-// comes from -- it's NOT the RsRq record's on-disk `hash` field (that's a different,
-// package-local hash; the real field4/field5 the engine copies into +0x24/+0x28 are
-// always 0 on disk, populated only at load time by this exact routine). The engine:
-// GetBaseName(name) [strips path AND extension] -> ToUpper -> bStringHash. Confirmed
-// against real bytes: hashing "U2_Menu_Box.tga" this way gives 0xa67c3fe2, which is
-// exactly GLOBALB.BUN's stored texture-pack hash for its "U2_MENU_BOX" entry.
+// Hash the texture packs are keyed by (retail bStringHash). An image's texture is
+// found by hashing its upper-cased base name, as the engine does at load
+// (FEngine LoadResources, Speed.elf 0x8014d644). The RsRq record's own `hash`
+// field is a package-local one and won't find anything.
 static u32 b_string_hash(const char* s) {
 	u32 h = (u32)-1;
 	for (const unsigned char* p = (const unsigned char*)s; *p; p++)
@@ -41,18 +39,16 @@ static u32 b_string_hash(const char* s) {
 	return h;
 }
 
-// True for a resource record naming one of the engine's `.ffn` bitmap fonts.
-// Font records are kind=2 in the RsRq table, but the kind field isn't carried
-// into FngResRecord, and the name suffix is just as authoritative.
+// True for a resource record naming one of the engine's `.ffn` bitmap fonts. The
+// record's kind field (2 for fonts) isn't kept, and the suffix says the same.
 static bool name_is_font(const char* name) {
 	size_t n = strlen(name);
 	return n >= 4 && (strcmp(name + n - 4, ".ffn") == 0 || strcmp(name + n - 4, ".FFN") == 0);
 }
 
-// Point size out of a font record's own name: the last run of digits before
-// the extension. "ConduitMdITC_TT21i.ffn" -> 21, "ConduitMdITC_TT14i.ffn" ->
-// 14. Returns 0 when the name carries no digits, which the caller treats as
-// "fall back to the flat menu scale" rather than as a size of zero.
+// Point size from a font record's name, its last run of digits:
+// "ConduitMdITC_TT21i.ffn" -> 21. 0 when there are none, which the caller takes
+// as "use the flat menu scale".
 static u16 font_point_size(const char* name) {
 	size_t n = strlen(name);
 	if (n >= 4)
@@ -69,9 +65,9 @@ static u16 font_point_size(const char* name) {
 	return v;
 }
 
+// Texture hash for a resource name: directory and extension stripped, upper-cased.
 static u32 resource_texture_hash(const char* name) {
-	// GetBaseName__FPcPCc: strip directory (last '\' or '/'), then strip
-	// extension (from the last '.' onward), leaving the bare base name.
+	// Base name (retail GetBaseName).
 	const char* base = name;
 	for (const char* p = name; *p; p++) {
 		if (*p == '\\' || *p == '/')
@@ -88,7 +84,7 @@ static u32 resource_texture_hash(const char* name) {
 			break;
 		}
 	}
-	// bToUpper__FPc: ASCII a-z -> A-Z only.
+	// ASCII a-z only, as retail bToUpper.
 	for (size_t i = 0; buf[i]; i++) {
 		if ((unsigned char)(buf[i] - 'a') < 26)
 			buf[i] &= 0x5f;
@@ -118,8 +114,8 @@ static bool tag2_is(const u8* payload, const char* tag) {
 	return payload[0] == tag[0] && payload[1] == tag[1];
 }
 
-// Outer chunk format: [FourCC:4][Length(LE u32, payload-only):4][Payload],
-// siblings found by linear scan. `handle` is called once per sibling chunk.
+// Calls `handle` for each sibling chunk in [start, end). A chunk is
+// [FourCC:4][payload length, LE u32:4][payload].
 typedef void (*ChunkHandler)(const u8* buf, size_t pstart, size_t pend, const u8* tag, FngParseState* st);
 
 static void walk_chunks(const u8* buf, size_t start, size_t end, FngParseState* st, ChunkHandler handle) {
@@ -136,8 +132,9 @@ static void walk_chunks(const u8* buf, size_t start, size_t end, FngParseState* 
 	}
 }
 
-// Parses one ObjD entry's inner Tag(2)/Len(u16)/Payload TLV stream into a new
-// FngWidget appended to st->screen.
+// Parses one ObjD entry, a run of [Tag:2][Length:u16][Payload] records, into a new
+// widget on the screen. The Res\xCC table has to have been walked already, or the
+// widget's resource index can't be resolved.
 static void parse_objd(const u8* payload, size_t n, FngParseState* st) {
 	st->curWidget = -1;
 	if (st->screen->widgetCount >= FNG_MAX_WIDGETS)
@@ -146,9 +143,6 @@ static void parse_objd(const u8* payload, size_t n, FngParseState* st) {
 	FngWidget* w = &st->screen->widgets[st->screen->widgetCount++];
 	memset(w, 0, sizeof(*w));
 	w->parentIndex = -1;
-	// resourceIndex is resolved against st->records after the whole file has
-	// been walked (the OP tag and the Res\xCC table can appear in either
-	// order relative to each other at the outer-container level).
 	bool hasResourceIndex = false;
 	u16 resourceIndex = 0;
 
@@ -167,18 +161,11 @@ static void parse_objd(const u8* payload, size_t n, FngParseState* st) {
 				w->type = (int)read_u32(data, 0);
 		} else if (tag2_is(tag, "OP")) {
 			if (length >= 16) {
-				// OP's first two fields are NOT x/y screen coordinates --
-				// confirmed by decompile (ReadObjectTags writes them to
-				// FEObject+0xc, a GUID used for cross-package reference
-				// lookup, and +0x10, shared with the separate Oh tag). Real
-				// position/size live in the SA tag below. The +0xc GUID is
-				// what a child object's PA tag (below) references as its
-				// parent -- captured here so fng_parse() can resolve real
-				// parent-child links after the whole screen is walked.
+				// Not a position, whatever the name suggests: a GUID (what a
+				// child's PA tag names as its parent), then the name hash that
+				// screen code finds the widget by.
 				w->guid = read_u32(data, 0);
 				w->hasGuid = true;
-				// +4 is the object's name hash (see fng.h): the handle screen
-				// code addresses an authored widget by at runtime.
 				w->objHash = read_u32(data, 4);
 				w->hasObjHash = true;
 				w->flags = read_u32(data, 8);
@@ -187,23 +174,18 @@ static void parse_objd(const u8* payload, size_t n, FngParseState* st) {
 				hasResourceIndex = true;
 			}
 		} else if (tag2_is(tag, "PA")) {
-			// Parent: payload is a GUID, resolved via FindObjectByGUID at
-			// load time (confirmed by decompile -- see fng.h). Resolved
-			// to a widget index by fng_parse() below, once every
-			// widget's own GUID (above) has been collected.
+			// Parent GUID. resolve_parents() turns it into an index once every
+			// widget's own GUID is known.
 			if (length >= 4) {
 				w->parentGuid = read_u32(data, 0);
 				w->hasParentGuid = true;
 			}
 		} else if (tag2_is(tag, "SA")) {
-			// See fng.h: SA's payload is copied verbatim into the object's
-			// track-data buffer; Position (Vector3) is at +0x1c, Size
-			// (Vector3) at +0x38. Position is (X, Y, depth) -- +0x20 is the
-			// on-screen vertical axis and +0x24 is z-order, not the reverse
-			// (fng.h's comment block has the shipped-data evidence).
+			// The object's track data, copied verbatim by the engine: color,
+			// position, rotation, size. +0x20 is the vertical axis and +0x24 the
+			// z-order (see fng.h).
 			if (length >= 0x10) {
-				// Color track (see fng.h): an FEColor, four u32 channels
-				// in B,G,R,A order.
+				// Color: four u32 channels in B,G,R,A order.
 				w->colorB = (u8)read_u32(data, 0x00);
 				w->colorG = (u8)read_u32(data, 0x04);
 				w->colorR = (u8)read_u32(data, 0x08);
@@ -217,8 +199,7 @@ static void parse_objd(const u8* payload, size_t n, FngParseState* st) {
 				w->hasPos = true;
 			}
 			if (length >= 0x38) {
-				// Rotation quaternion (see fng.h), reduced to the
-				// screen-plane 2x2 of its rotation matrix.
+				// Rotation quaternion, reduced to the screen-plane 2x2 of its matrix.
 				float qx = read_float(data, 0x28);
 				float qy = read_float(data, 0x2c);
 				float qz = read_float(data, 0x30);
@@ -241,29 +222,24 @@ static void parse_objd(const u8* payload, size_t n, FngParseState* st) {
 				w->hasStringHash = true;
 			}
 		} else if (tag2_is(tag, "Sj")) {
-			// Justification bits -- see fng.h's FngWidget::justify comment.
+			// Justification bits, see FngWidget.justify.
 			if (length >= 4) {
 				w->justify = read_u32(data, 0);
 				w->hasJustify = true;
 			}
-		} else if (tag2_is(tag, "Sw")) {
+		} else if (tag2_is(tag, "Sw")) { // word-wrap width
 			if (length >= 4) {
 				w->maxWidth = read_u32(data, 0);
 				w->hasMaxWidth = true;
 			}
-		} else if (tag2_is(tag, "Sl")) {
+		} else if (tag2_is(tag, "Sl")) { // extra line spacing
 			if (length >= 4) {
 				w->leading = (s32)read_u32(data, 0);
 				w->hasLeading = true;
 			}
 		} else if (tag2_is(tag, "St")) {
-			// Literal UTF-16LE string embedded directly in this widget's
-			// ObjD entry -- real on-disk data, not resolved via SH/
-			// English.bin. See fng.h's FngWidget.literalText comment (only
-			// confirmed use case so far: LS_LangSelect.fng's "French"
-			// option, whose SH hash has no English.bin entry). Plain
-			// UTF-16LE->ASCII decode, truncated at the first NUL code unit
-			// or the literalText buffer size, whichever comes first.
+			// Literal UTF-16LE text, for strings that can't come from a language
+			// file (see FngWidget.literalText). Reduced to ASCII.
 			size_t chars = length / 2;
 			size_t maxChars = sizeof(w->literalText) - 1;
 			size_t i;
@@ -285,8 +261,8 @@ static void parse_objd(const u8* payload, size_t n, FngParseState* st) {
 			if (st->nameBlob && nameOff < st->nameBlobLen) {
 				const char* name = (const char*)st->nameBlob + nameOff;
 				if (name_is_font(name)) {
-					// See fng.h: a font record is a point-size selector, not a
-					// texture. Deliberately does NOT set hasResourceRef.
+					// A font picks a point size and is not a texture, so
+					// hasResourceRef stays false.
 					w->hasFontRef = true;
 					w->fontPointSize = font_point_size(name);
 					w->fontNameHash = ffn_name_hash(name);
@@ -296,14 +272,13 @@ static void parse_objd(const u8* payload, size_t n, FngParseState* st) {
 				}
 			}
 		}
-		// else: out of range, or the 0xFFFF cross-package sentinel -- leave
-		// hasResourceRef false (see fng.h's hierarchy/cross-package note).
+		// else: out of range, or 0xFFFF for a resource in another package.
 	}
 }
 
-// Parses the Res\xCC chunk's RsRq record table (24-byte records:
-// {hash, nameOffset, kind, field3, field4, field5}, see
-// docs/formats/frontend-menu-re.md / tools/fng_parse.py's parse_res()).
+// Handles the children of the Res\xCC chunk: RsNm, the name blob, and RsRq, the
+// table of 24-byte records {hash, nameOffset, kind, field3, field4, field5}. See
+// docs/formats/frontend-menu-re.md.
 static void parse_res_child(const u8* buf, size_t pstart, size_t pend, const u8* tag, FngParseState* st) {
 	static const u8 TAG_RsNm[4] = {'R', 's', 'N', 'm'};
 	static const u8 TAG_RsRq[4] = {'R', 's', 'R', 'q'};
@@ -327,25 +302,24 @@ static void parse_res_child(const u8* buf, size_t pstart, size_t pend, const u8*
 	}
 }
 
-// One Scrp chunk: the same [Tag:2][Length:2][Payload] records as ObjD, read
-// the way FEPackageReader::ReadScriptTags (0x8013c44c) reads them, for the one
-// thing this port needs out of them -- which members the tracks drive. "Sh"
-// opens a script and zeroes the running offset; each "FI" opens a track whose
-// LongOffset defaults to that running offset, which then advances by the
-// track's ParamSize / 4; a "To" after it overrides the offset with its first
-// byte.
+// Reads one Scrp (animation script) chunk, the same [Tag:2][Length:2][Payload]
+// records as ObjD (retail FEPackageReader::ReadScriptTags, 0x8013c44c). The port
+// doesn't run scripts; this only collects three things:
+//   - which members the tracks drive (scriptTrackMask);
+//   - whether INIT leads to the object being hidden (initHides);
+//   - the Color track of a looping INIT, as on the loading screens' dots.
 //
-// Key data ("Kd") is kept for one kind of track: the Color track of an INIT
-// script that loops, the loading screens' dots. ReadScriptTags makes INIT
-// (0x1744B3) the object's current script, so it plays from the moment the
-// package is up, and FEPackage::UpdateObject (0x8013958C) wraps the time of a
-// script whose Sh flags & 3 are 1 by its length. Sh is {hash, length ms,
-// flags, track count}; FI is {param type, param size, interp type, interp
-// action, u32 track length}. A Kd row is the u32 time and the param's values:
-// the first row, stamped 0xFFFFFFFF, is the base, and every later row is a
-// key holding deltas from it. Only linear tracks (interp 1 or 3,
-// FEKeyInterp 0x801401EC) with two keys or more are kept; the rest of the Kd
-// data is skipped.
+//   Sh  opens a script: {hash, length ms, flags, track count}. Flags & 3 == 1
+//       means it loops. INIT plays from the moment the package is up.
+//   FI  opens a track: {u8 param type, param size, interp type, interp action,
+//       u32 length}. It drives the member at the running offset, which then
+//       advances by param size / 4.
+//   To  overrides that offset with its first byte.
+//   Sc  names the script to run after this one.
+//   Kd  key rows of {u32 time, values}. The first row, stamped 0xFFFFFFFF, is the
+//       base; the others hold deltas from it.
+//
+// Only linear color tracks (interp 1 or 3) with two keys or more are kept.
 static void parse_scrp(const u8* payload, size_t n, FngParseState* st) {
 	if (st->curWidget < 0)
 		return;
@@ -393,13 +367,13 @@ static void parse_scrp(const u8* payload, size_t n, FngParseState* st) {
 			st->initChainsHide[st->curWidget] = 1;
 		} else if (tag2_is(tag, "Kd") && shHash == FNG_SCRIPT_HIDE && track == 0 &&
 				fiType == 6 && fiSize == 16 && length >= 20) {
-			// FEColor's base row {time, B, G, R, A}: HIDE's alpha.
+			// Base row {time, B, G, R, A}: does HIDE take alpha to 0?
 			if (read_u32(data, 16) == 0)
 				st->hideClearsAlpha[st->curWidget] = 1;
 		} else if (tag2_is(tag, "Kd") && track == 0 && fiType == 6 && fiSize == 16 &&
 				shHash == 0x1744B3u && (shFlags & 3) == 1 && shLen > 0 && shLen <= 0xFFFF &&
 				fiLen <= 0xFFFF && (fiInterp == 1 || fiInterp == 3) && w->loopColorKeys == 0) {
-			// FEColor's track: rows of {time, B, G, R, A}.
+			// Looping INIT color track: rows of {time, B, G, R, A}.
 			FngScreen* s = st->screen;
 			const int keys = length / 20 - 1;
 			if (keys >= 2 && keys <= 255 && s->colorKeyCount + keys <= FNG_MAX_COLOR_KEYS) {
@@ -428,6 +402,7 @@ static void parse_scrp(const u8* payload, size_t n, FngParseState* st) {
 
 static void walk(const u8* buf, size_t start, size_t end, FngParseState* st);
 
+// Dispatches one chunk: descends into containers, parses the ones we need.
 static void walk_child(const u8* buf, size_t pstart, size_t pend, const u8* tag, FngParseState* st) {
 	static const u8 TAG_FEn[4] = {'F', 'E', 'n', 0xE7};
 	static const u8 TAG_ObjCC[4] = {'O', 'b', 'j', 0xCC};
@@ -445,22 +420,18 @@ static void walk_child(const u8* buf, size_t pstart, size_t pend, const u8* tag,
 	} else if (memcmp(tag, TAG_Scrp, 4) == 0) {
 		parse_scrp(buf + pstart, pend - pstart, st);
 	} else if (memcmp(tag, "MsgR", 4) == 0 && st->curWidget >= 0) {
-		// Only whether the object has one (FngWidget.hasMsgResp); the
-		// responses themselves are not read.
+		// Only whether the object has one; the responses themselves are not read.
 		st->screen->widgets[st->curWidget].hasMsgResp = true;
 	}
-	// PkHd/TypS/PkgR/Targ/LibL/LibR: not needed for this render
-	// pass (see fng.h) -- skipped.
+	// PkHd/TypS/PkgR/Targ/LibL/LibR aren't needed for drawing.
 }
 
 static void walk(const u8* buf, size_t start, size_t end, FngParseState* st) {
 	walk_chunks(buf, start, end, st, walk_child);
 }
 
-// A widget's PA tag can reference a GUID belonging to a widget declared
-// later in the file, so parent links can only be resolved once every
-// widget's own OP-tag GUID has been collected -- a post-pass over the fully
-// parsed flat widget list.
+// Links each widget to its parent. Done after the whole file is parsed, because
+// a widget can name a parent that is declared later.
 static void resolve_parents(FngScreen* screen) {
 	for (int i = 0; i < screen->widgetCount; i++) {
 		FngWidget* w = &screen->widgets[i];
@@ -492,15 +463,12 @@ bool fng_parse(const u8* buf, size_t len, FngScreen* out) {
 	return true;
 }
 
-// FEInterpLinear (Speed.elf 0x80140318) over a looping INIT Color track (see
-// parse_scrp). The script's time wraps at its length (FEPackage::UpdateObject
-// 0x8013958C). GetDeltaKeyAt finds the first key at or after it, else the last.
-// Between two keys the deltas are lerped. Past the last key or before the first,
-// the interp action decides:
+// Plays a looping INIT color track kept by parse_scrp() (retail FEInterpLinear,
+// Speed.elf 0x80140318). Time wraps at the script's length, and deltas are
+// lerped between keys. Outside the keys the track's interp action decides:
+//   - 0 holds the end key;
 //   - 1 runs on from the last key to the first across the track's length;
-//   - 2 runs the time back from the track's end;
-//   - 0 holds the end key.
-// FELerpColor adds the result to the base row.
+//   - 2 runs the time back from the track's end.
 bool fng_loop_color(const FngScreen* s, const FngWidget* w, u32 ms, u8 out[4]) {
 	if (!w->loopColorKeys || !w->loopColorMs)
 		return false;
@@ -511,6 +479,7 @@ bool fng_loop_color(const FngScreen* s, const FngWidget* w, u32 ms, u8 out[4]) {
 	if (w->loopColorAction == 2 && t > len)
 		t = 2 * len - t;
 	int j = 0;
+	// j: the first key at or after t, else the last one.
 	while (j < n - 1 && k[j].t < t)
 		j++;
 	const FngColorKey* a = &k[j];

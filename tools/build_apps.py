@@ -51,9 +51,11 @@ ICONS = os.path.join(TOOLS, "app_icons")       # tools/make_app_icons.py draws t
 IN_APP = os.path.isdir(os.path.join(ROOT, "_internal"))
 DEFAULT_OUT = (os.path.join(os.path.dirname(ROOT), os.path.basename(ROOT) + " (rebuilt)") if IN_APP
                else os.path.join(ROOT, "PC Apps", "NFSU2-3DS Tools"))
+# What source/ needs beyond tool_files(), to rebuild the apps from it.
 SOURCE_EXTRA = ["build_apps.py", "make_app_icons.py", "nfsu2_mods.pyw", "nfsu2_setup.pyw",
                 os.path.join("src", "dspenc.c")]
 NIS = os.path.join(TOOLS, "re", "nis")
+# Frozen into the exes by name: the packers that import them are not analysed.
 THIRD_PARTY = ["numpy", "PIL", "PIL.Image", "lz4", "lz4.block", "lz4.frame", "pefile", "unicorn",
                "capstone", "tkinter", "concurrent.futures"]
 
@@ -85,6 +87,8 @@ def tool_files():
 
 
 def spec_text(work, icons, mods):
+    """The PyInstaller spec: three exes sharing one _internal folder. `mods` are
+    the tools' own module names, which stay out of the archive."""
     app = os.path.join(TOOLS, "nfsu2_app.py")
     exes = []
     for key, console in (("cli", True), ("setup", False), ("mods", False)):
@@ -110,11 +114,10 @@ coll = COLLECT(*exes, a.binaries, a.datas, strip=False, upx=False, name="app")
 
 
 def no_cfg(exe):
-    """Clears Control Flow Guard on a built exe. PyInstaller's launcher has
-    it on and python.exe does not; with it on, Windows checks every longjmp
-    target, and unicorn's (QEMU's, in a MinGW DLL that registers none) fail
-    that check: huff.py, so car_pack and everything that reads compressed
-    car data, died with 0xC0000409 the moment SPEED2.EXE's decoder ran."""
+    """Clears Control Flow Guard on a built exe. PyInstaller's launcher has it
+    on and python.exe does not. With it on, Windows checks every longjmp target
+    and unicorn's fail (its MinGW DLL registers none), so huff.py, and every
+    packer that reads compressed car data, dies with 0xC0000409."""
     import pefile
     pe = pefile.PE(exe, fast_load=True)
     off = pe.OPTIONAL_HEADER.get_field_absolute_offset("DllCharacteristics")
@@ -126,6 +129,7 @@ def no_cfg(exe):
 
 
 def ffmpeg_exe():
+    """The ffmpeg to bundle; refuses one without libx264."""
     p = toolbin.find("ffmpeg")
     if not os.path.isfile(p):
         raise SystemExit("ffmpeg (with libx264) is needed to bundle; put it on PATH")
@@ -137,8 +141,8 @@ def ffmpeg_exe():
 
 
 def copy_bins(dst):
-    """bin/: dspenc, vgmstream-cli (with its DLLs) and ffmpeg, as toolbin.py
-    looks for them beside a frozen app."""
+    """bin/: dspenc, vgmstream-cli (with its DLLs), ffmpeg and tex3ds, laid out
+    as toolbin.py looks for them beside a frozen app."""
     b = os.path.join(dst, "bin")
     os.makedirs(b, exist_ok=True)
     dsp = toolbin.find("dspenc")
@@ -310,6 +314,7 @@ def main():
     if os.name == "nt":
         for key in NAMES:
             no_cfg(os.path.join(out, NAMES[key] + ".exe"))
+    # The packers' sources, run from _internal/tools.
     td =os.path.join(out, "_internal", "tools")
     for f in files:
         rel = os.path.relpath(f, TOOLS)

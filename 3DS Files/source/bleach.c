@@ -1,14 +1,11 @@
-// Bleach Bypass (TASKS.md #326): SPEED2.EXE's g_BleachByPassEnable
-// (DAT_00870d00, +0x50). See bleach.h.
+// Bleach Bypass: the greyed, higher-contrast colour grade retail lays over the
+// in-game view (g_BleachByPassEnable, DAT_00870d00 +0x50). See bleach.h.
 //
-// What the PC does. FUN_005caad0, at the end of the in-game view, calls
-// FUN_005c68d0(p), p = 0.2 + (1 - 0.2) x (0x7ff180, 0x7ff184), x the view's
-// camera's +0x188 when its +0x30 is set and 0 otherwise in a race or free
-// roam (0.8 in the frontend). That sets the curves' strengths
-// c0..c3 = 0.5 + (0.2 - 0.5) p (0x7ff12c.., 0x7ff13c..) and the tint's
-// k = 0.25 p (0x7ff128; DAT_008708ec is never written), rebuilds the 32x32
-// gain map when they change (FUN_005bbe80) and runs effect 0x11's technique
-// 0, three passes, each over the last one's result:
+// What the PC does (FUN_005caad0 -> FUN_005c68d0(p)). p is 0.2 in the world
+// and 0.8 in the frontend; the camera can raise it, but no camera here does.
+// It sets the curve strengths c0..c3 = 0.5 - 0.3 p and the tint's k = 0.25 p,
+// then runs effect 0x11's technique 0, three passes, each over the last one's
+// result:
 //
 //   p0 (ps_1_4 at 0x444738): L = 0.3 r + 0.59 g + 0.11 b, A = G(L, c3),
 //      rgb = G(rgb, c0..c2) (1 - A) + rgb A, alpha = A (1 - A) + G(r, c0) A
@@ -16,29 +13,25 @@
 //      0x7a27d4) x k (t0, t1, t2)
 //   p2 (0x4435bc): rgb = alpha Tw + (r, g, R(g)) (1 - Tw)
 //
-// with the gain map's curve G(x, a) (FUN_005bbdb0, pivot 0.4 at 0x7ff7ac):
-// f = (1/a - 2)(1 - x / 0.4), x / (f + 1) below the pivot and
-// (f - x) / (f - 1) above it -- the identity at a = 0.5, a gentle S at the
-// world's 0.44 -- and the ramp map's blue R(x) = x / (1 + (1/0.45 - 2)(1 - x))
-// (0x7ff18c), which p2 reads at the green: the grade takes its blue from its
-// green, which is what greys a yellow. The tint (t0..t2, 0x7ff15c..) and Tw
-// (0x7ff188) are what the frontend left, (0.5, 0.5, 0.5) and 0.2, unless the
-// camera's +0x30 brings its own (+0x178.., +0x1cc).
+// G(x, a) is the gain map's curve (FUN_005bbdb0, pivot 0.4): the identity at
+// a = 0.5, a gentle S at the world's 0.44. R(x) = x / (1 + (1/0.45 - 2)(1 - x))
+// is the ramp map's blue, which p2 reads at the green: the grade takes its blue
+// from its green, which is what greys a yellow. The tint t0..t2 is 0.5 grey and
+// Tw is 0.2.
 //
 // PORT: the PICA200 reads no texture through another, so the gain map and the
 // ramp map are folded into one pass of six TEV stages over the frame's
-// capture (smear.h), fitted by least squares to the PC's three at the
-// world's p = 0.2 (no camera here sets +0x30):
+// capture (smear.h), fitted by least squares to the PC's three at p = 0.2:
 //
 //   a1  = L (1 - L) + r L          (p0's alpha, the curve G left out)
 //   out = (0.8246 r, 0.8246 g, g (0.6886 + 0.1274 g)) + 0.2 a1
 //
-// 2/255 from the PC on average over the colour cube, 8 at worst; p1's tint
-// is under 1/100 at p = 0.2 and is left out.
+// It is 2/255 from the PC on average over the colour cube, 8 at worst. p1's
+// tint is under 1/100 at p = 0.2 and is left out.
 //
-// The PC's FUN_005c7860 -- the rain's haze and the area's screen tint --
-// runs before the grade (FUN_005caad0 calls it first), so with the grade on
-// the two quads main.c draws over the frame with the 2D are drawn here
+// The PC draws the rain's haze and the area's screen tint (FUN_005c7860) before
+// the grade. So with the grade on, the two quads main.c normally draws with the
+// 2D are drawn here instead, before the capture, with the same blends.
 // instead, before the capture, with the same blends.
 #include "bleach.h"
 
@@ -51,6 +44,7 @@
 
 #define PANEL_W 240
 #define PANEL_H 400
+// The capture texture: the power-of-two size that holds a 240x400 eye.
 #define TEX_W   256
 #define TEX_H   512
 
@@ -60,12 +54,12 @@ typedef struct {
 } BleachVert;
 
 static struct {
-	bool tried, ready;
+	bool tried, ready;   // init() ran; and it worked
 	void (*log)(const char*);
 	shaderProgram_s prog;
-	int uMap0;
+	int uMap0;           // the post shader's texture-coordinate scale and offset
 	BleachVert* quad;
-	bool said;
+	bool said;           // the "in use" line has been logged
 } s;
 
 void bleach_set_log(void (*sink)(const char* msg)) { s.log = sink; }
@@ -74,7 +68,8 @@ static void say(const char* m) {
 	if (s.log)
 		s.log(m);
 }
-
+// Loads the shader and builds the quad on first use. False (for good) if
+// either is unavailable.
 static bool init(void) {
 	if (s.tried)
 		return s.ready;
@@ -106,8 +101,7 @@ static bool init(void) {
 	return true;
 }
 
-// TEV stage `id`, its constant `k` (0xAABBGGRR), each stage reading the
-// capture as unit 0.
+// Resets TEV stage `id` and gives it the constant colour `k` (0xAABBGGRR).
 static C3D_TexEnv* stage(int id, u32 k) {
 	C3D_TexEnv* env = C3D_GetTexEnv(id);
 	C3D_TexEnvInit(env);
@@ -117,8 +111,8 @@ static C3D_TexEnv* stage(int id, u32 k) {
 
 #define RGBA(r, g, b, a) ((u32)(r) | (u32)(g) << 8 | (u32)(b) << 16 | (u32)(a) << 24)
 
-// The quad's program, vertices and map, culling, the alpha and depth tests
-// off.
+// Binds the quad's program, vertices and texture mapping, and turns culling and
+// the alpha and depth tests off.
 static void bindQuad(void) {
 	C3D_BindProgram(&s.prog);
 	C3D_AttrInfo* ai = C3D_GetAttrInfo();
@@ -133,7 +127,7 @@ static void bindQuad(void) {
 	C3D_CullFace(GPU_CULL_NONE);
 	C3D_AlphaTest(false, GPU_ALWAYS, 0);
 	C3D_DepthTest(false, GPU_ALWAYS, GPU_WRITE_COLOR);
-	model3d_post_pass_prime();   // #486: no fog on these quads, on hardware too
+	model3d_post_pass_prime();   // no fog on these quads
 }
 
 // A flat quad of `rgba` over the bound eye, blended `src` x it + `dst` x
@@ -174,7 +168,7 @@ bool bleach_draw(C3D_RenderTarget* eyeTarget, const u8* haze, const u8* tint) {
 	C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_ONE, GPU_ZERO, GPU_ONE, GPU_ZERO);
 	C3D_ProcTexBind(0, NULL);
 	C3D_TexBind(0, (C3D_Tex*)tex);
-
+	// The grade itself, one line of the formula per stage (constants are x 255).
 	// S0: colour (0, 0, 0.1274 g); alpha 0.3 r.
 	C3D_TexEnv* e = stage(0, RGBA(0, 0, 32, 77));
 	C3D_TexEnvSrc(e, C3D_Both, GPU_TEXTURE0, GPU_CONSTANT, GPU_PRIMARY_COLOR);

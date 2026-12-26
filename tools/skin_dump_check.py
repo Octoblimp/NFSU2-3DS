@@ -40,6 +40,7 @@ def main():
     ap.add_argument("--pc", default="PC Files")
     args = ap.parse_args()
 
+    # The last skin the log describes: car, size, base paint, regions, vinyls.
     log = open(os.path.join(args.sd, "nfsu2_debug.txt"), encoding="utf-8",
                errors="replace").read()
     head = re.findall(r"skin dump: (\S+) (\d+)x(\d+) (\S+), base ([0-9a-f]+) "
@@ -61,6 +62,7 @@ def main():
     base = vp.argb_of(table, bp, FALLBACK) if bp else FALLBACK
     regions = [vp.argb_of(table, p, base) if p else base for p in regions_p]
 
+    # The vinyl layers in drawing order, then the door line on top.
     layers = []
     parts = [int(v[1], 16) for v in vin]
     for k, v in enumerate(vin):
@@ -84,6 +86,7 @@ def main():
     if dl in nfsv.tex:
         layers.append((dl, None))
 
+    # Compose the same skin here and compare it texel by texel.
     ref = vp.compose(nfsv, base, regions, layers)
     got = np.fromfile(os.path.join(args.sd, "nfsu2_skin.bin"), "<u4")
     print("layers", len(layers), "texels", got.size, "differ", int((got != ref).sum()))

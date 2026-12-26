@@ -1,4 +1,4 @@
-// PORT: the remappable controls (TASKS.md #447) -- see controls.h.
+// PORT: the remappable driving controls. See controls.h.
 #include "controls.h"
 
 #include <stdarg.h>
@@ -12,6 +12,7 @@
 
 _Static_assert(CONTROLS_SLOTS == OPTIONS_CONTROL_BUTTONS, "one slot per CButton");
 
+// Writes a formatted line to the debug log.
 static void dlogf(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
 static void dlogf(const char* fmt, ...) {
 	char b[512];
@@ -22,12 +23,10 @@ static void dlogf(const char* fmt, ...) {
 	dbglog_line(NULL, b);
 }
 
-// The 3DS control at each of UI_OptionsController's fourteen slots, the
-// port's answer to retail's controller picture (#259): slot 2 is the stick
-// scheme 0 steers with, slots 3-6 the four D-pad directions the free-roam
-// screens sit on, and the other nine the nine remaining buttons. Retail's pad
-// has four shoulders where a 3DS has two, so two slots fall on ZL and ZR,
-// which only a New 3DS carries -- the only console the port runs on (#264).
+// The 3DS control at each of UI_OptionsController's fourteen slots. Slot 2 is the stick
+// and slots 3-6 the D-pad, which free roam's screens sit on. Retail's pad has four
+// shoulder buttons, so two of the slots fall on ZL and ZR, which only a New 3DS has
+// (the only console the port runs on). The comments count from 1, as the picture does.
 static const struct {
 	u32 keys;         // the KEY_ bits, 0 for the stick (read as an axis)
 	const char* name; // what the Controls page and the .controls file call it
@@ -48,8 +47,8 @@ static const struct {
 	{ KEY_SELECT, "SELECT"      }, // 14
 };
 
-// The order LEFT / RIGHT walk the buttons in: the face buttons, the
-// shoulders, the D-pad, SELECT.
+// The order LEFT / RIGHT step through the buttons, as slot numbers: the face buttons,
+// the shoulders, the D-pad, SELECT.
 static const u8 kCycle[CONTROLS_ACTIONS] = { 8, 1, 7, 10, 11, 12, 9, 0, 3, 4, 5, 6, 13 };
 
 // The thirteen actions, in the page's order, with the .controls file's name.
@@ -75,8 +74,8 @@ static const struct {
 // The slot each action is on, -1 for none.
 static s8 s_slot[CONTROLS_ACTIONS];
 static bool s_init;
-// The row controls_step() last moved, and the action its last step took a
-// button from (-1 none) with that button: given back if the row moves on.
+// The row controls_step() last moved, and the action its last step took a button from
+// (-1 none) with that button, which is given back if the row moves on.
 static int s_stepRow = -1;
 static int s_bumped = -1;
 static s8 s_bumpedSlot = -1;
@@ -88,7 +87,7 @@ static int actionIndex(u32 hash) {
 	return -1;
 }
 
-// A binding with no button on two actions (#527: an action may have none).
+// True when no button is on two actions. An action without one is fine.
 static bool valid(const s8 slot[CONTROLS_ACTIONS]) {
 	bool used[CONTROLS_SLOTS] = { false };
 	for (int i = 0; i < CONTROLS_ACTIONS; i++) {
@@ -102,6 +101,7 @@ static bool valid(const s8 slot[CONTROLS_ACTIONS]) {
 	return true;
 }
 
+// Fills `slot` with retail's scheme 0.
 static void defaultInto(s8 slot[CONTROLS_ACTIONS]) {
 	for (int i = 0; i < CONTROLS_ACTIONS; i++)
 		slot[i] = -1;
@@ -112,6 +112,7 @@ static void defaultInto(s8 slot[CONTROLS_ACTIONS]) {
 	}
 }
 
+// Sets up the default if nothing has been loaded yet.
 static void ensure(void) {
 	if (!s_init)
 		controls_default();
@@ -176,8 +177,7 @@ int controls_slot_of(int i) {
 	return (i >= 0 && i < CONTROLS_ACTIONS) ? s_slot[i] : -1;
 }
 
-// The stops LEFT / RIGHT walk: the thirteen buttons in kCycle's order, then
-// none (#527).
+// The stops LEFT / RIGHT step through: the thirteen buttons, then none.
 #define CONTROLS_STOPS (CONTROLS_ACTIONS + 1)
 
 void controls_step(int i, bool right) {
@@ -188,8 +188,8 @@ void controls_step(int i, bool right) {
 		controls_step_commit();
 	s_stepRow = i;
 	const s8 from = s_slot[i];
-	// The button this row's last step took is the one it is leaving: back to
-	// the action that had it, unless something else has since given it one.
+	// Give the button this row is leaving back to the action it was taken from, unless
+	// that action has got another one since.
 	if (s_bumped >= 0 && s_slot[s_bumped] == -1 && from == s_bumpedSlot) {
 		s_slot[s_bumped] = from;
 		dlogf("controls: %s gets %s back", kAction[s_bumped].key, fileName(from));
@@ -203,7 +203,7 @@ void controls_step(int i, bool right) {
 	const s8 to = c < CONTROLS_ACTIONS ? (s8)kCycle[c] : -1;
 	for (int j = 0; to >= 0 && j < CONTROLS_ACTIONS; j++) {
 		if (j != i && s_slot[j] == to) {
-			// #527: no swap -- the other action loses the button.
+			// No swap: the other action just loses the button.
 			s_slot[j] = -1;
 			s_bumped = j;
 			s_bumpedSlot = to;
@@ -219,7 +219,7 @@ static void path(char* out, int cap, const char* savePath, const char* ext) {
 	snprintf(out, cap, "%s.controls%s", savePath, ext);
 }
 
-// -1 for "None", -2 for a name that is no button.
+// Slot of a button name from the file: -1 for "None", -2 if there is no such button.
 static int slotByName(const char* name) {
 	if (strcasecmp(name, "None") == 0 || !name[0])
 		return -1;
@@ -296,6 +296,7 @@ bool controls_save(const char* savePath) {
 	if (!savePath || !savePath[0])
 		return false;
 	ensure();
+	// Write to a .tmp and rename, so a failed write can't destroy the old file.
 	char p[320], tmp[328];
 	path(p, sizeof(p), savePath, "");
 	path(tmp, sizeof(tmp), savePath, ".tmp");
@@ -327,11 +328,6 @@ bool controls_save(const char* savePath) {
 	return true;
 }
 
-// The menus read the real buttons (the user, 2026-11-09: the Controls page
-// "only changes controls for driving etc. and nothing else"). The 2026-11-09
-// swap, which moved the menus' jobs and prompts with the binding (#447's
-// "Menus follow the remap"), is gone: these are the identity now, kept so the
-// menu and world call sites read the same either way.
 void controls_menu_commit(void) {
 	ensure();
 }

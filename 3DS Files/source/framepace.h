@@ -1,30 +1,25 @@
-// framepace.h -- how a world frame waits for the screen (TASKS.md #349, #352).
+// framepace.h -- how a world frame waits for the screen.
 //
-// C3D_FrameBegin(C3D_FRAME_SYNCDRAW) runs C3D_FrameSync(), which waits for a
-// vblank that comes after the call (citro3d 1.7.1 spins on its two vblank
-// counters until both have moved). A frame that takes 34 ms from one begin
-// to the next therefore waits for the third vblank and is on screen for 50
-// ms: the New 3DS perf tours' 40.9 ms average at J29.1 against a 28 ms GPU is
-// that 20 / 30 fps mix.
+// C3D_FrameBegin(C3D_FRAME_SYNCDRAW) waits for a vblank that comes after the
+// call. A frame that takes 34 ms, just over two vblanks, therefore waits for the
+// one after and is on screen for 50 ms.
 //
-// A paced frame begins with C3D_FrameBegin(0) -- only the last frame's GPU
-// work is waited for -- and its C3D_FrameEnd() waits instead until the last
-// frame's swap has been shown (gspIsPresentPending, both screens). That is
-// what the vblank wait was there for: the display transfer must not write the
-// framebuffer that is still on screen, and there is never more than one
-// frame a vblank. A 34 ms frame is then shown at the next vblank after it is
-// done, not at the one after that.
+// A paced frame begins with C3D_FrameBegin(0), which waits only for the last
+// frame's GPU work, and its C3D_FrameEnd() waits until the last frame's swap has
+// been shown (gspIsPresentPending, both screens). That still keeps the display
+// transfer from writing the framebuffer that is on screen, and allows at most one
+// frame a vblank, but a 34 ms frame is shown at the first vblank after it is done.
 //
-// Both calls are linker wraps (the Makefile's --wrap=C3D_FrameBegin,
-// --wrap=C3D_FrameEnd), so every C3D_FrameEnd() -- the loading screens', the
-// NIS starts', the movies' -- closes a paced frame the same way; a frame
+// Both calls are linker wraps (--wrap in the Makefile), so every C3D_FrameEnd(),
+// the loading screens' and movies' included, closes a paced frame the same way. A
+// frame begun with C3D_FRAME_SYNCDRAW is left exactly as citro3d does it.
 // begun with C3D_FRAME_SYNCDRAW is left exactly as citro3d does it.
 #pragma once
 
 #include <3ds.h>
 
-// 1 paces the world's frames on the present (config DbgFramePace=0 is the
-// old C3D_FrameSync for the A/B; the look sweep's "vsync" step times it).
+// True paces the world's frames on the present; config DbgFramePace=0 goes back
+// to C3D_FrameSync for comparison.
 extern bool g_framePace;
 
 // The time this window's frame ends spent waiting for the last swap, read
@@ -37,8 +32,7 @@ u32 framepace_begun(void);
 
 // linearFree(p) once the GPU can no longer touch it: at the next successful
 // C3D_FrameBegin(). Inside a frame, citro3d's C3D_SyncDisplayTransfer() and
-// C3D_SyncTextureCopy() only queue the copy -- it runs at C3D_FrameEnd() -- so
-// a texture or buffer freed in the same frame is written or read after it has
-// been handed to someone else (the boot movie's last frame over Loading.fng's
-// splash, TASKS.md #439).
+// C3D_SyncTextureCopy() only queue the copy, which runs at C3D_FrameEnd(), so
+// memory freed in the same frame could be reused before the copy reads or writes
+// it.
 void framepace_free_after_gpu(void* p);

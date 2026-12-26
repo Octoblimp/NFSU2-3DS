@@ -1,4 +1,5 @@
-// See lightmat.h. The file layout is documented at the top of
+// Loads the car light materials and derives the values the lighting code uses.
+// See lightmat.h; the file layout is documented at the top of
 // tools/lightmat_pack.py.
 #include "lightmat.h"
 
@@ -8,14 +9,14 @@
 
 #define NFSL_MAGIC   0x4C53464Eu  // 'NFSL' little-endian
 #define NFSL_VERSION 1
-#define NFSL_HDR     0x10
+#define NFSL_HDR     0x10  // sizes in bytes: file header, one entry, its name
 #define NFSL_ENTRY   144
 #define NFSL_NAME    28
-#define LIGHTMAT_MAX 255
+#define LIGHTMAT_MAX 255   // indices are a u8 with 0xff meaning none
 
-static LightMat* s_mats;
+static LightMat* s_mats;   // sorted by hash, for lightmat_find's binary search
 static int s_count;
-static bool s_tried;
+static bool s_tried;       // one load attempt, successful or not
 
 static u32 rd32(const u8* p) {
 	return (u32)p[0] | ((u32)p[1] << 8) | ((u32)p[2] << 16) | ((u32)p[3] << 24);
@@ -28,16 +29,16 @@ static float rdf(const u8* p) {
 	return f;
 }
 
-// The (int) of a float, held to a byte: UpdatePlatInfo's fctiwz and clamp.
+// Truncates a float to an int and clamps it to a byte, as UpdatePlatInfo does.
 static u8 sat_byte(float v) {
 	const int i = (int)v;
 	return (u8)(i < 0 ? 0 : i > 255 ? 255 : i);
 }
 
-// UpdatePlatInfo (Speed.elf 0x801e2a64) overrides MinA and MaxA for the
-// glass, by the material's name: values out of its tables at 0x8036059c /
-// 0x803605ac and r13-0x64ac / -0x64a8 (the tweakables HeadlightGlass-
-// DiffuseMinA/MaxA and their like).
+// Replaces a glass material's MinA/MaxA with retail's hard-coded values, picked
+// by name hash (UpdatePlatInfo, Speed.elf 0x801e2a64: tables at 0x8036059c /
+// 0x803605ac and r13-0x64ac / -0x64a8, the HeadlightGlassDiffuseMinA/MaxA
+// tweakables and their like). False, and untouched, for anything else.
 static bool glass_alpha(u32 hash, float* minA, float* maxA) {
 	switch (hash) {
 	case 0x3ed70c43u:  // WINDOWMASK
@@ -73,7 +74,8 @@ static bool glass_alpha(u32 hash, float* minA, float* maxA) {
 	}
 }
 
-// UpdatePlatInfo, from the record's 28 floats (lightmat_pack.py names them).
+// Fills `m` from the record's 28 floats, which lightmat_pack.py names
+// (UpdatePlatInfo).
 static void derive(LightMat* m, const u8* v) {
 	float f[28];
 	for (int i = 0; i < 28; i++)
@@ -135,6 +137,7 @@ bool lightmat_load(const char* dataRoot) {
 	return s_mats != NULL;
 }
 
+// Binary search; the packer writes the table in hash order.
 const LightMat* lightmat_find(u32 hash) {
 	int lo = 0, hi = s_count;
 	while (lo < hi) {

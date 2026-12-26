@@ -5,11 +5,13 @@
 #include <stdlib.h>
 #include <string.h>
 
-// See trackroute.h for the format and for what of retail's route following
-// this stands in for.
+// Reads a track's Routes*.bin and turns it into what the race code steers by:
+// the nearest route point, the field's racing line (AiLine), the traffic lanes
+// and the forks. See trackroute.h for the format and for what of retail's
+// route following this stands in for.
 
 #define TR_CHUNK_ROUTES 0x00034121u
-#define TR_CHUNK_SIGNS  0x00034122u   // the Signposts (TASKS.md #409)
+#define TR_CHUNK_SIGNS  0x00034122u   // the Signposts
 #define TR_SIGN_BYTES   0x20
 #define TR_ROUTE_HDR    0x8C
 #define TR_POINT_BYTES  0x38
@@ -142,6 +144,7 @@ static int walkSigns(const u8* buf, long size, TRSign* out) {
 	return n;
 }
 
+// Reads the file, counts its routes and points, then fills the tables.
 TrackRouteSet* trackroute_open(const char* path, void (*log)(const char* msg)) {
 	char line[200];
 	FILE* f = fopen(path, "rb");
@@ -212,8 +215,8 @@ void trackroute_close(TrackRouteSet* s) {
 //
 // See trackroute.h.
 
-// TrackPathManager::CompareDistances (0x8020309C): a - b, wrapped half a lap
-// either way on a loop (+0x24, with the length at +0x18).
+// How far apart two race distances are, a - b, taking the short way round on a
+// loop [TrackPathManager::CompareDistances, 0x8020309C].
 static float compareDist(float a, float b, float loopLen) {
 	float d = a - b;
 	if (loopLen > 0.0f) {
@@ -223,9 +226,9 @@ static float compareDist(float a, float b, float loopLen) {
 	return d;
 }
 
-// TrackRoutePoint::GetDistanceAway: straight-line (0x801F8078), or with the
-// race's distance (0x801F80F0) the larger of that and how far apart the two
-// are along the race, less 50 m (0x80336DB4).
+// How far a route point is from the car: the straight line [TrackRoutePoint::
+// GetDistanceAway, 0x801F8078], or with `race` [0x801F80F0] the larger of that
+// and how far apart the two are along the race, less 50 m (0x80336DB4).
 static float distAway(const TrackRoutePt* p, const TrackRouteQuery* q, bool race) {
 	const float dx = q->pos[0] - p->pos[0], dy = q->pos[1] - p->pos[1];
 	const float dz = q->pos[2] - p->pos[2];
@@ -237,11 +240,12 @@ static float distAway(const TrackRoutePt* p, const TrackRouteQuery* q, bool race
 	return d;
 }
 
-// TrackRoute::FindClosestPoint (0x801F86A8): nothing unless the car is inside
-// the route's box grown by `maxDist`; then the nearest point under `maxDist`,
-// a far point skipping the next int(d / 50) - 2 (0x80337150), which no point
-// that close could beat. The ahead/behind (1, 2) and racer/traffic postings
-// (4, 0x200) it can also ask for have no caller here.
+// The point of route `r` nearest the car, under `maxDist`; -1 for none
+// [TrackRoute::FindClosestPoint, 0x801F86A8]. The route is passed over unless
+// the car is inside its box grown by `maxDist`. After a far point the next
+// int(d / 50) - 2 (0x80337150) are skipped, as none of them could be nearer.
+// Retail can also ask for points ahead or behind (1, 2) and by racer or traffic
+// posting (4, 0x200); nothing here needs those.
 static int findClosest(const TrackRouteSource* s, int r, const TrackRouteQuery* q,
 		float maxDist, bool race, float* outDist, TrackRoutePt* outPt, u32* outBits) {
 	int first = 0, count = 0;
@@ -300,6 +304,7 @@ bool trackroute_nearest(const TrackRouteSource* s, const TrackRouteQuery* q,
 	return found;
 }
 
+// The two callbacks that let trackroute_nearest read a loaded set.
 static void setRoute(const void* ctx, int r, int* first, int* count, float bbMin[2],
 		float bbMax[2], u32* bits) {
 	const TRRoute* rt = &((const TrackRouteSet*)ctx)->routes[r];
@@ -342,7 +347,8 @@ TrackRouteSource trackroute_source(const TrackRouteSet* s) {
 
 // ------------------------------------------------------- the line table
 //
-// The tuning below is the port's own: it decides which retail route a stretch
+// The AiLine: one racing line for a whole race, sampled along the race route.
+// The tuning below is the port's own. It decides which retail route a stretch
 // of the race route belongs to, which retail never has to ask.
 
 #define AILINE_STEP_MAX     2.0f    // metres between samples
@@ -355,116 +361,74 @@ TrackRouteSource trackroute_source(const TrackRouteSet* s) {
 #define AILINE_NEAR_COST    0.1f    // per metre off a route's own line, between roads the sample is on
 #define AILINE_Z_FREE       1.5f    // the height change from the last match that costs nothing
 #define AILINE_Z_COST       4.0f    // and per metre beyond it, so a deck above or below loses
-// A car is continuous, so the line it drives has to be. Nothing above says so:
-// miss, lat, up and z are each about one sample on its own, so two neighbouring
-// samples could be matched to routes whose driving lines are ten metres apart
-// and the cost function would not notice. On route 4164 that happened 27 times,
-// and one of them -- 2,618 m to 2,638 m, straight road -- threw the line 12 m
-// right and back again over 20 m. The curvature of that V held the field to
-// 30 m/s less than the road deserved, and it is a V the AI then steered at.
-// So a candidate pays for where it puts the line relative to the last sample's,
-// beyond what a car can actually move sideways in one step. Over AILINE_STEP_MAX
-// (2 m), half a metre is already a 14 degree lane change.
+// A car cannot move sideways quickly, so neither may the line. The costs above
+// judge each sample on its own, and two neighbours could be matched to routes
+// whose lines are metres apart. So a road also pays for how far it moves the
+// line from the last sample's.
 #define AILINE_JUMP_FREE    0.5f    // metres of lateral change per sample that cost nothing
 #define AILINE_JUMP_COST    3.0f    // and the cost per metre beyond it
-// The roads are chosen for the whole race route at once (below); each sample
-// keeps this many of its cheapest.
+// The roads are chosen for the whole race route at once (ailine_build); each
+// sample keeps this many of its cheapest.
 #define AILINE_MATCH_STATES 16
-// And which side of a wall each road's line is on. A step from one road to the
-// next costs only how far it moves the line, so a change of carriageway costs
-// the same wherever it is made. 4006B has a crossover between two medians at
-// 604 - 648 m: the match kept the left carriageway past it and changed at
-// 650 - 690 m, through the second median, and the wall pass could only ramp the
-// line across to the median's nose, where the field stopped. So each road's
-// line is placed among the same gaps between walls the wall pass reads
-// (sampleGaps), at the last sample's cheapest height: a sample costs
-// AILINE_MATCH_WALL_OUT a metre its line is outside its nearest gap, and a step
-// between two gaps that do not meet (gapsMeet) costs AILINE_MATCH_THROUGH.
+// Walls also steer the choice, or a change of carriageway would cost the same
+// through a median as at a crossover. Each road's line is placed among the gaps
+// between walls that the wall pass reads (sampleGaps), at the last sample's
+// cheapest height. A sample pays WALL_OUT for each metre its line is outside its
+// nearest gap, and a step between two gaps that do not meet (gapsMeet) pays
+// THROUGH.
 #define AILINE_MATCH_WALL_OUT 1.0f
 #define AILINE_MATCH_THROUGH  1000.0f
 
-// One road a sample may be on: the segment from pts[seg], how far along it,
-// whether driven against it, how far outside its surface the race route is,
-// and which of the last sample's roads the cheapest way here came from.
+// One road a sample may be on.
 typedef struct {
-	int seg;
-	float u, out;
-	u8 up;
-	s8 from;
+	int seg;        // its segment runs from pts[seg]
+	float u, out;   // how far along the segment 0..1; metres the race route is outside its surface
+	u8 up;          // driven against the route's own direction
+	s8 from;        // which of the last sample's roads the cheapest way here came from
 } MatchState;
-// How far outside a posted road's own surface the race route may be and the
-// road still count as the road the race is on. Measured over the whole of
-// route 4001, where the tester's field drove off: 94% of samples sit within
-// 3 m of the posted surface -- the postings run a little narrow against the
-// race route the whole way round -- and then there is a thin tail out to
-// 18.8 m. That tail is not a narrow road. It is the race route crossing
-// ground no posted road covers at all (a junction, a branch the postings do
-// not follow), where the nearest road's own centreline is 16 to 26 m away
-// across the route. Taking it anyway put the racing line 31.5 m off the race
-// route between 1,690 m and 1,740 m, and that is what walked the field into
-// the scenery there. Past this, the sample has no road, which the bridge
-// below already knows how to answer.
+// How far outside a posted road's surface the race route may be and still be on
+// that road. The postings run a little narrow, so a few metres are normal.
+// Further out the race route is crossing ground no posted road covers (a
+// junction, an unposted branch), and taking the nearest road anyway would pull
+// the line off the race. Such a sample has no road and is bridged.
 //
-// Unless the road is the one matched either side. A run past AILINE_OFF_ROAD
-// whose every sample's road is the same route, driven the same way, as the
-// matched samples just before and just after it is not ground with no road:
-// it is the race route cutting the inside of that road's bend. 4042B at
-// 2,417-2,487 m is route 32 all the way (segments 952-957), and the race route
-// swings 10-17 m west of it, through a row of 38 m walls the road runs beside.
-// Bridged along the race route, the line took the race route's own corner --
-// a 6 m step at 2,433 m, 13 m inside it -- as a 45 degree turn in 6 m, which
-// the speed profile's 15 m chords plan at 16 m/s, and three cars in five ran
-// wide past the first wall's nose into the corridor beyond it. Such a run
-// keeps the road: each sample where the road's racing line crosses its
-// normal, as gridCross puts the grid's road in. Within AILINE_WALL_REACH of
-// the race route, where the wall pass can still see.
+// The exception is a run past this limit whose every sample is on the same
+// route, driven the same way, as the matched samples just before and after it:
+// that is the race route cutting the inside of the road's bend. It keeps the
+// road, each sample taking the point where the road's racing line crosses its
+// normal (roadCross), within AILINE_WALL_REACH of the race route.
 #define AILINE_OFF_ROAD     6.0f
-// The longest run of unmatched samples a straight line between the matches
-// either side is allowed to answer, in samples. A chord is the road over a
-// seam or a junction and wrong over a bend: on a 50 m radius it is a metre
-// out over 20 m and nine metres out over 60. Past this the run is not a gap
-// in a road, it is ground with no posted road on it at all, and the only
-// thing still known there is the race route -- so the line follows that,
-// blended to the matched line at each end, which is what the port steered
-// before it had the postings at all.
+// The longest run of unmatched samples bridged by a straight line between the
+// matches either side. That is right over a seam or a junction and wrong over a
+// bend. A longer run has no posted road at all, so the line follows the race
+// route there, blended to the matched line at each end.
 #define AILINE_BRIDGE_CHORD 16      // 32 m at AILINE_STEP_MAX
 #define AILINE_SMOOTH       3       // samples either side the two lines are averaged over
-// What is left after both of those can still step: a route change the jump
-// cost judged worth paying moves the line metres sideways inside one sample,
-// and AILINE_SMOOTH spreads that over twelve metres -- a 25 degree swerve at
-// race speed. So a step is ramped: no stretch of the line may move sideways
-// faster than this, and a step is shared out evenly either side of where it
-// was (TASKS.md #280).
+// A route change can still move the line metres sideways in one sample, and
+// AILINE_SMOOTH only spreads that over a few. So steps are ramped: no stretch
+// may move sideways faster than this, and a step is shared out evenly either
+// side of where it was.
 #define AILINE_STEP_RATE    0.15f   // metres sideways per metre along, 8.5 degrees
-// The walls (TASKS.md #280). The matched line knows the posted roads, not
-// what is solid, and the two disagree in exactly the places a car gets hurt:
-// at the 4001 fork (1,640 - 1,710 m) the posting before the split is the
-// left-hand road's, the race takes the right-hand one, and the line drawn
-// between them crossed the gore's barrier nose. So the line is checked against
-// the race's own collision: across the race route at every sample, the gaps
-// between the solid walls within AILINE_WALL_REACH are the places a car can
-// be, less AILINE_WALL_MARGIN either side, and the line is kept in one gap
-// after another that never goes through a wall, ramped in at
-// AILINE_STEP_RATE, so the move is driven, not made at the wall. Which gaps is
-// the cheapest way through the whole race: a sample costs how far the matched
-// line is outside its gap, and AILINE_WALL_ASIDE more where the race route is
-// plainly in another one -- the posting is the other road's at 4122B's split
-// (1,880 m) and 4042F's crossroads (2,670 m), and the other side's at 4021B's
-// island (1,430 m), and the race route is not. Following the line's own gap
-// and repairing it where it crossed into another could not see far enough
-// back to any of those, and every car of the field stopped at each; following
-// the route's gap instead took the line off 4001's dual carriageway, whose
-// route is down the median barrier. A wall there is no way round costs
-// AILINE_WALL_THROUGH.
+// The walls. The matched line knows the posted roads but not what is solid, so
+// it is checked against the race's own collision. Across the race route at each
+// sample, the gaps between solid walls within AILINE_WALL_REACH are where a car
+// can be, less AILINE_WALL_MARGIN either side. The line is kept in one gap after
+// another without going through a wall, and ramped in at AILINE_STEP_RATE so the
+// move is made before the wall.
+//
+// Which gaps is the cheapest way through the whole race: a sample pays how far
+// the matched line is outside its gap, plus AILINE_WALL_ASIDE where the race
+// route is plainly in another one, and going through a wall with no way round
+// pays AILINE_WALL_THROUGH. Neither the line's own gap nor the race route's can
+// simply be followed: the posting is sometimes the wrong side's at a split, and
+// the route sometimes runs down a median.
 #define AILINE_WALL_REACH   30.0f   // m either side of the race route
 #define AILINE_WALL_LINE_REACH 12.0f // and round the line's own point
 #define AILINE_WALL_SIDE    18.0f   // and round a point this far either side
 #define AILINE_WALL_MARGIN  2.0f    // half a car and a little, kept off a wall
-// And where the gap has the room, this much more for the line itself. A car
+// Extra clearance for the line itself where the gap has room, since a car
 // steering at a point up a curving line runs inside it, by up to opponent.c's
-// LINE_CHORD_SAG, and 4006B's line ramped round the nose of a median at 650 m
-// with the margin's 1.1 m to spare: the field ran 1.3 - 1.4 m inside it and
-// into the nose. A gap narrower than twice this keeps the line in its middle.
+// LINE_CHORD_SAG. A gap narrower than twice this keeps the line in its middle.
 #define AILINE_WALL_CLEAR   1.0f
 #define AILINE_WALL_GATHER  96      // walls asked for per question
 #define AILINE_WALL_GAPS    4       // gaps kept per sample, nearest the race route first
@@ -472,69 +436,59 @@ typedef struct {
 #define AILINE_WALL_ROAD    0.5f    // how far inside a gap the route has to be to be in it
 #define AILINE_WALL_ASIDE   30.0f   // cost of a sample whose line is not in the route's gap
 #define AILINE_WALL_THROUGH 1e5f    // and of a wall gone through
-// Where there is no way round a wall -- the race goes off a ledge, as 4044F
-// does at 3,450 m, and the ledge's face is a wall -- the line is left free
-// this many samples either side of it, so it crosses as matched rather than
-// being held to either side.
+// Where there is no way round a wall (the race goes off a ledge, whose face is
+// a wall), the line is left free this many samples either side of it, so it
+// crosses as matched instead of being held to one side.
 #define AILINE_WALL_CROSS   5
-// Every wall the finished line goes through is kept, with the road's height
-// either side of it, at most AILINE_WALL_KEEP of them: a race goes up a ledge
-// there -- the road beyond more than AILINE_HOP_UP higher -- which no car can
-// drive, and ailine_face_ahead tells the field where.
+// Every wall the finished line goes through is kept, up to AILINE_WALL_KEEP of
+// them, with the road's height either side. Where the road beyond is more than
+// AILINE_HOP_UP higher the race goes up a ledge no car can drive, and
+// ailine_face_ahead tells the field where. Walls within AILINE_HOP_JOIN metres
+// of each other count as one.
 #define AILINE_WALL_KEEP    16
 #define AILINE_HOP_UP       0.5f
 #define AILINE_HOP_JOIN     8.0f
 // How far along the route either side of a sample a wall counts at it: half a
-// sample, and the half a car's length that reaches past its middle. A wall's
-// whole footprint across that strip is in the way, not just the point where it
-// crosses the sample's own normal -- the end of the traffic island at 4021's
-// 690 m fell between two normals, so neither saw it, and the line took the
-// field into it.
+// sample plus half a car's length. A wall's whole footprint across that strip
+// is in the way; testing only the sample's own normal would miss one that ends
+// between two samples.
 #define AILINE_WALL_STRIP   3.0f
-// The band a wall has to reach into to count: main.c's WORLD_BODY_LO and
-// WORLD_BODY_HI above the road, the same band a car's own body collides in.
-// The road is the ground under the line, not the TrackRoute's z, which can sit
-// most of a metre over the tarmac (4021's 680 - 690 m: 19.5 on a road at
-// 18.6, and the island there was under the band). Ground is looked for no
-// higher than AILINE_GROUND_UP over the route's z, and trusted within
-// AILINE_GROUND_TRUST of it.
+// The height band above the road a wall has to reach into to count, the same
+// one a car's own body collides in (main.c's WORLD_BODY_LO and WORLD_BODY_HI).
+// The road is the ground found under the line, because the TrackRoute's z can be
+// most of a metre over the tarmac. Ground is looked for no higher than
+// AILINE_GROUND_UP over the route's z and trusted within AILINE_GROUND_TRUST.
 #define AILINE_BODY_LO      0.35f
 #define AILINE_BODY_HI      3.0f
 #define AILINE_GROUND_UP    1.5f
 #define AILINE_GROUND_TRUST 3.0f
-// And how near a road edge that is a wall a car's own offset may take it,
-// beyond the wall margin above -- the edges the field reads (opponent.c's
-// LINE_EDGE_MARGIN) are moved in this much from a wall. A car held at such an
-// edge is LINE_EDGE_MARGIN in from it, and runs as much as a metre and a half
-// inside its offset through a bend: at 0.8, 4123F's grid, all five on the
-// road's right edge through the grace period, cut into a 2.8 m step in the
-// wall at 92 m at 29 m/s, and the field piled up behind the first car.
+// How far a road edge that is a wall is moved in from it, beyond the margin
+// above. The field holds its own offsets inside these edges (opponent.c's
+// LINE_EDGE_MARGIN), but a car runs up to a metre and a half inside its offset
+// through a bend and would clip a step in the wall with any less.
 #define AILINE_WALL_EDGE    1.5f
-// The line faired (TASKS.md #280). Where the wall pass moved it, it is the
-// ramps' and the gaps' line, and where those two disagree -- squeezed: the gaps
-// move sideways faster than a ramp -- it is clamped sample by sample to a gap's
-// edge, so it takes that wall's own angle and every corner of it. 4143F's
-// docks, 3,014 - 3,064 m: 47 degrees along one wall, then a 2.3 m jog round a
-// kerb island inside one sample, which the speed profile's 15 m chords never
-// saw; the field took it at 26 m/s and into the island. So each stretch the
-// pass touched, AILINE_FAIR_PAD samples either side, is refitted as a curve in
-// the world: the least bending (the line's second difference, as world points)
-// that stays near the line it was, at AILINE_FAIR_HOLD a sample -- and not at
-// all where it was squeezed, which is no line to stay near -- inside every
-// sample's own gap. AILINE_FAIR_HOLD is how short a wiggle is ironed out: 0.01
-// is about 40 m. The samples a wall crossing leaves free are held still, and
-// so are two either side of the stretch.
+// Fairing: smoothing the line where the wall pass moved it, as clamping it to
+// the gaps gives it every corner of the walls. Each stretch the pass touched,
+// AILINE_FAIR_PAD samples either side, is refitted as the curve with the least
+// bending (the second difference of its world points) that stays inside every
+// sample's own gap and near the line it was. AILINE_FAIR_HOLD is how hard it is
+// held to the old line, so how short a wiggle is ironed out: 0.01 is about 40 m.
+// Squeezed samples are not held at all. The samples a wall crossing leaves free
+// do not move, nor do two either side of the stretch.
 #define AILINE_FAIR_PAD     12
 #define AILINE_FAIR_HOLD    0.01
-#define AILINE_FAIR_ITER    64
+#define AILINE_FAIR_ITER    64      // solves at most, holding or releasing samples each time
 
-// F_WX/F_WY are the line itself as a world point, which is what a car tracks
-// itself along and steers at (ailine_pose, ailine_track).
+// One sample's fields. All but the last four and F_Z are laterals, in metres
+// right of the race route: the racing line, the road's centre and its edges.
+// F_Z is the road's height, F_DX/F_DY the heading, and F_WX/F_WY the line as a
+// world point, which is what a car tracks itself along and steers at
+// (ailine_pose, ailine_track).
 enum { F_LINE, F_POINT, F_LEFT, F_RIGHT, F_Z, F_DX, F_DY, F_WX, F_WY, F_COUNT };
 
 struct AiLine {
-	int n;
-	float step, len;
+	int n;              // samples
+	float step, len;    // metres of race route between samples, and in all
 	bool loop;
 	float* v;   // n * F_COUNT
 	float* arc; // n + 1: world metres along the line to each sample, the last round to a loop's start
@@ -557,10 +511,10 @@ static int wrapIndex(const AiLine* t, int k) {
 
 static void lineSpan(const AiLine* t, float dist, int* k0, int* k1, float* f);
 
-// The Lipschitz envelopes of two bounds at `rate` metres per metre: out lo[k]
-// is the greatest lo[j] - rate * |k - j| * step, hi[k] the least hi[j] + the
-// same, so a bound at one sample becomes a ramp into its neighbours. Two laps
-// round a loop carry a bound across the seam. In place.
+// Turns bounds on each sample into ramps into its neighbours, in place: no
+// bound may change by more than `rate` metres per metre, so lo is raised and hi
+// lowered around each tight spot (the Lipschitz envelopes). Two laps round a
+// loop carry a bound across the seam.
 static void envelope(const AiLine* t, float* lo, float* hi, float rate) {
 	const float d = rate * t->step;
 	const int laps = t->loop ? 2 : 1;
@@ -578,9 +532,10 @@ static void envelope(const AiLine* t, float* lo, float* hi, float rate) {
 	}
 }
 
-// AILINE_STEP_RATE: every sample's line is both a floor and a ceiling for its
-// neighbours'; where a step makes the two cross, the line goes half way
-// between them, which is a ramp at half the rate centred on the step.
+// Ramps sideways steps in the line out to AILINE_STEP_RATE and returns how many
+// samples moved. Every sample is both a floor and a ceiling for its neighbours;
+// where a step makes the two cross, the line goes half way between them, which
+// centres the ramp on the step.
 static int rampSteps(AiLine* t, float* lo, float* hi) {
 	for (int k = 0; k < t->n; k++)
 		lo[k] = hi[k] = t->v[k * F_COUNT + F_LINE];
@@ -595,14 +550,10 @@ static int rampSteps(AiLine* t, float* lo, float* hi) {
 	return moved;
 }
 
-// The road's edges, as offsets off the line, ramped the same way: a car keeps
-// its own offset (opponent.c's kSlotLateral, +/-2.2 m) until an edge takes it
-// away, and an edge that closes in one sample -- the nose of a traffic island,
-// whose wall is only in the strips of the samples it reaches -- took it away
-// at the nose. 4143F, 1,176 m: the line passes an island's nose at 2.0 m, the
-// car in slot 4 was still 2.2 m right of the line one sample before it, and
-// hit the nose at 26 m/s (TASKS.md #280). Now an edge closes in at
-// AILINE_STEP_RATE ahead of where it has to be, and opens again as slowly.
+// Ramps the road's edges the same way, as offsets off the line. A car keeps its
+// own offset (opponent.c's kSlotLateral) until an edge takes it away, so an edge
+// that closed in one sample, as at the nose of a traffic island, would put the
+// car into it. This way it closes in ahead of where it has to be.
 static void rampEdges(AiLine* t, float* lo, float* hi) {
 	for (int k = 0; k < t->n; k++) {
 		const float* o = t->v + k * F_COUNT;
@@ -625,6 +576,10 @@ typedef struct {
 	float a[AILINE_WALL_GAPS], b[AILINE_WALL_GAPS];
 } WallGaps;
 
+// Finds a sample's gaps between walls. `at` is the race route's point and right
+// normal, `line` the line's lateral there, `z` the height to look at. `buf` is
+// scratch for AILINE_WALL_GATHER walls, and the ground found under the route
+// comes back in `roadZ`.
 static void sampleGaps(const AiLineWalls* walls, AiLineWall* buf, const float* at,
 		float z, float line, WallGaps* g, float* roadZ) {
 	// Each wall's lateral extent inside the sample's strip (AILINE_WALL_STRIP).
@@ -643,11 +598,9 @@ static void sampleGaps(const AiLineWalls* walls, AiLineWall* buf, const float* a
 		z = gz;
 	*roadZ = z;
 	// Asked about four times: round the route's point for the whole width,
-	// round a point either side of it, and round the line's own point.
-	// Topology answers from the one section the point asked about is in
-	// (topo_walls_near), and where the line or the road's far side is in the
-	// next section over -- 4106F's 4876 m, 4044B's 4462 m -- the route's
-	// question alone never heard of the walls there.
+	// round a point either side of it, and round the line's own point. The
+	// collision only answers from the section the point asked about is in
+	// (topo_walls_near), so one question misses walls in the next section over.
 	for (int q = 0; q < 4; q++) {
 		if (q == 3 && fabsf(line) < 1.0f) continue;
 		const float side = q == 1 ? -AILINE_WALL_SIDE : (q == 2 ? AILINE_WALL_SIDE : 0.0f);
@@ -768,12 +721,11 @@ static int fairIndex(const AiLine* t, int u) {
 	return u >= 0 && u < t->n ? u : -1;
 }
 
-// One stretch faired (AILINE_FAIR_*): the m samples from s, unwrapped. `flags`
-// is the wall pass's: bit 2 held still, bit 4 squeezed; lo/hi each sample's
-// own gap. The bends' normal equations are banded five wide and solved
-// directly; a sample the solution puts outside its gap is held at the edge and
-// the rest solved again, and one held where the bending would sooner leave the
-// edge is let go.
+// Fairs one stretch (AILINE_FAIR_*): the m samples from s, unwrapped. lo/hi are
+// each sample's own gap, and `flags` the wall pass's: 2 held still, 4 squeezed.
+// This is a least-squares fit with a banded matrix, solved directly. A sample
+// the solution puts outside its gap is held at the edge and the rest solved
+// again; one held where the bending would rather pull it in is let go.
 static void fairRun(AiLine* t, const float* at, const float* lo, const float* hi,
 		const u8* flags, int s, int m) {
 	static const double c[3] = { 1.0, -2.0, 1.0 };
@@ -901,11 +853,12 @@ static void fairRun(AiLine* t, const float* at, const float* lo, const float* hi
 	free(state);
 }
 
+// Refits the m samples from s: fairRun, or cornerRun for the bends.
 typedef void (*FairRunFn)(AiLine* t, const float* at, const float* lo, const float* hi,
 	const u8* flags, int s, int m);
 
-// Every stretch the wall pass touched (flags bit 8) faired by `run`,
-// AILINE_FAIR_PAD samples either side (bit 16).
+// Runs `run` over every stretch the pass marked (flags value 8), widened by
+// AILINE_FAIR_PAD samples either side (value 16).
 static void fairLine(AiLine* t, const float* at, const float* lo, const float* hi, u8* flags,
 		FairRunFn run) {
 	const int n = t->n;
@@ -944,9 +897,13 @@ static void fairLine(AiLine* t, const float* at, const float* lo, const float* h
 	}
 }
 
-// The wall pass. Returns how many samples it moved the line at; `crossings`
-// gets how many walls the line has no way round and `squeezed` at how many
-// samples the ramps in from either side left it no room.
+// Moves the line clear of the walls (AILINE_WALL_*), fairs it, records the walls
+// it still goes through and takes the road's edges in from the walls. Returns
+// how many samples it moved the line at; `crossings` gets how many walls have
+// no way round and `squeezed` at how many samples the ramps left it no room.
+//
+// cross[] holds a mask per sample: 1 a wall is gone through here, 2 left free
+// near one, 4 squeezed, 8 touched by this pass, 16 in a stretch to fair.
 static int wallPass(AiLine* t, const float* at, const AiLineWalls* walls,
 		float* lo, float* hi, int* crossings, int* squeezed) {
 	*crossings = *squeezed = 0;
@@ -967,11 +924,9 @@ static int wallPass(AiLine* t, const float* at, const AiLineWalls* walls,
 	}
 
 	// Which gap the line is to be in at every sample: the cheapest way through
-	// them all. Staying in one road from a sample to the next is free, going
-	// through a wall costs AILINE_WALL_THROUGH, a sample costs how far the
-	// matched line is outside the gap, and AILINE_WALL_ASIDE more where the race
-	// route is plainly in another gap. A sample with no gaps at all is a single
-	// state anything leads into and out of. from[] is the way back.
+	// them all, by the costs at AILINE_WALL_*. Staying in one road from a sample
+	// to the next is free. A sample with no gaps at all is a single state that
+	// anything leads into and out of. from[] is the way back.
 	u8* from = (u8*)malloc((size_t)t->n * AILINE_WALL_GAPS);
 	if (!from) {
 		free(gaps); free(gap); free(cross); free(buf); free(base); free(road);
@@ -1007,6 +962,7 @@ static int wallPass(AiLine* t, const float* at, const AiLineWalls* walls,
 		}
 		memcpy(cost, next, sizeof(float) * (size_t)states);
 	}
+	// Back along the cheapest way, noting where it went through a wall.
 	{
 		const int last = t->n - 1;
 		int j = 0;
@@ -1025,7 +981,7 @@ static int wallPass(AiLine* t, const float* at, const AiLineWalls* walls,
 	}
 	free(from);
 	// The line bounded to that gap, but left free AILINE_WALL_CROSS samples
-	// either side of a wall it has to go through (cross[] bit 2).
+	// either side of a wall it has to go through (cross[] value 2).
 	for (int k = 0; k < t->n; k++) {
 		lo[k] = -1e30f;
 		hi[k] = 1e30f;
@@ -1072,12 +1028,9 @@ static int wallPass(AiLine* t, const float* at, const AiLineWalls* walls,
 		if (fabsf(t->v[k * F_COUNT + F_LINE] - base[k]) > 0.05f) moved++;
 
 	// Every wall the finished line still goes through from one sample to the
-	// next: the ones there was no way round, and the ones the ramps could not
-	// take it clear of in time -- 4042F's 3,218 m and 3,282 m faces are both
-	// across the whole deck, but are met at an angle, and the line was only
-	// ever squeezed against them. A wall counts if it reaches into the body
-	// band over the road before it, so the face of a ledge the race drops off
-	// is not one.
+	// next: those with no way round, and those the ramps could not clear in
+	// time. A wall counts if it reaches into the body band over the road before
+	// it, so the face of a ledge the race drops off is not one.
 	for (int k = 1; k < t->n + (t->loop ? 1 : 0); k++) {
 		const int k0 = k - 1, k1 = wrapIndex(t, k);
 		const float* a0 = at + 4 * k0;
@@ -1121,26 +1074,20 @@ static int wallPass(AiLine* t, const float* at, const AiLineWalls* walls,
 // ------------------------------------------------------- the grid's road
 //
 // A retail racer finds its route from where the car is (FindClosestTrackRoute,
-// 0x80006968) and keeps to it, choosing the next at each signpost by its
-// relevance to the track path (DetermineRelevanceOfRoutesToTrackPath,
-// 0x801FE998). The port's one line is matched along the race route instead,
-// and the two part where the grid is on a road the race route is not (TASKS.md
-// #280). 4002F's five slots are on the southern carriageway of a dual road, 8
-// to 19 m right of the route at 3,842 m; a median starts 12 m ahead and splits
-// the road as far as the next crossroads, 750 m on, and the race route and the
-// line take the northern carriageway. No car can cross in 12 m: each ran into
-// the median's nose or up the far side of it, and four never finished. 4083B's
-// grid is the same at 482 m. PORT: where the grid cannot reach the line's road
-// -- the grid's centre is outside the line's edges within AILINE_GRID_AHEAD,
-// give or take AILINE_GRID_SLACK and AILINE_GRID_STEER a metre -- the posted
-// road under the grid is followed both ways, taking the nearest route posted
-// the race's way within AILINE_GRID_NEXT wherever a posting ends, as a car on
-// it would find its next route, until its racing line rejoins the line:
-// crosses it, or runs within AILINE_GRID_JOIN of it for AILINE_GRID_JOINED
-// samples, at the same height and heading. The stretch between is that road on
-// every lap (retail's later laps would choose at the signposts), faded into the
-// line over the last AILINE_GRID_RAMP samples before each join -- its laterals
-// off the race route change as fast as that road leaves it, so no step limit.
+// 0x80006968) and keeps to it, choosing the next at each signpost
+// (DetermineRelevanceOfRoutesToTrackPath, 0x801FE998). The port's one line is
+// matched along the race route instead, so it can be on the other carriageway
+// from the grid, with a median between them that the field would drive into.
+//
+// PORT: where the grid's centre is outside the line's edges within
+// AILINE_GRID_AHEAD (give or take AILINE_GRID_SLACK, and AILINE_GRID_STEER a
+// metre), the posted road under the grid is followed both ways instead. Where
+// its posting ends the walk takes the nearest route posted the race's way within
+// AILINE_GRID_NEXT. It ends where its racing line rejoins the line at the same
+// height and heading, by crossing it or by running within AILINE_GRID_JOIN of it
+// for AILINE_GRID_JOINED samples, and is faded into it over the last
+// AILINE_GRID_RAMP samples. The stretch between is that road on every lap,
+// where retail's later laps would choose at the signposts.
 #define AILINE_GRID_AHEAD    40.0f   // m past the grid the line's road has to be reached in
 #define AILINE_GRID_STEER    0.3f    // m sideways a car makes per m along
 #define AILINE_GRID_SLACK    1.0f    // m outside the line's edges the grid may be
@@ -1165,8 +1112,8 @@ typedef struct {
 	float cx, cy, lx, ly, hl, hr, z, dx, dy;
 } GridVtx;
 
-// Segment j's direction against `h` as a cosine, 0 where j is not a segment
-// of one route.
+// Segment j's direction against `h` as a cosine; 0 where j and j + 1 are not
+// points of one route.
 static float gridAlign(const TrackRouteSet* s, int j, const float h[2]) {
 	if (j < 0 || j + 1 >= s->nPts) return 0.0f;
 	const TRPoint* a = &s->pts[j];
@@ -1211,24 +1158,11 @@ static void gridVtx(const TrackRouteSet* s, int j, bool up, float u, GridVtx* v)
 	v->dy = ty;
 }
 
-// The posted road from segment j (driven `up` it or down), with the race
-// (`fwd`) or against it, from the end of j behind the walk -- and one segment
-// further back where the route goes on, so the grid's own sample is crossed.
-// Down the same route while it is posted the same way; where that ends, onto
-// the nearest other route posted the race's way within AILINE_GRID_NEXT, and
-// where there is none, on down this one unposted for AILINE_GRID_UNPOSTED
-// points. Returns how many points it wrote.
-//
-// PORT (TASKS.md #280): onto another road the walk keeps the lateral its line
-// had and takes the new road's own racing line over at AILINE_STEP_RATE, the
-// rate rampSteps evens the matched line's route changes out to. Put on the
-// new road's line where it changed, 4002F's walk stepped 3.6 m in a metre
-// where route 82 hands over beside the grid and 9.8 m in one sample onto a
-// road 30 m wide at 4,676 m: the car third on the grid steered 44 degrees at
-// the start into the car beside it, the two sat locked for two seconds, and
-// the car behind them was still under 4 m/s 8 s after the start. The steps
-// are the walk's own, so they are taken out here; the laterals across the
-// race route cannot ramp them, the grid's road there being 55 m from it.
+// PORT: fades out the sideways step where the walk changes road. The walk keeps
+// the lateral its line had (`carry`, metres right of the new road's line) and
+// loses it at AILINE_STEP_RATE, as rampSteps does for the matched line. It has
+// to be done here: laterals across the race route cannot ramp it when the
+// grid's road is far from that route.
 static void gridCarry(const GridVtx* prev, GridVtx* v, float* carry) {
 	const float dx = v->cx - prev->cx, dy = v->cy - prev->cy;
 	const float fall = AILINE_STEP_RATE * sqrtf(dx * dx + dy * dy);
@@ -1237,6 +1171,13 @@ static void gridCarry(const GridVtx* prev, GridVtx* v, float* carry) {
 	v->ly -= v->dx * *carry;
 }
 
+// Follows the posted road from segment j (driven `up` its route or down), with
+// the race (`fwd`) or against it, and writes the points it passes, at most
+// `max`; returns how many. It starts at the end of j behind the walk, and one
+// segment further back where the route goes on, so that the grid's own sample
+// is crossed. It stays on the route while that is posted the same way, then
+// takes the nearest other route posted the race's way within AILINE_GRID_NEXT,
+// or with none goes on down this one for AILINE_GRID_UNPOSTED points.
 static int gridWalk(const TrackRouteSet* s, int j, bool up, bool fwd, GridVtx* out, int max) {
 	const TRPoint* pts = s->pts;
 	bool inc = fwd != up;
@@ -1421,8 +1362,8 @@ static void gridFill(float* o, const float* at, int k, const GridVtx* v, float l
 		o[F_RIGHT] = lat + gb + AILINE_WALL_MARGIN - AILINE_WALL_EDGE;
 }
 
-// Sample k of the line made the walk's w, faded f of the way back to what the
-// line had there.
+// Overwrites sample k of the line with the walk's sample w, faded f of the way
+// back to what the line had there.
 static void gridPut(AiLine* t, int k, const float* w, float f) {
 	float* o = t->v + k * F_COUNT;
 	for (int q = F_LINE; q <= F_DY; q++) o[q] = lerpf(w[q], o[q], f);
@@ -1445,13 +1386,14 @@ static float gridFade(int i, int j) {
 	return f < 0.0f ? 0.0f : f;
 }
 
-// The grid's road put in the line where the grid cannot reach the line's.
-// lo/hi are scratch. Returns how many samples it replaced.
+// Puts the grid's road in the line where the grid cannot reach the line's own
+// (AILINE_GRID_*). lo/hi are scratch. Returns how many samples it replaced.
 static int gridRoad(AiLine* t, const TrackRouteSet* s, const float* at, const float* gridXY,
 		int nGrid, float startZ, const AiLineWalls* walls, float* lo, float* hi,
 		void (*log)(const char* msg)) {
 	char b[288];
 	if (!gridXY || nGrid <= 0 || t->n < 4 * AILINE_GRID_RAMP) return 0;
+	// The grid's centre, and the line's sample nearest it.
 	float G[2] = { 0.0f, 0.0f };
 	for (int i = 0; i < nGrid; i++) {
 		G[0] += gridXY[2 * i];
@@ -1472,6 +1414,7 @@ static int gridRoad(AiLine* t, const TrackRouteSet* s, const float* at, const fl
 	const float* a = at + 4 * kG;
 	const float gl = (G[0] - a[0]) * a[2] + (G[1] - a[1]) * a[3];
 	const int ahead = (int)(AILINE_GRID_AHEAD / t->step);
+	// How far on the line's road gets out of the grid's reach; 0 for never.
 	int cut = 0;
 	for (int j = 1; j <= ahead && !cut; j++) {
 		if (!t->loop && kG + j >= t->n) break;
@@ -1567,12 +1510,10 @@ static int gridRoad(AiLine* t, const TrackRouteSet* s, const float* at, const fl
 	const int iF = res[bf][0], iB = res[bb][1];
 	const int jF = iF <= limF ? iF : 0, jB = iB <= limB ? iB : 0;
 	float w[F_COUNT];
-	// Back first: each re-walk reads the line it may rejoin, and the forward
-	// stretch starts at the grid's own sample, which the backward walk's join
-	// test starts from -- written first, the backward walk found the line
-	// already on it there, rejoined one sample back, and the rest of the
-	// backward stretch was filled from the forward walk's crossings (4002F,
-	// a 15 m swing in 16 m behind the grid). Neither stretch reaches the other.
+	// The backward stretch has to be written first. Both start from the
+	// grid's own sample, and the backward walk's test for having rejoined the
+	// line would pass at once if the forward stretch were already written
+	// there. Neither stretch reaches the other.
 	gridFollow(s, t, at, cj[bb], gridDrives(s, cj[bb], D) < 0, false, kG, limB, v, lat, vi, vu);
 	for (int i = 1; i < iB; i++) {
 		const int k = wrapIndex(t, kG - i);
@@ -1615,29 +1556,19 @@ static int gridRoad(AiLine* t, const TrackRouteSet* s, const float* at, const fl
 	return iF + iB - 1;
 }
 
-// PORT (TASKS.md #280): the road's edges take in the grid. The slots are where
-// the race puts the field, so they are road, but the posted roads the line
-// matched there need not cover the grid: 4104F's line goes from one road to
-// another 10 m past the start, the two overlap by 3 m, and rampEdges, closing
-// the edges in ahead of that, left a 3.3 m road over a grid 12 m wide between
-// walls 35 m apart. The car slotted 6.8 m right of the line was held to its
-// edge, its path ran across the car ahead of it, and it sat on the grid for
-// 3.7 s while the field pulled away -- 26 cars of 10 grids started outside
-// their road. So each slot beside the line widens the edge on its side to
-// keep it AILINE_GRID_EDGE in, which is opponent.c's LINE_EDGE_MARGIN, and the
-// widening falls off at AILINE_STEP_RATE ahead of it until the edge the line
-// had already holds it.
+// PORT: widens the road's edges to take in the grid. The slots are road, since
+// the race puts the field there, but the posted roads the line matched need not
+// cover them, and a car outside its road is held to the edge across the path of
+// the car ahead. Each slot beside the line widens the edge on its side to keep
+// the car AILINE_GRID_EDGE inside it (opponent.c's LINE_EDGE_MARGIN), and the
+// widening falls off ahead at AILINE_STEP_RATE until the line's own edge holds.
 //
-// It runs last, after the wall pass, both edge ramps and the grid's road:
-// rampEdges reopens an edge after a narrowing only at AILINE_STEP_RATE, and a
-// wall 20 m behind 4101F's grid still held Bryce's edge 5 m inside his slot
-// when the ramp got there -- but no car on the grid came through that
-// narrowing. So the walls are asked again here, at each sample, about where
-// the car's middle would be on the widened edge: the edge stays inside that
-// gap, the widening ends where the line is in another gap (it never reaches
-// across a median to the line), and it closes in ahead of a wall at
-// AILINE_STEP_RATE, as rampEdges does. A slot short of a sprint line's first
-// sample is not beside it (opponent.c's shortOfStart).
+// It runs after the wall pass, the edge ramps and the grid's road, because
+// rampEdges would narrow it again for a wall behind the grid. So it asks the
+// walls itself: the edge stays inside the gap the car's middle would be in,
+// stops where the line is in another gap (never across a median), and closes in
+// ahead of a wall at AILINE_STEP_RATE. A slot short of a sprint line's first
+// sample is not beside it and is skipped (opponent.c's shortOfStart).
 #define AILINE_GRID_EDGE   1.2f
 #define AILINE_GRID_BEHIND 2       // samples behind a slot's own it holds, a car being a little either side
 #define AILINE_GRID_HOLDS  96      // samples ahead it may hold at most
@@ -1720,22 +1651,20 @@ static void gridHold(AiLine* t, const float* at, const float* gridXY, int nGrid,
 	free(buf);
 }
 
-// PORT (TASKS.md #280): the line is kept as laterals across the race route,
-// and a lateral is only the across part of where the road's line was matched.
-// On the inside of a route corner tighter than the line is far from the route
-// the world points run backwards: 4101F's line is 15 m inside a route corner
-// of 11 m at 702 m, ran 9 m back east and crossed itself, and a car finding
-// itself on it was turned round. Retail's line is its route points in the
-// world and never runs back. Where the line's world points run back against
-// the race route, the loop is cut where the line crosses itself -- the
-// widest crossing, or where it comes nearest itself, within
-// AILINE_FOLD_REACH samples of the fold either way -- the samples between
-// spread along the cut, its corner rounded over AILINE_FOLD_ROUND samples,
-// and the laterals put back from the world points.
+// PORT: cuts the loops out of the line. The line is kept as laterals across the
+// race route, so on the inside of a route corner tighter than the line's
+// distance from the route its world points run backwards and the line crosses
+// itself, which turns a car on it round. Retail's line is its route points in
+// the world and never does this. Where the line runs back, the loop is cut at
+// the widest place it crosses itself (or comes nearest to) within
+// AILINE_FOLD_REACH samples of the fold, the samples between are spread along
+// the cut, the corner is rounded over AILINE_FOLD_ROUND samples, and the
+// laterals are put back from the world points.
 #define AILINE_FOLD_REACH   16      // samples either side of a fold searched for where the line crosses
 #define AILINE_FOLD_NEAR    0.5f    // metres apart two stretches of the line count as crossing
 #define AILINE_FOLD_ROUND   2       // samples either side of a cut its corner is rounded over
 
+// Clamps x to 0..1.
 static float unit01(float x) { return x < 0.0f ? 0.0f : (x > 1.0f ? 1.0f : x); }
 
 // The nearest points of segments p0-p1 and q0-q1, as fractions along each;
@@ -1766,6 +1695,7 @@ static float segNearest(const float* p0, const float* p1, const float* q0, const
 	return dx * dx + dy * dy;
 }
 
+// Sample k's world point {x, y}, k wrapped or clamped to the line.
 static float* lineXY(AiLine* t, int k) { return t->v + wrapIndex(t, k) * F_COUNT + F_WX; }
 
 // How far the line's world point moves along the race route from sample k to the next.
@@ -1776,6 +1706,7 @@ static float foldAdvance(AiLine* t, const float* at, int k) {
 	return (q[0] - p[0]) * -a[3] + (q[1] - p[1]) * a[2];
 }
 
+// Cuts every fold (AILINE_FOLD_*) it finds in one pass and returns how many.
 static int unfold(AiLine* t, const float* at) {
 	const int last = t->loop ? t->n : t->n - 1;   // segments: sample k to k + 1
 	enum { WIN = 3 * AILINE_FOLD_REACH + 2 * AILINE_FOLD_ROUND + 8 };
@@ -1875,23 +1806,17 @@ static int unfold(AiLine* t, const float* at) {
 	return cuts;
 }
 
-// PORT (TASKS.md #280): the line round a bend no car can follow. The line is
-// laterals across the race route, and where the route bends hard itself its
-// normals all but meet: 4087B's hairpin route bends on 8 m, and the line 5 -
-// 8 m inside it took 4 m of route to 1.3 m of line at 480 m and turned 90
-// degrees in 10 m. The field arced round it 5 - 8 m outside, on the road but
-// off every offset, and a first-lap pack met itself there (Eric backed out
-// from Steve's door at 488 m). No fair across the route can open it out --
-// the bending of points on normals that meet is least where they meet, so it
-// bunches them -- and retail's FuturePoints interpolates its corners itself
-// (FinishInterpolatingCorners, 0x80035C84, from Update), which is not ported.
-// So wherever the line's world points bend tighter than AILINE_CORNER_R over
-// AILINE_CORNER_SPAN of their own metres either side, the stretch,
-// AILINE_FAIR_PAD samples either side, is refitted as free world points: the
-// least bending (their second difference), near where they were only outside
-// the bend, each inside its own sample's road AILINE_CORNER_EDGE in --
-// opponent.c's LINE_EDGE_MARGIN and LINE_CHORD_SAG -- or no further out than
-// it already is, but free along it, so the points spread round the bend.
+// PORT: opens out bends no car can follow. Where the race route itself bends
+// hard its normals nearly meet, so laterals across it bunch the line's points
+// together and turn it on a few metres. No smoothing across the route can fix
+// that, and retail's own answer (FuturePoints::FinishInterpolatingCorners,
+// 0x80035C84) is not ported. So wherever the line bends tighter than
+// AILINE_CORNER_R, measured over AILINE_CORNER_SPAN of its own metres either
+// side, the stretch plus AILINE_FAIR_PAD samples each way is refitted as free
+// world points: the least bending (their second difference), held near where
+// they were only outside the bend. Each stays AILINE_CORNER_EDGE inside its own
+// sample's road (opponent.c's LINE_EDGE_MARGIN plus LINE_CHORD_SAG), or no
+// further out than it was, but may move along it.
 #define AILINE_CORNER_SPAN  8.0f
 #define AILINE_CORNER_R     12.0f
 #define AILINE_CORNER_EDGE  2.2f
@@ -2047,7 +1972,8 @@ static void cornerRun(AiLine* t, const float* at, const float* lo, const float* 
 	free(state);
 }
 
-// Returns how many samples it found on bends no car can follow.
+// Finds the samples on bends no car can follow, has those stretches refitted
+// (cornerRun) and returns how many there were.
 static int cornerPass(AiLine* t, const float* at) {
 	const int n = t->n;
 	float* s = (float*)malloc(sizeof(float) * (size_t)(n + 1));
@@ -2159,6 +2085,10 @@ static bool roadCross(const TrackRouteSet* s, int route, int lo, int hi, int nea
 	return false;
 }
 
+// Builds the racing line a race's field drives. The stages: match each sample
+// of the race route to a TrackRoute road, bridge what nothing matched, smooth,
+// ramp the steps, move the line and its edges clear of the walls, fit it to the
+// grid, then take out folds and impossible bends. See trackroute.h.
 AiLine* ailine_build(const TrackRouteSet* s, const RaceRoute* route, float startZ,
 		const float* gridXY, int nGrid, const AiLineWalls* walls, void (*log)(const char* msg)) {
 	char b[288];
@@ -2197,18 +2127,13 @@ AiLine* ailine_build(const TrackRouteSet* s, const RaceRoute* route, float start
 	int nCand = 0, scanAt = -1;
 	int prevRoute = -1, matched = 0, switches = 0, upSamples = 0, unposted = 0;
 	int offRoad = 0;
-	// PORT (TASKS.md #280): FindClosestTrackRoute answers for one car where it
-	// is now; the line answers for every sample at once, so its roads are
-	// chosen for the whole race route -- the cheapest way along it, each
-	// sample's road costing what it did, and each step from one sample's road
-	// to the next paying the height change, the jump (AILINE_JUMP_*) and for
-	// leaving a route as before. Chosen a sample at a time, the line kept
-	// whatever road it had: 4087B's dual road from 3,030 m has a carriageway
-	// each way, 4 m apart, and the line took the one against the race (6 more
-	// every sample) because the one with it was a 4 m jump away (12, once). It
-	// kept it past the median's nose at 3,107 m until it went out of reach at
-	// 3,135 m, its 13 m step back to the race's side was ramped across the
-	// nose, and the field piled into it.
+	// PORT: FindClosestTrackRoute answers for one car where it is now; this
+	// has to answer for every sample at once. So the roads are chosen as the
+	// cheapest way along the whole race route: each sample's road has its own
+	// cost, and each step to the next sample's road pays for the height change,
+	// the sideways jump (AILINE_JUMP_*) and for leaving a route. Choosing one
+	// sample at a time would stay on a wrong-way carriageway for its whole
+	// length, just to avoid the single jump off it.
 	MatchState* st = (MatchState*)malloc(sizeof(MatchState) * AILINE_MATCH_STATES * (size_t)t->n);
 	u8* nst = (u8*)calloc((size_t)t->n, 1);
 	s8* pick = (s8*)malloc((size_t)t->n);
@@ -2635,8 +2560,8 @@ AiLine* ailine_build(const TrackRouteSet* s, const RaceRoute* route, float start
 		}
 	}
 
-	// Walls AILINE_HOP_JOIN apart or less are one -- 4042F's face at 3,316 m
-	// is a 0.2 m step and then the rest of it 4 m on.
+	// Walls AILINE_HOP_JOIN apart or less are one: a face can be a small step
+	// with the rest of it a few metres on.
 	{
 		int n = 0;
 		for (int i = 0; i < t->nWall; i++) {
@@ -2800,6 +2725,7 @@ static void lineSpan(const AiLine* t, float dist, int* k0, int* k1, float* f) {
 	}
 }
 
+// The line's heading a fraction f of the way from sample k0 to k1.
 static void lineDir(const AiLine* t, int k0, int k1, float f, float out[2]) {
 	float h0[2], h1[2];
 	lineHeading(t, k0, h0);
@@ -2901,15 +2827,15 @@ bool ailine_face_ahead(const AiLine* t, float from, float within, AiLineCrossing
 
 // ------------------------------------------------------------ traffic lanes
 //
-// See trackroute.h.
+// Where each of the four traffic lanes runs beside the racing line. See
+// trackroute.h.
 
-// A road near a sample: the segment of a route nearest the line within
-// LANES_REACH that runs within LANES_ALIGN of the line's heading (either way,
-// cos) and is posted for racers the way it is driven -- the roads a racer
-// drives; a Routes file's unposted ones (4201F's first four) are traffic's.
-// Where a race splits, the two roads run 20 m and more either side of the
-// line and 9 m above or below it (4201F from 1263 m), so neither the reach nor
-// the height is held to the line's own road.
+// A road near a sample is the segment of a route nearest the line within
+// LANES_REACH that runs within LANES_ALIGN (a cosine) of the line's heading,
+// either way, and is posted for racers in the direction it is driven. Unposted
+// roads are the traffic's own. The reach is wide, and the height is not
+// tested, because where a race splits its two roads can run 20 m or more
+// either side of the line and well above or below it.
 #define LANES_REACH  30.0f
 #define LANES_ALIGN  0.7f
 #define LANES_N      (TRACK_LANE_LAST - TRACK_LANE_FIRST + 1)
@@ -2927,15 +2853,18 @@ struct TrackLanes {
 	TrackLaneRoad* cell;   // line->n * LANES_N; lat NAN where no road has the lane
 };
 
+// One route as seen from one sample of the line. `on` is false where the route
+// is not a road near it, and then nothing else is set.
 typedef struct {
-	bool on, fwd;
-	int seg;
-	float u, d2, ahead;   // how far the route runs on, the way it is driven
+	bool on, fwd;      // fwd: driven the way its points run
+	int seg;           // the point its nearest segment starts at
+	float u, d2, ahead;   // along that segment 0..1; squared distance; metres the route runs on
 	float cx, cy, z;   // the road's middle and height there
 	float wx, wy;      // the way it is driven
-	float halfL, halfR;
+	float halfL, halfR;   // half-widths, the driver's left and right
 } LaneRoad;
 
+// True where the route has any traffic lane for that direction.
 static bool routeHasLanes(const TRRoute* rt, bool fwd) {
 	for (int l = 0; l < LANES_N; l++)
 		if (rt->line[TRACK_LANE_FIRST + l + (fwd ? 0 : 4)]) return true;
@@ -3033,6 +2962,7 @@ TrackLanes* trackroute_lanes(const TrackRouteSet* s, const AiLine* line,
 		trackroute_lanes_free(t);
 		return NULL;
 	}
+	// Each point's distance along its own route.
 	for (int r = 0; r < s->nRoutes; r++) {
 		const TRRoute* rt = &s->routes[r];
 		for (int i = rt->first; i < rt->first + rt->count; i++) {
@@ -3223,23 +3153,25 @@ float trackroute_lane_run(const TrackLanes* t, int lane, float dist, float cap) 
 	return cap;
 }
 
-// --------------------------------------------- the race's forks (TASKS.md #409)
+// -------------------------------------------------------- the race's forks
 //
-// See trackroute.h.
+// Branches off the line that a racer may choose at a signpost. See
+// trackroute.h.
 
 #define FORK_REACH     70.0f   // m either side of the line a branch is looked for on
 #define FORK_NEAR      40.0f   // m from the line the sign's old point may be
 #define FORK_WINDOW    120.0f  // m of race either side of the sign's raceDist searched
 #define FORK_RAMP      6       // samples the line blends into and out of a branch over
 #define FORK_OUT       1.0f    // m outside the line's road a branch has to go to be one
-#define FORK_IN        0.5f    // m inside the line's road edges a branch is back on it...
+#define FORK_IN        0.5f    // m inside the line's road edges a branch has to be to count as back on it
 #define FORK_RAMP_IN_MAX 20    // samples, 40 m: a blend in is under the 60 m racers decide at
-#define FORK_REJOIN    8       // ...for this many metres running
+#define FORK_REJOIN    8       // m running it has to stay inside them before it ends there
 #define FORK_BACKTRACK 3.0f    // samples a branch may step back where two routes meet
 #define FORK_MAX_RUN   400     // samples a branch may span
 #define FORK_MAX       64
 
 typedef struct {
+	// One branch. Its samples line up one for one with the line's own.
 	int k0, n;          // first line sample (wrapped on a loop), samples spanned
 	int sign;           // line samples before the sign's own, from k0
 	float p;            // the chance a racer takes it
@@ -3287,9 +3219,9 @@ static float hopOff(const AiLine* t, const TrackRouteSet* s, int k) {
 	return sqrtf(px * px + py * py);
 }
 
-// PORT (#549): a hop leaves its route where the race's line has left it, not at
-// the last sample matched to it: back over the from-route's samples while the
-// line runs farther than AILINE_HOP_OFF from them, and on over the to-route's.
+// PORT: moves a hop from the last sample matched to its route to where the line
+// really left it: back over the from-route's samples while the line runs
+// farther than AILINE_HOP_OFF metres from them, and on over the to-route's.
 #define AILINE_HOP_OFF 4.0f
 static void hopMove(const AiLine* t, const TrackRouteSet* s, int* a, int* b) {
 	const int ra = s->pts[t->seg[*a]].route, rb = s->pts[t->seg[*b]].route;
@@ -3383,8 +3315,8 @@ static int routeByNum(const TrackRouteSet* s, int num) {
 	return trackroute_route_by_num(s, num);
 }
 
-// The line's sample nearest (x, y) within FORK_WINDOW m of race either side of
-// `rd`; its distance in `outD`.
+// The line's sample nearest (x, y), searched within FORK_WINDOW m either side
+// of race distance `rd`; how far off it is goes in `outD`. -1 for none.
 static int forkNearest(const AiLine* t, float x, float y, float rd, float* outD) {
 	const int span = (int)(FORK_WINDOW / t->step);
 	const int c = (int)(rd / t->step);
@@ -3404,15 +3336,14 @@ static int forkNearest(const AiLine* t, float x, float y, float rd, float* outD)
 	return best;
 }
 
-// The branch as a driver takes it: route `r`'s points from `from` on, down
-// the route (`up` false) or up it. Each vertex: its racing line, its road's
-// middle, the driver's half-widths, height and the race's distance.
+// One point of a branch as its driver takes it: the racing line there, the
+// road's middle, the driver's half-widths, the height and the race distance.
 typedef struct {
 	float lx, ly, cx, cy, hl, hr, z, rd;
 } ForkVtx;
 
-// The type-2 sign at route `r`'s point `j` a car driving it `up` (or down)
-// reads -- IsAlways, the sign every car takes -- or NULL.
+// The sign that sends every car off route `r` at its point `j` when driving it
+// `up` (or down): type 2, retail's IsAlways. NULL where there is none.
 static const TRSign* forkExit(const TrackRouteSet* s, int r, int j, bool up) {
 	const int num = s->routes[r].num;
 	for (int i = 0; i < s->nSigns; i++) {
@@ -3425,12 +3356,13 @@ static const TRSign* forkExit(const TrackRouteSet* s, int r, int j, bool up) {
 	return NULL;
 }
 
-// Where a branch leads it is a chain of routes: at a type-2 sign the car
-// drives on onto the sign's route (r918 p9 -> r784 on 4014F) until it is back
-// on the line's road. At most FORK_HOPS of them.
+// A branch can be a chain of routes: at a type-2 sign the car drives on onto
+// the sign's route, until it is back on the line's road. At most FORK_HOPS.
 #define FORK_HOPS 6
 #define FORK_VTX  1024
 
+// Lists the branch's points in driving order, from route `r`'s point `from`
+// down the route (`up` false) or up it, following the chain. Returns the count.
 static int forkWalk(const TrackRouteSet* s, int r, int from, bool up, ForkVtx* out, int max) {
 	int nv = 0, hops = 0;
 	for (;;) {
@@ -3544,10 +3476,10 @@ static void forkPos(const AiLine* line, const TRFork* k, int c, float out[2]) {
 	if (!ailine_pose(line, d, lat, out, NULL)) out[0] = out[1] = 0.0f;
 }
 
-// Each cell's curvature, as aispeed_build measures the line's: the circle
-// through the path FORK_CURV_SPAN metres either side (the speed profile's
-// AISPEED_CURV_SPAN). Retail's racer on a branch reads the branch route's own
-// limits; the line's profile knows nothing of a branch's bends.
+// Each cell's curvature, measured the way aispeed_build measures the line's:
+// the circle through the path FORK_CURV_SPAN metres either side (the speed
+// profile's AISPEED_CURV_SPAN). The line's speed profile knows nothing of a
+// branch's bends. Frees the path, which nothing needs after this.
 #define FORK_CURV_SPAN 15.0f
 static void forkCurv(const AiLine* line, TRFork* k) {
 	k->curv = (float*)malloc(sizeof(float) * (size_t)k->n);

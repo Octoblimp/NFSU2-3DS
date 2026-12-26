@@ -1,4 +1,4 @@
-// NFSU2-3DS: the collision sounds (colsfx.h), TASKS.md #298.
+// The collision sounds; colsfx.h explains them and lists the retail functions.
 #include "colsfx.h"
 
 #include "aems.h"
@@ -93,8 +93,8 @@ static const uint16_t kWooshVol[60] = {
 	26028, 26028, 26028, 26028, 26028, 26028, 26028, 26028, 26028, 26028, 26028, 26028,
 };
 
-// ImpactSlopeSensitivity (0x80321814): the impulse slope's input range, times
-// this, by surface.
+// How hard a hit each surface needs: scales the impulse slope's input range, by
+// surface (ImpactSlopeSensitivity 0x80321814).
 static const float kSens[9] = { 18.0f, 2.5f, 15.0f, 1.0f, 20.0f, 8.0f, 1.0f, 2.5f, 2.5f };
 
 // IMPACT_INTENS_DISTRIBUTION (0x80355A3C): an impact's intensity, in twentieths,
@@ -104,8 +104,8 @@ static const float kIntensDist[20] = {
 	0.7472f, 0.7806f, 0.8115f, 0.8403f, 0.8672f, 0.8925f, 0.9163f, 0.9389f, 0.9603f, 0.9806f,
 };
 
-// Slope (Initialize 0x80085404, Update 0x800854BC, GetValue 0x8008544C): the
-// input clamped to [inMin, inMax], mapped onto [outMin, outMax].
+// Maps an input clamped to [inMin, inMax] onto [outMin, outMax] (retail Slope,
+// GetValue 0x8008544C).
 typedef struct { float outMin, outMax, inMin, inMax; } Slope;
 static const Slope kWallImpulse = { 0.0f, 1.0f, 0.0f, 3.0f };   // WallImpulseScale 0x803A3E2C
 static const Slope kWallScrape  = { 0.0f, 1.0f, 0.0f, 40.0f };  // WallScrapeScale 0x803A3E48
@@ -127,7 +127,8 @@ static float slopeValue(Slope s, float x)
 
 // ---------------------------------------------------------------- stitches
 
-// LoaderSoundStichs (0x8008C7B4): InGameCommon.bun's two 0x8003B500 chunks.
+// The sound stitches: InGameCommon.bun's two 0x8003B500 chunks (retail
+// LoaderSoundStichs 0x8008C7B4).
 // Each stitch is a 0x3B502 chunk (+0 its hash, +4 its volume, +6 its row in
 // the volume table, +8 its STICH_TYPE, +9 how many samples) followed by a
 // 0x3B503 one, the samples, 16 bytes each: +0 the sample, +1 its bank (0
@@ -136,17 +137,17 @@ static float slopeValue(Slope s, float x)
 typedef struct {
 	uint16_t vol, table;
 	uint8_t  type, count;
-	const uint8_t* rec;
+	const uint8_t* rec;   // its sample records, in s_bun
 } Stitch;
 
 #define STICH_TYPES 8
 static uint8_t* s_bun;                    // the chunks' payloads, end to end
 static Stitch*  s_stich;                  // sorted by type, in file order
 static int      s_stichN;
-static int      s_typeAt[STICH_TYPES + 1];
+static int      s_typeAt[STICH_TYPES + 1];   // where each type starts in s_stich
 
-// Counts the stitches in the payloads, into `out` when it is given; stops at
-// one cut short.
+// Counts the stitches in the payloads, and fills `out` when it is given; stops
+// at one cut short.
 static int stichWalk(const uint8_t* d, size_t len, Stitch* out)
 {
 	int n = 0;
@@ -175,6 +176,7 @@ static int stichWalk(const uint8_t* d, size_t len, Stitch* out)
 	return n;
 }
 
+// Loads and sorts the stitches; false when the file has none.
 static bool stichLoad(const char* path)
 {
 	FILE* f = fopen(path, "rb");
@@ -214,7 +216,7 @@ static bool stichLoad(const char* path)
 	return k > 0;
 }
 
-// cSTICH_PlayBack::GetStich: the idx-th stitch of a type, NULL past the end.
+// The idx-th stitch of a type, NULL past the end (cSTICH_PlayBack::GetStich).
 static const Stitch* getStich(int type, int idx)
 {
 	if (type < 0 || type >= STICH_TYPES || idx < 0) return NULL;
@@ -236,25 +238,26 @@ static int32_t stichTableVol(const Stitch* st)
 static bool          s_on;
 static const CarSim* s_player;
 static uint32_t*     s_rng;
-static uint32_t      s_rngOwn;
+static uint32_t      s_rngOwn;    // used when the caller shares none
 static AemsBank*     s_bank[3];   // MB_Stich_Collision, MB_Stitch_Whoosh, FX_Misc_MB
 static float         s_now;       // WorldTimer, seconds: stops with the pause
 static bool          s_paused;
-static float         s_pausedFor;
-static float         s_reportIn;
-static int           s_impacts, s_scrapes, s_impactLogs, s_doneLogs;
+static float         s_pausedFor; // seconds the pause menu has been up
+static float         s_reportIn;  // seconds to the next debug report
+static int           s_impacts, s_scrapes, s_impactLogs, s_doneLogs;   // debug
 
-// SFX_Base::AdjustPitch, as carsfx.c's: a second into the pause, pitch 0.
+// Silences by pitch 0 a second into the pause (SFX_Base::AdjustPitch, as in
+// carsfx.c).
 static void adjustPitch(int32_t* pitch)
 {
 	if (s_paused && s_pausedFor > 1.0f)
 		*pitch = 0;
 }
 
-// The physics' Collision (0x801AB990 on): two bodies in contact, alive 0.3 s
-// past its last impulse (Collision::Update 0x801AC5EC). Retail makes one per
-// pair of bodies; the port's world is one body, so a car's collisions with it
-// are told apart by the ground and the walls, and two cars by the pair.
+// Two bodies in contact, alive 0.3 s past the last impulse (the physics'
+// Collision, 0x801AB990 on). Retail makes one per pair of bodies; the port's
+// world is one body, so a car's collisions with it are told apart as ground and
+// walls.
 #define COLL_MAX     32
 #define COLL_LIFE    0.3f
 typedef struct {
@@ -274,27 +277,27 @@ typedef struct {
 } Coll;
 static Coll s_coll[COLL_MAX];
 
-// cSampleWarpper: one AEMS sample of a stitch.
+// One AEMS sample of a stitch (cSampleWarpper).
 typedef struct {
 	AemsInst inst;
-	int32_t  data[6];
+	int32_t  data[6];      // member data: bank, sample, volume, pitch, azimuth, delay
 	int32_t  vol, pitch;   // the record's, less their random part
 	const uint8_t* rec;
 	bool     alive;
 } Sample;
 
-// cStichWrapper: a stitch playing.
+// A stitch playing (cStichWrapper).
 #define SAMPLE_MAX 15
 typedef struct {
 	const Stitch* st;
-	int32_t p[5];
+	int32_t p[5];          // SND_Params: [1] volume, [2] pitch, [3] azimuth
 	Sample  smp[SAMPLE_MAX];
 	int     n;
 	bool    playing;
 } Wrapper;
 
-// stSoundCollision, with stWorldCollision's, stCarOnCarCollision's and
-// stSmokableCollision's parts.
+// The sound of one collision (stSoundCollision, with its world, car-on-car and
+// smokeable variants' parts). "Smokeable" is retail's word for a breakable prop.
 #define SND_MAX 32
 typedef struct {
 	bool  used;
@@ -304,8 +307,8 @@ typedef struct {
 	Coll* coll;            // +0x1C
 	float pos[3];          // +0x20
 	float n[3];            // +0x30
-	int   impactInt;       // +0x40
-	int   scrapeInt;       // +0x44
+	int   impactInt;       // +0x40, 0..127
+	int   scrapeInt;       // +0x44, 0..127
 	const Slope* impSlope; // +0x90
 	const Slope* scrSlope; // +0x94
 	float dist;            // +0x98, to the player at Initialize
@@ -316,7 +319,10 @@ typedef struct {
 	const CarSim* car;     // +0xFC
 	float mph;             // +0x100
 	int   type, desc;      // 1 two cars; 1 the player, 4 a wall, 8 two cars, 0x10 a car
-	int   surface;         // +0x108, eSND_COL_SURFACE_TYPE
+	// +0x108, eSND_COL_SURFACE_TYPE: 0 car nose or tail on, 1 cars side by side,
+	// 2 roof, 3 floor, 4 wall head on, 5 along a wall, 7 car on prop, 8 prop on
+	// the world.
+	int   surface;
 	bool  impactActive;    // +0x11C
 	bool  impactBegun;     // +0x120
 	bool  scraping, ending, disabled, scrapeQueued, fading, inQueue;
@@ -339,9 +345,8 @@ typedef struct {
 } Snd;
 static Snd s_snd[SND_MAX];
 
-// EAXCollision: its list (+0x24), the queue of impacts to begin, the
-// queue's count as last appended (+0x34; nothing else updates it), the
-// impacts playing, and the five Collision state copies.
+// The sound list and the queue of impacts to begin (EAXCollision). s_queuedCount
+// is the queue's length as last appended; as in retail, nothing else updates it.
 #define MAX_IMPACTS 8
 static Snd* s_list[SND_MAX];
 static int  s_listN;
@@ -351,8 +356,8 @@ static int  s_queuedCount;
 static int  s_numPlaying;
 static Snd* s_state[MIXMAP_COL_COPIES];
 static bool s_newAttach[MIXMAP_COL_COPIES];   // SFXObj_Collision +0xBC
-// stWorldCollision's LastImpactNormal (0x803A3D9C) and LastImpactPosition
-// (0x803A3DAC), which BeginImpact sets.
+// The last impact begun, for shouldBeginImpact (stWorldCollision's
+// LastImpactNormal 0x803A3D9C and LastImpactPosition 0x803A3DAC).
 static float s_lastNormal[3], s_lastPos[3];
 
 static const float* carPos(const CarSim* c) { return c->rbPos; }   // Car +0x58
@@ -370,7 +375,7 @@ static void listRemove(Snd** l, int* n, const Snd* sc)
 }
 // ---------------------------------------------------------------- the stitch player
 
-// cSampleWarpper::Destroy (0x8008C03C).
+// Lets a sample go (0x8008C03C).
 static void sampleDestroy(Sample* s)
 {
 	if (s->inst) aemsRelease(s->inst);
@@ -378,8 +383,8 @@ static void sampleDestroy(Sample* s)
 	s->alive = false;
 }
 
-// cSampleWarpper::Play (0x8008C344): the record's volume and pitch less a
-// random part, and an AEMS_StichCollision or AEMS_StichWoosh instance.
+// Starts one sample, at the record's volume and pitch less a random part
+// (0x8008C344).
 static void samplePlay(Sample* s, const uint8_t* rec, const int32_t* p)
 {
 	if (s->inst) return;
@@ -398,8 +403,8 @@ static void samplePlay(Sample* s, const uint8_t* rec, const int32_t* p)
 	s->alive = true;
 }
 
-// cSampleWarpper::Update (0x8008C11C): the stored pitch, the wrapper's volume
-// and azimuth; done when its graphs are.
+// Gives a sample the wrapper's volume and azimuth; lets it go once its graphs
+// are done (0x8008C11C).
 static void sampleUpdate(Sample* s, const int32_t* p)
 {
 	int32_t* d = s->data;
@@ -410,8 +415,8 @@ static void sampleUpdate(Sample* s, const int32_t* p)
 	if (aemsRefCount(s->inst) < 2) sampleDestroy(s);
 }
 
-// cStichWrapper::Play (0x8008BC80): every sample of the stitch at once (each
-// record's delay staggers them in its graph).
+// Starts every sample of the stitch at once; each record's delay staggers them
+// in its graph (0x8008BC80).
 static void wrapPlay(Wrapper* w, const Stitch* st, const int32_t* p)
 {
 	memset(w, 0, sizeof(*w));
@@ -427,7 +432,7 @@ static void wrapPlay(Wrapper* w, const Stitch* st, const int32_t* p)
 	w->playing = true;
 }
 
-// cStichWrapper::Update (0x8008BDFC): playing while any sample is.
+// Updates the samples; the stitch plays while any of them does (0x8008BDFC).
 static void wrapUpdate(Wrapper* w, const int32_t* p)
 {
 	if (!w->playing) return;
@@ -448,10 +453,10 @@ static void wrapDestroy(Snd* sc)
 	sc->hasWrap = false;
 }
 
-// The cStichWrappers the other sounds new and delete themselves (road
-// noise's transitions, the landings and bottom-outs, the tunnel drive-bys
-// and the DriveBy state's wooshes: 2 + 2 + 4 + 4), out of a pool
-// colsfxShutdown can empty before the banks go.
+// The pool behind colsfxStitchPlay, for the sounds that own their stitches (road
+// noise's transitions, landings and bottom-outs, tunnel drive-bys, DriveBy
+// wooshes: 2 + 2 + 4 + 4). A pool, so colsfxShutdown can empty it before the
+// banks go.
 #define EXT_MAX 12
 struct ColsfxStitch {
 	bool    used;
@@ -467,8 +472,7 @@ static void extFree(ColsfxStitch* x)
 
 // ---------------------------------------------------------------- the scrape
 
-// CSISBeginScrape (0x80081494): FX_Scrape, sample 0 (SetScrapeSampleIndex is
-// empty).
+// Starts FX_Scrape, always sample 0 (0x80081494).
 static void csisBeginScrape(Snd* sc)
 {
 	if (sc->scrape) return;
@@ -481,7 +485,7 @@ static void csisBeginScrape(Snd* sc)
 	sc->scrape = aemsCreate(aemsClass("FX_Scrape"), d);
 }
 
-// CSISUpdateScrape (0x80081624).
+// Sends the scrape its current levels (0x80081624).
 static void csisUpdateScrape(Snd* sc)
 {
 	if (!sc->scrape) return;
@@ -493,7 +497,7 @@ static void csisUpdateScrape(Snd* sc)
 	aemsSetMemberData(sc->scrape, d);
 }
 
-// EndScrape (0x80081DD4), with CSISEndScrape.
+// Stops the scrape (0x80081DD4).
 static void endScrape(Snd* sc)
 {
 	if (sc->scrape) aemsRelease(sc->scrape);
@@ -503,8 +507,9 @@ static void endScrape(Snd* sc)
 
 // ---------------------------------------------------------------- stSoundCollision
 
-// SFXObj_Collision::NewAttachment (0x800A2B44): the copy's 3DColPos and
-// 3DScrapePos follow this collision.
+// Takes a free Collision state copy and ties its two 3D positions to this
+// collision; false when all are taken (SFXObj_Collision::NewAttachment
+// 0x800A2B44).
 static bool attach(Snd* sc)
 {
 	for (int k = 0; k < MIXMAP_COL_COPIES; k++) {
@@ -519,11 +524,12 @@ static bool attach(Snd* sc)
 	return false;
 }
 
+// What took part, as Snd.desc's bits: 1 the player, 2 a prop, 4 a wall, 8 two
+// cars, 0x10 a car (GetCollisionObjectsDescription 0x8007FF90).
 static int collDesc(const Coll* c)
 {
 	if (c->prop) {
-		// GetCollisionObjectsDescription (0x8007FF90): 2 a smokeable, 0x10 with
-		// a car, 4 against a wall of the track.
+		// A prop counts the wall only when no car hit it.
 		int d = 2 | (c->a ? 0x10 : (c->ground ? 0 : 4));
 		if (s_player && c->a == s_player) d |= 1;
 		return d;
@@ -533,8 +539,8 @@ static int collDesc(const Coll* c)
 	return d;
 }
 
-// stWorldCollision::GetSurfaceType (0x80083D3C): 2 on its roof, 3 on its
-// floor, 4 a wall head on, 5 a wall along the side.
+// Surface of a car against the world: 2 on its roof, 3 on its floor, 4 a wall
+// head on, 5 a wall along the side (stWorldCollision::GetSurfaceType 0x80083D3C).
 static int surfWorld(const Snd* sc)
 {
 	const CarSim* car = sc->coll->a ? sc->coll->a : sc->coll->b;
@@ -548,8 +554,8 @@ static int surfWorld(const Snd* sc)
 	return 4;
 }
 
-// stCarOnCarCollision::GetSurfaceType (0x8008383C): 0 nose or tail on (or
-// across), 1 side by side.
+// Surface of two cars: 0 nose or tail on (or across), 1 side by side
+// (stCarOnCarCollision::GetSurfaceType 0x8008383C).
 static int surfCarOnCar(const Snd* sc)
 {
 	const CarSim* a = sc->carA;
@@ -570,10 +576,10 @@ static int surfCarOnCar(const Snd* sc)
 	return (fabsf(dot3(ra, fa)) > 0.8f && fabsf(dot3(rb, fb)) > 0.8f) ? 0 : 1;
 }
 
-// stSoundCollision::GenImpactIntensity (0x80081A30) and stWorldCollision's
-// (0x80083F38): the summed impulse through the slope, its range scaled by the
-// surface's sensitivity; a world hit on a car off its wheels and tipped is
-// 50 louder.
+// How hard the impact was, 0..127: the summed impulse through the slope, its
+// range scaled by the surface's sensitivity. A world hit on a car off its wheels
+// and tipped is 50 louder (GenImpactIntensity 0x80081A30, stWorldCollision's
+// 0x80083F38).
 static void genImpactIntensity(Snd* sc)
 {
 	Slope s = *sc->impSlope;
@@ -591,16 +597,16 @@ static void genImpactIntensity(Snd* sc)
 		sc->impactInt = sc->impactInt + 50 > 127 ? 127 : sc->impactInt + 50;
 }
 
-// GenScrapeIntensity (0x80081B14).
+// How hard it scrapes, 0..127, from the sliding speed (0x80081B14).
 static void genScrapeIntensity(Snd* sc)
 {
 	if (sc->ending || !sc->coll) return;
 	sc->scrapeInt = (int)(slopeValue(*sc->scrSlope, sc->coll->slip) * 127.0f);
 }
 
-// stSoundCollision::Initialize (0x80081070), with stCarOnCarCollision's
-// (0x80083CE8) around it. The car it plays for: the one, or of two the
-// player's, else the faster.
+// Fills a sound in from its collision at the first impulse. The car it plays for
+// is the one, or of two the player's, else the faster (0x80081070, and
+// stCarOnCarCollision's 0x80083CE8 around it).
 static void scInitialize(Snd* sc, Coll* c)
 {
 	if (sc->carOnCar) {
@@ -648,8 +654,7 @@ static void scInitialize(Snd* sc, Coll* c)
 	}
 }
 
-// SetUpCollisionEnding (0x80081000): the collision is over; a scrape fades
-// out over 0.1 s.
+// The collision is over: a scrape fades out over 0.1 s (0x80081000).
 static void setUpEnding(Snd* sc)
 {
 	if (sc->ending) return;
@@ -661,26 +666,27 @@ static void setUpEnding(Snd* sc)
 	}
 }
 
-// stWorldCollision::GenStichData (0x80083FEC) and stCarOnCarCollision's
-// (0x80083AFC): the surface's stitches come in fours (the floor's and roof's
-// in twos), one per strength off the intensity, each played in turn. The jump
-// camera's +60 (the car's +0x18 +0x58 == 6) has no port counterpart.
+// Counters that play each surface's stitches in turn. (The jump camera's +60 has
+// no port counterpart.)
 static int s_cWall, s_cSide, s_cFloor, s_cRoof, s_cNose, s_cBeside;
+
+// An intensity 0..127 to 0..1 of the way up a surface's strengths.
 
 static float stichDist(int intensity)
 {
 	return kIntensDist[clampi((int)((float)intensity * 0.0078125f * 20.0f), 0, 19)];
 }
 
+// Which of a surface's four strengths of stitch.
 static int stichStrength(int intensity)
 {
 	return (int)(stichDist(intensity) * 4.0f);
 }
 
-// stSmokableCollision::GenStichData (0x80082014): by the prop's category, three
-// stitches a strength, two strengths against a car (surface 7) and three
-// against the world (8), played in turn on the category's own counter. The
-// categories with no stitches of their own share the last two counters.
+// The stitches for props, by category: three per strength, with two strengths
+// against a car (surface 7) and three against the world (8), played in turn on
+// the category's own counter (stSmokableCollision::GenStichData 0x80082014).
+// kSmkBranch maps a category to its row, kSmkBase holds each row's first stitch.
 static const uint8_t kSmkBranch[19] = { 0, 2, 0, 3, 4, 5, 5, 1, 1, 6, 7, 6, 8, 1, 1, 9, 10, 11, 12 };
 static const uint16_t kSmkBase[13][2] = {
 	{ 0x103, 0x109 }, { 0x103, 0x109 }, { 0xC7, 0xCD }, { 0x7C, 0x82 }, { 0x8B, 0x91 },
@@ -702,6 +708,9 @@ static const Stitch* genSmkStichData(Snd* sc)
 	return getStich(0, idx);
 }
 
+// Picks the stitch for an impact. A surface's stitches come in fours (the roof's
+// in twos), one group per strength, each played in turn (0x80083FEC, and
+// 0x80083AFC for two cars).
 static const Stitch* genStichData(Snd* sc)
 {
 	if (sc->smk) return genSmkStichData(sc);
@@ -732,7 +741,7 @@ static const Stitch* genStichData(Snd* sc)
 	return getStich(0, idx);
 }
 
-// EndImpact (0x80081D80).
+// Stops the impact and counts it off (0x80081D80).
 static void endImpact(Snd* sc)
 {
 	wrapDestroy(sc);
@@ -740,8 +749,8 @@ static void endImpact(Snd* sc)
 	s_numPlaying--;
 }
 
-// BeginImpact (0x80081E1C), with STICH_BeginImpact: a Collision state copy,
-// the stitch, at volume 0 until the copy's first ProcessUpdate.
+// Starts the impact: takes a Collision state copy and plays the stitch, at volume
+// 0 until colsfxUpdate gives it the copy's level (0x80081E1C).
 static void soundBeginImpact(Snd* sc)
 {
 	Coll* c = sc->coll;
@@ -780,10 +789,9 @@ static void soundBeginImpact(Snd* sc)
 	}
 }
 
-// stSmokableCollision::BeginImpact (0x80084B50): a water drum that has woken
-// (Awaken has started its emitters, the water) splashes once:
-// SND_BarrelSplash, three FX_ROADNOISE_TRANS of sample 2, silent until Update
-// gives them their levels.
+// Starts an impact, and for a water drum that has burst its one splash: three
+// FX_ROADNOISE_TRANS voices, silent until smkUpdateSplash gives them their
+// levels (stSmokableCollision::BeginImpact 0x80084B50).
 static void beginImpact(Snd* sc)
 {
 	soundBeginImpact(sc);
@@ -805,10 +813,9 @@ static void beginImpact(Snd* sc)
 	       sc->mph, (sc->desc & 1) ? ", player" : "");
 }
 
-// stSmokableCollision::Update's half (0x800847F4): each splash at the impact's
-// level -- times BarrelImpulseScale of the speed when a car hit it -- and
-// azimuth, pitched 2000, 4000 and 7000. The first one found done is let go
-// and the rest wait for the next frame.
+// Drives a drum's splashes: each at the impact's level (scaled by the speed when
+// a car hit it) and azimuth, at its own pitch (0x800847F4). As in retail, one
+// found done is let go and the rest wait for the next frame.
 static void smkUpdateSplash(Snd* sc)
 {
 	for (int i = 0; i < 3; i++) {
@@ -829,7 +836,7 @@ static void smkUpdateSplash(Snd* sc)
 	}
 }
 
-// BeginScrape (0x80081B84).
+// Starts the scrape, taking a state copy if the impact holds none (0x80081B84).
 static void beginScrape(Snd* sc)
 {
 	if (!sc->coll) {
@@ -856,8 +863,7 @@ static void beginScrape(Snd* sc)
 	}
 }
 
-// UpdateScrapeParams (0x800818F8). (Its Average of the scrape's azimuth has
-// no reader, so is not kept.)
+// Follows the collision's slip and position, and fades at its end (0x800818F8).
 static void updateScrapeParams(Snd* sc, float dt)
 {
 	if (!sc->scraping) return;
@@ -869,7 +875,8 @@ static void updateScrapeParams(Snd* sc, float dt)
 	csisUpdateScrape(sc);
 }
 
-// stSoundCollision::Update (0x8008129C).
+// One frame of a collision's sound: queued scrape, ending, impact, scrape and
+// splashes (0x8008129C).
 static void scUpdate(Snd* sc, float dt)
 {
 	if (!sc->init) return;
@@ -885,6 +892,7 @@ static void scUpdate(Snd* sc, float dt)
 		if (sc->hasWrap) wrapUpdate(&sc->wrap, sc->p);
 	}
 	updateScrapeParams(sc, dt);
+	// Debug: the levels it reached.
 	sc->age += dt;
 	if (sc->hasWrap)
 		for (int i = 0; i < sc->wrap.n; i++)
@@ -901,8 +909,8 @@ static void scUpdate(Snd* sc, float dt)
 	if (sc->smk) smkUpdateSplash(sc);
 }
 
-// ~stSoundCollision: lets go of its state copy, its stitch (the count of
-// impacts playing untouched) and its scrape.
+// Frees a collision sound: its state copy, its stitch and its scrape
+// (~stSoundCollision; the count of impacts playing is left alone).
 static void scDelete(Snd* sc)
 {
 	if (sc->init && s_doneLogs < 40) {
@@ -930,17 +938,16 @@ static void scDelete(Snd* sc)
 }
 // ---------------------------------------------------------------- EAXCollision
 
-// stWorldCollision::ShouldBeginImpact (0x800843DC), stSoundCollision's
-// (!disabled) first: not the same wall hit again (as the last impact's
-// direction, within a metre of it, steep), nor a side scrape on this car
-// along another's direction.
+// Whether a collision's impact is worth playing (0x800843DC). Not when it is the
+// floor hit again (the last impact's direction, within a metre of it), nor for a
+// car along a wall when an impact has begun on it already or another of its wall
+// sounds has the same direction.
 static bool shouldBeginImpact(Snd* sc)
 {
 	if (sc->smk) {
-		// stSmokableCollision's (0x800835E4), which asks nothing of disabled:
-		// the player's, or louder than 9, and not while an impact on the same
-		// prop plays. Its walk ends, yes, at the list's first collision with
-		// no prop.
+		// Props (0x800835E4): the player's, or louder than 9, and not while an
+		// impact on the same prop plays. As in retail, the walk ends at the
+		// list's first collision with no prop.
 		if (!(sc->desc & 1) && sc->impactInt <= 9) return false;
 		for (int i = 0; i < s_listN; i++) {
 			const Snd* o = s_list[i];
@@ -975,7 +982,7 @@ static bool shouldBeginImpact(Snd* sc)
 	return true;
 }
 
-// CreatCollisionSample (0x800809C0): one stSoundCollision per Collision.
+// Makes the sound for a new collision (0x800809C0).
 static void creatCollisionSample(Coll* c)
 {
 	for (int i = 0; i < s_listN; i++)
@@ -987,8 +994,7 @@ static void creatCollisionSample(Coll* c)
 	if (!sc) return;   // PORT: retail allocates; 32 at once is past anything seen
 	memset(sc, 0, sizeof(*sc));
 	sc->used = true;
-	// GetCollisionSoundType (0x8007FE9C): a smokeable's first, then two cars'.
-	// (ShouldPlaySmokable 0x800809B8 says yes.)
+	// A prop's kind first, then two cars', else the world's (0x8007FE9C).
 	sc->smk = c->prop != NULL;
 	sc->carOnCar = !sc->smk && c->b != NULL;
 	sc->coll = c;
@@ -997,6 +1003,7 @@ static void creatCollisionSample(Coll* c)
 	s_list[s_listN++] = sc;
 }
 
+// The sound of a collision, or NULL; `live` skips one that is ending.
 static Snd* findSnd(const Coll* c, bool live)
 {
 	for (int i = 0; i < s_listN; i++)
@@ -1004,7 +1011,7 @@ static Snd* findSnd(const Coll* c, bool live)
 	return NULL;
 }
 
-// StartCollisionSample (0x80080B1C): the collision's impact, queued once.
+// Queues the collision's impact, once (0x80080B1C).
 static void startCollisionSample(Coll* c)
 {
 	Snd* sc = findSnd(c, true);
@@ -1020,8 +1027,8 @@ static void startCollisionSample(Coll* c)
 	}
 }
 
-// PlayScrape (0x8008090C), and ShouldBeginScrape: a prop never scrapes
-// (stSmokableCollision's 0x800835C0).
+// Asks for the collision's scrape if it slides fast enough; a prop never scrapes
+// (0x8008090C).
 static void playScrape(Coll* c)
 {
 	Snd* sc = findSnd(c, false);
@@ -1029,8 +1036,8 @@ static void playScrape(Coll* c)
 	if (!sc->scraping && !sc->ending && c->slip >= sc->scrSlope->inMin) sc->scrapeQueued = true;
 }
 
-// ReleaseCollisionSample (0x80080C54): a queued impact goes unplayed, a
-// playing one ends.
+// The physics is done with a collision: a queued impact goes unplayed, a playing
+// one ends (0x80080C54).
 static void releaseCollisionSample(Coll* c)
 {
 	for (int i = 0; i < s_queueN; i++)
@@ -1042,9 +1049,9 @@ static void releaseCollisionSample(Coll* c)
 	if (sc) setUpEnding(sc);
 }
 
-// UpdateQueueImpact (0x80080404): the queue's impacts begin if they fit in
-// eight; if not, the player's and the nearest replace the playing ones from
-// the list's end, as long as each pair is a step up.
+// Begins the queued impacts if they all fit in eight. If not, the player's and
+// the nearest replace playing ones, from the end of that list, for as long as
+// each is a step up (0x80080404).
 static void updateQueueImpact(void)
 {
 	if (s_queuedCount == 0) return;
@@ -1100,9 +1107,10 @@ static void updateQueueImpact(void)
 
 // ---------------------------------------------------------------- the hook
 
-// Collision::AddImpulse (0x801AB990): summed into the pair's Collision. Within
-// 50 m of the player (in the plane), the direction is the impulse's and, the
-// collision's first hit within 100 m, its impact and its scrape are asked for.
+// carsim's impulse hook: adds an impulse to the pair's collision, making it on
+// the first. Within 50 m of the player (in the plane) the direction is taken
+// too, and within 100 m of the collision's first hit its impact and scrape are
+// asked for (Collision::AddImpulse 0x801AB990).
 static void onImpulse(const CarSim* car, const CarSim* other, CarSimProp* prop, bool ground,
 		const float pos[3], const float imp[3], float slip)
 {
@@ -1155,12 +1163,9 @@ static void onImpulse(const CarSim* car, const CarSim* other, CarSimProp* prop, 
 
 // ---------------------------------------------------------------- the camera
 
-// SFX_Common's own sound, FX_Camera out of FX_Misc_MB: the photo shoot's
-// flash. PlayCameraSnapShot (0x8007D0E8) raises EAXSound+8; UpdateParams
-// (0x80098098) takes it down, lets the last shot go and makes a new one, its
-// seven member words zero; ProcessUpdate (0x800981DC) lets it go once only
-// the game holds it, and otherwise gives it member 0, the object's Q15
-// output 0 clamped to 0..0x7FFF.
+// The photo shoot's flash, FX_Camera out of FX_Misc_MB (retail SFX_Common). The
+// request flag is taken in the pre-mix step (0x80098098), which starts the
+// sound; after the mix it gets its volume, or is let go once done (0x800981DC).
 static bool     s_camShot;      // EAXSound+8
 static AemsInst s_cam;          // SFX_Common+0x9C
 static int32_t  s_camData[7];
@@ -1207,8 +1212,8 @@ void colsfxSetup(const char* audioDir, const char* bunPath, const CarSim* player
 		colsfxShutdown();
 		return;
 	}
-	// EAXSound::InitializeInGame's IG_GLOBAL banks, on the mix map's bus
-	// when it is up (its outputs carry the sliders), else the effects one.
+	// On the mix map's bus when it is up (its outputs carry the sliders), else the
+	// effects one.
 	static const char* const kBank[3] = { "MB_Stich_Collision", "MB_Stitch_Whoosh", "FX_Misc_MB" };
 	const AudioBus bus = mixmapReady() ? AUDIO_BUS_MIXMAP : AUDIO_BUS_SFX;
 	char path[512];
@@ -1231,7 +1236,7 @@ void colsfxPreMix(bool paused, float dt)
 	s_paused = paused;
 	camUpdateParams();
 	if (!s_on) return;
-	// Collision::Update: a collision 0.3 s past its last impulse is done.
+	// A collision 0.3 s past its last impulse is done.
 	if (!paused)
 		for (int i = 0; i < COLL_MAX; i++) {
 			Coll* c = &s_coll[i];
@@ -1241,9 +1246,9 @@ void colsfxPreMix(bool paused, float dt)
 				if (s_list[j]->coll == c) s_list[j]->coll = NULL;
 			c->used = false;
 		}
-	// SFXObj_Collision::UpdateParams (0x800A27F8), each copy: a new
-	// attachment's impact triggers its surface's envelope at a level off its
-	// intensity and how near the player it is.
+	// Each state copy's inputs to the mix map (SFXObj_Collision::UpdateParams
+	// 0x800A27F8): a new attachment's impact triggers its surface's envelope at a
+	// level off its intensity and how near the player it is.
 	for (int k = 0; k < MIXMAP_COL_COPIES; k++) {
 		int32_t* out = mixmapObjOut(MIXMAP_COPY_ID(MIXMAP_SFX_COLLISION, k));
 		if (!out) continue;
@@ -1280,9 +1285,9 @@ void colsfxUpdate(float dt)
 {
 	camProcessUpdate();
 	if (!s_on) return;
-	// SFXObj_Collision::ProcessUpdate (0x800A298C), each copy: the impact's
-	// volume off its surface's slot, the scrape's off slot 9; their azimuths
-	// once, at the attachment.
+	// Each state copy's outputs (SFXObj_Collision::ProcessUpdate 0x800A298C): the
+	// impact's volume off its surface's slot, the scrape's off slot 9; their
+	// azimuths once, at the attachment.
 	for (int k = 0; k < MIXMAP_COL_COPIES; k++) {
 		Snd* sc = s_state[k];
 		if (!sc) continue;
@@ -1301,7 +1306,7 @@ void colsfxUpdate(float dt)
 		adjustPitch(&pitch);
 		sc->p[2] = sc->scrPitch = pitch;
 	}
-	// EAXCollision::Update (0x800807E4).
+	// EAXCollision::Update (0x800807E4): the queue, then every sound.
 	updateQueueImpact();
 	for (int i = 0; i < s_listN;) {
 		Snd* sc = s_list[i];
@@ -1312,6 +1317,7 @@ void colsfxUpdate(float dt)
 		}
 		i++;
 	}
+	// Debug: a summary every 5 s.
 	if ((s_reportIn -= dt) <= 0.0f) {
 		s_reportIn = 5.0f;
 		int colls = 0;

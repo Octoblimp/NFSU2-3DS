@@ -1,21 +1,21 @@
-// Bleach Bypass (TASKS.md #326): SPEED2.EXE's g_BleachByPassEnable
-// (DAT_00870d00, the display block's +0x50), the visual treatment's grade
-// (FUN_005c68d0). See bleach.c.
+// Bleach Bypass: the visual treatment's colour grade over the 3-D view
+// (SPEED2.EXE's g_BleachByPassEnable, FUN_005c68d0). See bleach.c.
 //
-// For each eye, bleach_draw() at the end of the view: after the horizon fog,
-// before trails_post() (Over Bright reads the graded frame).
+// Call bleach_draw() for each eye at the end of the view: after the horizon
+// fog, before trails_post() (Over Bright reads the graded frame).
 #pragma once
 
 #include <3ds.h>
 #include <citro3d.h>
 #include <stdbool.h>
 
+// Where this module's few log lines go.
 void bleach_set_log(void (*sink)(const char* msg));
 
-// Grades `eyeTarget` (a 240x400 RGBA8 eye, bound, its 3-D drawn) in place
-// and leaves it bound, the depth test and blend as the world's passes expect
-// them. `haze` and `tint` (NULL for none) are the rain haze's and the screen
-// tint's quad colours, which the PC lays over the frame before the grade:
-// drawn here first, the caller then leaves them out of its 2D. False when
-// nothing was drawn (no capture buffer or shader).
+// Grades `eyeTarget` in place (a 240x400 RGBA8 eye, bound, its 3-D drawn) and
+// leaves it bound, with the depth test and blend as the world's passes expect.
+// `haze` and `tint` (NULL for none) are the RGB of the rain haze's and the
+// screen tint's quads. The PC lays those under the grade, so they are drawn here
+// first and the caller must leave them out of its 2D. False when no grade was
+// drawn (no capture buffer or shader).
 bool bleach_draw(C3D_RenderTarget* eyeTarget, const u8* haze, const u8* tint);

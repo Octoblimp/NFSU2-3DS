@@ -1,11 +1,21 @@
-// Offline checks of the car model (TASKS.md #150, #222): carsim.c, unmodified,
-// driven on a flat plane (or a tilted one) and against one straight wall. The
-// box-vs-wall resolve is world.c's own code, pulled in by carsim_walltest.py
-// rather than copied, so a change there is a change here. Every case prints
-// the car's track and a line of measured results.
+// Offline checks of the car model: carsim.c, unmodified, driven on a flat (or
+// tilted) plane, against one straight wall, and into other cars. The box-vs-wall
+// resolve is world.c's own code, pulled in by carsim_walltest.py rather than
+// copied, so a change there is a change here. Every case prints the car's track
+// and a RESULT line with what it measured.
 //
 // The car is the one carsim_init() falls back to without a record: the 350Z's
 // own shipped physics block, so the numbers are a real car's.
+//
+// The first argument picks a single case by name (see main); none runs them all.
+// Environment variables, each explained where it is read:
+//   CARSIM_CAR, CARSIM_HULLS   another car, and its collision hull
+//   CARSIM_MODE, CARSIM_DRIFT  handling mode, drift physics
+//   CARSIM_FPS                 step rate, 30 by default
+//   CARSIM_TP                  collide with track polygons instead of planes
+//   CARSIM_NOBACKUP            car contact without the time-of-contact backup
+//   CARSIM_TPV, _CURBV, _THROWNV, _THROUGHV   extra printout for some cases
+//   CARSIM_THROWN              the numbers for the "thrownx" case
 //
 // Built and run by tools/carsim_walltest.py; not part of the 3DS build.
 #include <stdio.h>
@@ -36,15 +46,15 @@ typedef struct {
 static Model3DWall g_wall[1] = { { -500.0f, 0.0f, 500.0f, 0.0f, -10.0f, 10.0f, 0.0f,
 	-10.0f, 10.0f, -10.0f, 10.0f } };
 static bool g_wallUp;
-static int g_hits;
+static int g_hits;      // steps in the current case that touched the wall
 static float g_slope;   // ground z = x * g_slope
 // Past the wall (y < 0), the only surface is a deck this high, when it is
-// non-zero: what a section tree hands back past a kerb with a road over it
-// (TASKS.md #251).
+// non-zero: what a section tree hands back past a kerb with a road over it.
 static float g_deck;
-// A kerb (TASKS.md #266): ground g_curbH higher for y > g_curbY, when non-zero.
+// A kerb: ground g_curbH higher for y > g_curbY, when non-zero.
 static float g_curbH, g_curbY;
 
+// CarSimWorld.probe: ground height, normal and terrain under n points.
 static int probe(void* ctx, const float* xy, int n, float zMax, float* outZ, bool* outHit,
 	float* outN, signed char* outTerrain)
 {
@@ -74,7 +84,7 @@ static int probe(void* ctx, const float* xy, int n, float zMax, float* outZ, boo
 	return n;
 }
 
-// world_collide()'s substep loop, minus the gather.
+// CarSimWorld.collide: world_collide()'s substep loop, minus the gather.
 static bool collide(void* ctx, const float from[3], float to[3], float yaw,
 	float halfLength, float halfWidth, float* outNx, float* outNy, float outArm[2])
 {
@@ -110,20 +120,22 @@ static bool collide(void* ctx, const float from[3], float to[3], float yaw,
 }
 
 static CarSimWorld g_w = { probe, collide, NULL };
-static float kDt = 1.0f / 30.0f;
+static float kDt = 1.0f / 30.0f;   // the 3DS's frame; CARSIM_FPS changes it
 
-// CARSIM_TP=1: the body meets the world as retail's does (TASKS.md #223,
-// carsim.c "Track polygons") -- the same plane, or the deck past the wall,
-// as 4 m road quads, and the wall as an unbounded wall polygon -- in place of
-// the planes and the footprint resolver. The wheels still take probe().
+// CARSIM_TP=1: the body meets the world as retail's does (carsim.c "Track
+// polygons") -- the same plane, or the deck past the wall, as 4 m road quads,
+// and the wall as an unbounded wall polygon -- in place of the planes and the
+// footprint resolver. The wheels still take probe().
 #define TP_CELL    4.0f
 #define TP_WALL_ID 0u
 static bool g_tp;
 
+// Polygon id of ground cell (i, j). Never 0, which is the wall.
 static u32 tpCellId(int i, int j) {
 	return ((u32)(i + 1024) << 11 | (u32)(j + 1024)) + 1u;
 }
 
+// The cell's x0, y0, x1, y1.
 static void tpCellBox(int i, int j, float* b) {
 	b[0] = (float)i * TP_CELL;
 	b[1] = (float)j * TP_CELL;
@@ -131,6 +143,7 @@ static void tpCellBox(int i, int j, float* b) {
 	b[3] = b[1] + TP_CELL;
 }
 
+// CarSimWorld.trackPoly: fills in the polygon with this id.
 static bool tpPoly(void* ctx, u32 id, TrackPoly* p) {
 	(void)ctx;
 	memset(p, 0, sizeof(*p));
@@ -169,6 +182,7 @@ static bool tpPoly(void* ctx, u32 id, TrackPoly* p) {
 	return true;
 }
 
+// CarSimWorld.trackPolys: ids and boxes of the polygons overlapping `box`.
 static int tpPolys(void* ctx, const float box[4], u32* ids, float* boxes, int max) {
 	(void)ctx;
 	int n = 0;
@@ -190,8 +204,9 @@ static int tpPolys(void* ctx, const float box[4], u32* ids, float* boxes, int ma
 	return n;
 }
 
-// Every case's step. With the track polygons a step in which a side of the
-// car touched a wall is a hit, as a step the footprint resolver pushed is.
+// Every case's step, in place of carsim_update. With track polygons, a step in
+// which a side of the car touched a wall counts as a hit, as a step in which the
+// footprint resolver pushed does.
 static void wtUpdate(CarSim* s, const CarSimInput* in, const CarSimWorld* w, float dt) {
 	carsim_update(s, in, w, dt);
 	if (!g_tp) return;
@@ -229,6 +244,7 @@ static void roll(CarSim* s, float speed) {
 	s->clutch = 1.0f;
 }
 
+// Prints one row of the car's track.
 static void line(const char* tag, float t, const CarSim* s) {
 	printf("  %-4s t %5.2f  pos %8.2f,%7.2f,%6.3f  hdg %6.1f  p %5.1f r %5.1f  spd %6.2f (%5.1f mph)  vz %5.2f  gear %d  rpm %5.0f  down %d  hits %d  imp %.2f\n",
 		tag, t, s->pos[0], s->pos[1], s->pos[2], s->yaw * 57.29578f, s->pitch * 57.29578f,
@@ -290,6 +306,7 @@ static const CarPhysInfo* carPhys(void) {
 	return g_phys.valid ? &g_phys : NULL;
 }
 
+// A new car at rest at (x, y) on the ground, with the hit count cleared.
 static void fresh(CarSim* s, float x, float y, float yawDeg) {
 	float pos[3] = { x, y, x * g_slope };
 	carsim_init(s, NULL, NULL, carPhys(), pos, yawDeg * 0.0174533f);
@@ -297,8 +314,8 @@ static void fresh(CarSim* s, float x, float y, float yawDeg) {
 	carsim_place(s, &g_w, pos, yawDeg * 0.0174533f);
 	g_hits = 0;
 	// CARSIM_DRIFT=<skill 0..2>: TheRaceParameters +0x44, the drift's
-	// steering, tyres and DriftStabilizer (#268 E). The drift's
-	// SpecialModeTunings (ridephys_tune_for_drift) are not applied here.
+	// steering, tyres and DriftStabilizer. The drift's SpecialModeTunings
+	// (ridephys_tune_for_drift) are not applied here.
 	if (getenv("CARSIM_DRIFT"))
 		carsim_set_drift(s, true, atoi(getenv("CARSIM_DRIFT")));
 	// CARSIM_TPV: the body's GJK shape as BuildBoundingVolumes sees it.
@@ -312,6 +329,7 @@ static void fresh(CarSim* s, float x, float y, float yawDeg) {
 
 // ---------------------------------------------------------------------------
 
+// Parked with no input: must neither creep nor sink.
 static void caseRest(void) {
 	CarSim s;
 	CarSimInput in;
@@ -330,8 +348,7 @@ static void caseRest(void) {
 }
 
 // Full throttle for `onSec`, then off: does the car keep pulling after the
-// release (a tester's "keeps giving gas for a sec when I let go")? Every
-// frame for the first second after, then every 0.25 s.
+// release? Prints every frame for the first second after it, then every 0.25 s.
 static void caseRelease(float onSec) {
 	CarSim s;
 	CarSimInput in;
@@ -365,6 +382,7 @@ static void caseRelease(float onSec) {
 		onSec, vRel, vMax, tMax, vMax - vRel);
 }
 
+// Straight-line acceleration: 0-60, quarter mile, top speed and the shifts.
 static void caseLaunch(void) {
 	CarSim s;
 	CarSimInput in;
@@ -441,6 +459,7 @@ static void caseManual(void) {
 		t60, shifts, topGear, s.gear);
 }
 
+// Stopping time and distance, and whether the car stays straight.
 static void caseBrake(float mph) {
 	CarSim s;
 	CarSimInput in;
@@ -462,6 +481,7 @@ static void caseBrake(float mph) {
 		mph, tStop, s.pos[0] - x0, s.yaw * 57.29578f, s.pos[1]);
 }
 
+// Steady steer and throttle for 6 s: yaw rate, lateral g and radius.
 static void caseCorner(float mph, float steer, float thr) {
 	CarSim s;
 	CarSimInput in;
@@ -495,10 +515,10 @@ static void caseCorner(float mph, float steer, float thr) {
 		fabsf(rate) > 0.001f ? s.speed / fabsf(rate) : 0.0f);
 }
 
-// A drift (#268 E): at `mph`, a flick of the e-brake with the wheel full
-// over, then the throttle held and the wheel at `hold` for 5 s. The slip
-// angle and the yaw rate show what the DriftStabilizer and the drift steering
-// make of it; run it with and without CARSIM_DRIFT.
+// A drift: at `mph`, a flick of the e-brake with the wheel full over, then the
+// throttle held and the wheel at `hold` for 5 s. The slip angle and the yaw rate
+// show what the DriftStabilizer and the drift steering make of it; run it with
+// and without CARSIM_DRIFT.
 static void caseDrift(float mph, float hold, float thr) {
 	CarSim s;
 	CarSimInput in;
@@ -543,6 +563,7 @@ static void caseDrift(float mph, float hold, float thr) {
 		n ? sumSlip / n * 57.29578f : 0.0f, s.speed * 2.237f, rate * 57.29578f);
 }
 
+// Holding the brake from rest must select reverse, then throttle go forward.
 static void caseReverse(void) {
 	CarSim s;
 	CarSimInput in;
@@ -561,6 +582,7 @@ static void caseReverse(void) {
 	printf("  RESULT reverse: x %.2f m, gear %d\n", s.pos[0], s.gear);
 }
 
+// E-brake turn, then countersteer.
 static void caseHandbrake(void) {
 	CarSim s;
 	CarSimInput in;
@@ -583,6 +605,7 @@ static void caseHandbrake(void) {
 		s.speed * 2.237f);
 }
 
+// Into the wall from y0 metres off it at yawDeg, with fixed throttle and steer.
 static void caseWall(const char* name, float y0, float yawDeg, float mph, float thr,
 	float steer, float seconds)
 {
@@ -612,10 +635,9 @@ static void caseWall(const char* name, float y0, float yawDeg, float mph, float 
 	g_wallUp = false;
 }
 
-// TASKS.md #266: the user's hardware log read roll 34.9, 113.4, then 10.4 a
-// second apart at 20.7 m/s, full brake, steer 0.94, near a wall. Each run
-// prints every frame whose |roll| tops 20 deg and says whether the car went
-// past 90 and came back under 20 inside a second.
+// Braking hard with the wheel over near a wall (y0 0: no wall) must not flip the
+// car. Prints every frame whose |roll| tops 20 deg and flags a car that went past
+// 90 and came back under 20 inside a second, a roll no real car makes.
 static void caseRollTrip(float y0, float yawDeg, float mph, float brk, float steer,
 	float seconds)
 {
@@ -647,8 +669,9 @@ static void caseRollTrip(float y0, float yawDeg, float mph, float brk, float ste
 	g_wallUp = false;
 }
 
-// The same inputs sliding into a kerb `h` high, `dist` m to the car's left,
-// heading `yawDeg` (positive turns toward it).
+// The same full brake and steer, sliding into a kerb `h` high, `dist` m to the
+// car's left, heading `yawDeg` (positive turns toward it). CARSIM_CURBV=1 prints
+// the frames past 20 deg of roll.
 static void caseCurb(float h, float dist, float yawDeg, float mph, float steer) {
 	CarSim s;
 	CarSimInput in;
@@ -697,10 +720,10 @@ static void caseRollTripSweep(void) {
 				caseRollTrip(ys[a], hs[b], 46.3f, 1.0f, 0.94f * c, 3.0f);
 }
 
-// CalculateMaxSteering's post-collision block (TASKS.md #337): a glancing
-// scrape at 55 mph, then full lock away from the wall. The lock on offer
-// (steerLastMax) for the second after the last touch, against the same run
-// with the hit timer held a minute old (`timerOff`, the block never firing).
+// CalculateMaxSteering's post-collision block: a glancing scrape at 55 mph, then
+// full lock away from the wall. Measures the lock on offer (steerLastMax) for the
+// second after the first touch, against the same run with the hit timer held a
+// minute old (`timerOff`, the block never firing).
 static void caseHitSteer(bool timerOff) {
 	CarSim s;
 	CarSimInput in;
@@ -732,8 +755,8 @@ static void caseHitSteer(bool timerOff) {
 	g_wallUp = false;
 }
 
-// The 2026-10-23 hardware lift (TASKS.md #251): the car against a wall with a
-// road 10.8 m over the far side. Nothing may stand it on that road.
+// The car against a wall with a road 10.8 m over the far side. Nothing may stand
+// it on that road.
 static void caseDeck(const char* name, float y0, float yawDeg, float mph, float thr,
 	float brk, float steer, float seconds)
 {
@@ -766,6 +789,7 @@ static void caseDeck(const char* name, float y0, float yawDeg, float mph, float 
 	g_deck = 0.0f;
 }
 
+// Upside down: the car has to ask for a reset.
 static void caseRoof(void) {
 	CarSim s;
 	CarSimInput in;
@@ -797,10 +821,9 @@ static void caseRoof(void) {
 		s.rbPos[2], s.rot[2][2]);
 }
 
-// A car knocked onto its side (a traffic car the player hit, 2026-10-31,
-// sank through the road from there; the next build's slid sideways on its
-// side and stood itself back up): rolled `deg` about its forward axis and
-// dropped from CG 1.5 m, on the MellowMover when `mellow`.
+// A car knocked onto its side must not sink through the road, slide away or stand
+// itself back up: rolled `deg` about its forward axis and dropped from CG 1.5 m,
+// on the MellowMover (the traffic cars' mover) when `mellow`.
 static void caseSide(float deg, bool mellow) {
 	CarSim s;
 	CarSimInput in;
@@ -836,13 +859,9 @@ static void caseSide(float deg, bool mellow) {
 		maxUp, drift);
 }
 
-// A traffic car thrown onto its side by a hit (the user's 2026-10-31 run: "THAT
-// CAR I FLIPPED OVER LITERALLY MOONWALKED ON ITS SIDE TO THE LEFT PART OF THE
-// ROAD, AND THEN WAS IN THE UPRIGHT POSITION"). On the MellowMover, rolled `deg`,
-// moving `vlat` m/s toward its roof side and `vfwd` along, spinning `wroll`
-// deg/s about its nose, the AI's `thr` held. 10 s.
-// CARSIM_THROWNV: each ground impulse, its lever arm and the turn it gives, in
-// the car's own frame (x nose, y left, z up).
+// CARSIM_THROWNV=1 prints caseThrown's ground and wall impulses through this hook:
+// each impulse, its lever arm and the turn it gives, in the car's own frame (x
+// nose, y left, z up), for the first 75 frames.
 static int g_thrownFrame;
 static void thrownHook(const CarSim* car, const CarSim* other, CarSimProp* prop, bool ground,
 		const float* pos, const float* imp, float slip) {
@@ -867,6 +886,10 @@ static void thrownHook(const CarSim* car, const CarSim* other, CarSimProp* prop,
 		tc[2], slip);
 }
 
+// A traffic car thrown onto its side by a hit, which must not slide across the
+// road on its side and right itself. On the MellowMover, rolled `deg`, moving
+// `vlat` m/s toward its roof side and `vfwd` along, spinning `wroll` deg/s about
+// its nose, with the AI's `thr` held for 10 s.
 static void caseThrown(float deg, float vlat, float vfwd, float wroll, float thr) {
 	CarSim s;
 	CarSimInput in;
@@ -925,6 +948,7 @@ static void caseThrown(float deg, float vlat, float vfwd, float wroll, float thr
 		s.rbPos[2], s.rot[2][2], maxUp, drift);
 }
 
+// Landing from a 2 m drop at speed.
 static void caseDrop(void) {
 	CarSim s;
 	CarSimInput in;
@@ -946,6 +970,7 @@ static void caseDrop(void) {
 		s.speed, worstPitch * 57.29578f);
 }
 
+// Parked on a hill with no input, then driven up it.
 static void caseSlope(void) {
 	CarSim s;
 	CarSimInput in;
@@ -965,10 +990,9 @@ static void caseSlope(void) {
 	g_slope = 0.0f;
 }
 
-// Car on car (TASKS.md #223): two cars, both on a flat plane, driven into
-// each other. `offsetY` is how far across the second car sits -- 0 is a
-// straight rear-end, a couple of metres a side-swipe -- and `yaw2` which way
-// it faces, so a head-on is 180.
+// Car on car: two cars on a flat plane, driven into each other. `offsetY` is how
+// far across the second car sits -- 0 is a straight rear-end, a couple of metres
+// a side-swipe -- and `yaw2` which way it faces, so a head-on is 180.
 static void caseCarCar(const char* name, float gap, float offsetY, float yaw2,
 	float mph1, float mph2, float seconds)
 {
@@ -1016,19 +1040,16 @@ static void caseCarCar(const char* name, float gap, float offsetY, float yaw2,
 		yawRate[1] * 57.29578f, rollMax[0] * 57.29578f, rollMax[1] * 57.29578f, wild);
 }
 
-// A fast car into a slower one (TASKS.md #316, the user's hardware run: "whenever
-// I was speeding with my nitrous, I went THROUGH a car I was intentionally trying
-// to crash into"). The same hit from ten starting gaps 0.3 m apart, so the frame
-// the boxes first overlap on lands at every depth; counts the runs where the fast
-// car's centre comes within 2 m of the other's end-on while they are side by side
-// and level within 0.5 m (a car is 4.3 m long) and the two hulls still overlap
-// after the contact, i.e. it drove into the other car's body rather than off it.
-// The hull test keeps out a hit that spins both cars round side by side, touching
-// but apart (#223). A hard square hit may still pitch it up 2 m and throw it past
-// or down beside the other car, which is retail's wild collision, not this.
+// A fast car into a slower one must not pass through it. The same hit from ten
+// starting gaps 0.3 m apart, so the frame the boxes first overlap on lands at
+// every depth. A run counts as "through" when the cars' centres come within 2 m
+// along, 1.6 m across and 0.5 m in height (a car is 4.3 m long) with the hulls
+// still overlapping after the contact. The hull test keeps out a hit that spins
+// both cars round side by side, touching but apart. A hard square hit may still
+// throw the car up and over the other, which is retail's wild collision.
 // CARSIM_NOBACKUP=1 hands the contact no step time, which turns FindContactTime's
-// backup off: the old behaviour. CARSIM_THROUGHV=1 prints each frame counted, with
-// how high the car had been thrown.
+// backup off. CARSIM_THROUGHV=1 prints each frame counted, with how high the car
+// had been thrown.
 static void caseCarThrough(const char* name, float offsetY, float yaw2, float mph1, float mph2) {
 	CarSimInput in;
 	memset(&in, 0, sizeof(in));
@@ -1104,12 +1125,10 @@ static void caseResetRoll(void) {
 		peakPitch * 57.29578f, peakRoll * 57.29578f);
 }
 
-// The player stuck on a hill (TASKS.md #279): parked nose up with no input,
-// then full throttle. In free roam the port used to leave TuneBoostAndDampers'
-// motion damping on under throttle (CarSimInput.racing false), and on a steep
-// enough hill it held the car to a walking pace with the engine at idle; retail
-// runs free roam at race stage 4, where the damping lets go. `racing` picks
-// which of the two the car drives under.
+// Full throttle from parked, nose up a hill. `racing` is CarSimInput.racing: when
+// false, TuneBoostAndDampers' motion damping stays on under throttle and a steep
+// enough hill holds the car to a walking pace with the engine at idle. Retail runs
+// free roam at race stage 4, where the damping lets go, so true is what it needs.
 static void caseHill(float deg, bool racing) {
 	CarSim s;
 	CarSimInput in;
@@ -1136,11 +1155,10 @@ static void caseHill(float deg, bool racing) {
 	g_slope = 0.0f;
 }
 
-// The AI's reverse-out (the testers' "the AI can't go backwards", 2026-10-26):
-// PsychoDriver drives the car nose first into the wall at y = 0 as if its
-// steer point were behind it, then opponent.c's GetUnstuck takes over -- the
-// same trigger, goal, speed and end tests, inlined -- and the car has to back
-// round to face down the road (+x) and drive off along it.
+// The AI's reverse-out. PsychoDriver drives the car nose first into the wall at
+// y = 0 as if its steer point were behind it, then opponent.c's GetUnstuck takes
+// over -- the same trigger, goal, speed and end tests, inlined -- and the car has
+// to back round to face down the road (+x) and drive off along it.
 static void caseAiReverse(float yawDeg) {
 	CarSim s;
 	AiDriver d;
@@ -1221,17 +1239,16 @@ static void caseAiReverse(float yawDeg) {
 	g_wallUp = false;
 }
 
-// A traffic car on the MellowMover (TASKS.md #316): what traffic.c's driveCar
-// does once an avoid or a hit has put it on physics -- PsychoDriver in
-// movement index 4, steering at the lane (the line y = 0, down +x) at
-// aidriver_lookahead, on carsim_set_mellow's mover. It starts `y0` m off the
-// lane at `yawDeg`, holds `v` m/s, and for `stopSec` from 2 s wants 0 (the
-// avoid's brake). The lane has to be held without a weave -- which it is at
-// retail's 1/60 s step and is not at the 3DS's 1/30 s frame (CARSIM_FPS=30):
-// why traffic.c cuts the frame into TR_STEP_SEC steps. 12 s, 1/60 s steps
-// unless CARSIM_FPS says otherwise.
-// #401's knocked cases: the lane's speed when it is not the starting speed.
+// Cruise speed of caseTrafficLane when it is not the starting speed (0: it is).
 static float g_tlWant = 0.0f;
+// A traffic car on the MellowMover: what traffic.c's driveCar does once an avoid
+// or a hit has put it on physics -- PsychoDriver in movement index 4, steering at
+// the lane (the line y = 0, down +x) at aidriver_lookahead. It starts `y0` m off
+// the lane at `yawDeg`, holds `v` m/s, and for `stopSec` from 2 s wants 0 (the
+// avoid's brake). The lane has to be held without a weave, which works at retail's
+// 1/60 s step but not at the 3DS's 1/30 s frame (CARSIM_FPS=30): that is why
+// traffic.c cuts the frame into TR_STEP_SEC steps. 1/60 s here unless CARSIM_FPS
+// says otherwise.
 static void caseTrafficLane(const char* name, float y0, float yawDeg, float v, float stopSec) {
 	CarSim s;
 	AiDriver d;
@@ -1250,7 +1267,7 @@ static void caseTrafficLane(const char* name, float y0, float yawDeg, float v, f
 	float maxY = 0.0f, maxYaw = 0.0f, maxSteer = 0.0f;
 	int flips = 0;
 	float lastSteer = 0.0f;
-	// #401: how far the car turned in all, to catch a donut.
+	// How far the car turned in all, to catch a donut.
 	float turned = 0.0f, prevYaw = s.yaw;
 	const float h = getenv("CARSIM_FPS") ? kDt : 1.0f / 60.0f;
 	for (int f = 0; f * h <= 12.0f; f++) {
@@ -1289,10 +1306,11 @@ static void caseTrafficLane(const char* name, float y0, float yawDeg, float v, f
 		turned * 57.29578f, s.pos[0], s.pos[1], s.yaw * 57.29578f);
 }
 
-// #401: a lane with a sharp corner, tracked as traffic.c's walkTrack does
-// (the car's segment advances once it is past the far node), and Think's
-// ChangeCurrentL taking the car's own L every 0.2 s. `bisect` adds the fix:
-// a car inside the corner, past the bisector at the node, moves on too.
+// A lane with one sharp corner, tracked as traffic.c's walkTrack does: the car's
+// segment advances once it is past the far node. `bisect` also moves on a car that
+// cuts inside the corner, past the bisector at the node; without that it can circle
+// the node for good. Returns progress along the lane, offset to its right, and the
+// segment's direction. TlNode.s is the distance along the lane.
 typedef struct { float x, y, s; } TlNode;
 static void tlTrack(const TlNode* n, int nn, int* cur, float qx, float qy, bool bisect,
 		float* prog, float* lat, float dir[2]) {
@@ -1322,6 +1340,7 @@ static void tlTrack(const TlNode* n, int nn, int* cur, float qx, float qy, bool 
 		return;
 	}
 }
+// Point and direction on the lane at distance s, searching on from segment cur.
 static void tlSample(const TlNode* n, int nn, int cur, float s, float p[2], float d[2]) {
 	int i = cur;
 	while (i + 1 < nn - 1 && n[i + 1].s < s) i++;
@@ -1333,6 +1352,8 @@ static void tlSample(const TlNode* n, int nn, int cur, float s, float p[2], floa
 	d[0] = (n[i + 1].x - n[i].x) / len;
 	d[1] = (n[i + 1].y - n[i].y) / len;
 }
+// A physics-driven traffic car through that corner. Think's ChangeCurrentL, which
+// takes the car's own offset as its lane offset, is repeated every 0.2 s.
 static void caseTrafficCorner(const char* name, float turnDeg, float v, float y0, bool bisect) {
 	TlNode n[3] = { { -80.0f, 0.0f, 0.0f }, { 0.0f, 0.0f, 80.0f }, { 0.0f, 0.0f, 680.0f } };
 	n[2].x = 600.0f * cosf(turnDeg / 57.29578f);
@@ -1421,10 +1442,10 @@ int main(int argc, char** argv) {
 		caseWall("glancing 20 deg", 4.0f, -20.0f, 55.0f, 0.5f, 0.0f, 2.5f);
 		caseWall("oblique 45 deg", 4.0f, -45.0f, 45.0f, 0.5f, 0.0f, 2.5f);
 		caseWall("grind, steering in", 2.0f, -5.0f, 45.0f, 1.0f, -0.4f, 4.0f));
-	// Heading 90 faces away from the wall: the brake from rest is reverse.
 	RUN("posthit", caseHitSteer(false); caseHitSteer(true));
 	RUN("rolltrip", caseRollTripSweep());
 	RUN("curb", caseCurbSweep());
+	// Heading 90 faces away from the wall: the brake from rest is reverse.
 	RUN("deck", caseDeck("reversing into it", 3.0f, 90.0f, 0.0f, 0.0f, 1.0f, 0.0f, 4.0f);
 		caseDeck("reversing, steering", 3.0f, 70.0f, 0.0f, 0.0f, 1.0f, -0.9f, 4.0f);
 		caseDeck("head-on 20 mph", 4.0f, -90.0f, 20.0f, 0.3f, 0.0f, 0.0f, 2.0f);
@@ -1436,6 +1457,7 @@ int main(int argc, char** argv) {
 		caseThrown(70.0f, 5.0f, 0.0f, 180.0f, 0.0f); caseThrown(110.0f, 3.0f, 5.0f, -90.0f, 0.3f);
 		caseThrown(90.0f, 0.0f, 10.0f, 0.0f, 0.5f));
 	if (only && !strcmp(only, "thrownx") && getenv("CARSIM_THROWN")) {
+		// One throw with its own numbers: CARSIM_THROWN=deg,vlat,vfwd,wroll,thr.
 		float a[5] = { 90.0f, 0.0f, 0.0f, 0.0f, 0.0f };
 		sscanf(getenv("CARSIM_THROWN"), "%f,%f,%f,%f,%f", &a[0], &a[1], &a[2], &a[3], &a[4]);
 		caseThrown(a[0], a[1], a[2], a[3], a[4]);
@@ -1451,7 +1473,8 @@ int main(int argc, char** argv) {
 		caseTrafficLane("15 deg out", 0.0f, 15.0f, 13.0f, 0.0f);
 		caseTrafficLane("braked 1.5 s", 1.0f, 5.0f, 13.0f, 1.5f);
 		caseTrafficLane("20 m/s, 1 m off", 1.0f, 0.0f, 20.0f, 0.0f));
-	// #401: knocked round by a hit, from a standstill and still rolling.
+	// The spin cases below: knocked round by a hit, stopped or still rolling, then
+	// back up to 13 m/s.
 	g_tlWant = 13.0f;
 	for (int fix = 0; fix < 2; fix++)
 		RUN("trafficcorner", caseTrafficCorner("right 90", -90.0f, 6.0f, 0.0f, fix);
@@ -1469,9 +1492,8 @@ int main(int argc, char** argv) {
 		caseCarCar("side-swipe", 10.0f, 1.8f, -8.0f, 45.0f, 25.0f, 3.0f);
 		caseCarCar("head-on", 12.0f, 0.0f, 180.0f, 30.0f, 30.0f, 2.5f);
 		caseCarCar("already overlapping", 1.0f, 0.5f, 0.0f, 0.0f, 0.0f, 2.0f);
-		// A tap on the rear quarter of a car alongside -- the AI spin-outs the
-		// testers saw (2026-10-26) -- and a T-bone fast enough to be a wild
-		// collision.
+		// A tap on the rear quarter of a car alongside, which must not spin it out
+		// too easily, and a T-bone fast enough to be a wild collision.
 		caseCarCar("rear-quarter tap", 6.0f, 1.4f, 0.0f, 60.0f, 40.0f, 3.0f);
 		caseCarCar("t-bone 80 mph", 10.0f, 0.0f, 90.0f, 80.0f, 0.0f, 3.0f));
 	RUN("through", caseCarThrough("rear-end, square", 0.0f, 0.0f, 160.0f, 30.0f);

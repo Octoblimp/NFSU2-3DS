@@ -2,6 +2,8 @@ import ghidra.app.script.GhidraScript;
 import ghidra.program.model.address.Address;
 import ghidra.program.model.mem.Memory;
 
+// Prints a hex and ASCII dump of SPEED2.EXE from 0x573680 to 0x574700, the code
+// around its HUFF decoder (FUN_00573840).
 public class DumpRegion extends GhidraScript {
     @Override
     public void run() throws Exception {

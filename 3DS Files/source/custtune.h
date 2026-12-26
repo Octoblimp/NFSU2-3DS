@@ -2,18 +2,15 @@
 #include <3ds.h>
 #include <stdbool.h>
 
-// CustomPhysicsSpec (Speed.elf): a car's custom tunings -- the tuning screen's
-// sliders -- applied over its built CarPhysicsInfo. RebuildPhysicsInfo
+// A car's custom tuning: the tuning screen's sliders, applied over its built
+// CarPhysicsInfo (retail CustomPhysicsSpec, ported from Speed.elf). RebuildPhysicsInfo
 // (0x801C89A8) runs it between ApplyJunkmanUpgrades and MakeAccelerationTable:
 //
 //     if (GetNumActiveTunings(spec) > 0) RebuildCustomTunings(spec);
 //
-// A tuning type is active when one of the car's fitted performance parts has
-// a row for it in the params table (GetInstalledParams 0x801C9E20), so a
-// stock car has none and the step does nothing. ridephys_build_tuned() is the
-// hook; this file is the spec itself, ported function by function from the
-// GameCube decompile (the addresses below), so that a later tuning screen can
-// drive the same Get/SetValue and ranges retail's does.
+// A tuning type is active when one of the car's fitted performance parts has a row for
+// it in the params table (GetInstalledParams 0x801C9E20), so a stock car has none and
+// the step does nothing. ridephys_build_tuned() calls this.
 //
 // The three pieces retail keeps:
 //
@@ -30,8 +27,8 @@
 //       LoaderMostWantedCareerChunk 0x80123520), 62 rows, baked into
 //       custtune.c by tools/custtune_params.py.
 
-// ePhysicsTuningType. The field each one moves is GetRealValuePtr's
-// (0x801CBFD0), CarPhysicsInfo offsets (docs/retail_car_physics.md).
+// ePhysicsTuningType, with the CarPhysicsInfo offset each one moves
+// (docs/retail_car_physics.md; retail GetRealValuePtr 0x801CBFD0).
 enum {
 	CUSTTUNE_FRONT_SPRING = 0,      // +0x174, front SuspensionInfo [1]
 	CUSTTUNE_FRONT_DAMPING = 1,     // +0x178 / +0x17C, front bump / rebound
@@ -63,9 +60,6 @@ enum {
 #define CUSTTUNE_DEFAULT_BYTE 100
 
 // eTuningSetting: which of a car's five tuning blocks a race builds with.
-// StartCarTuningRace (0x8011C904) and the RaceStarter setups give the order;
-// StartCareerEvent (0x8011D02C) and SetupPlayerCarsAndStuff (0x80119C88)
-// pass it to BuildRideForPlayer.
 enum {
 	CUSTTUNE_SETTING_CIRCUIT = 0,
 	CUSTTUNE_SETTING_DRAG = 1,
@@ -75,10 +69,8 @@ enum {
 	CUSTTUNE_NUM_SETTINGS = 5
 };
 
-// CustomPhysicsSpec (RidePhysicsInfo +0x368). The car type and the
-// PhysicsUpgradeSpecification retail points at are given here as the pieces
-// this port keeps: the CompleatCarPhysicsInfo, the 68 fitted-part bytes (the
-// spec's +0x50) and the ten junkman flags (+0x28).
+// The working state of one tuning pass (retail CustomPhysicsSpec, RidePhysicsInfo
+// +0x368). The trailing offsets are retail's. The pointers are borrowed, not owned.
 typedef struct {
 	const u8* compleat;   // +0x00's CarTypeInfo +0x110 (RIDEPHYS_COMPLEAT_SIZE)
 	int units;            // +0x04, 1 = metric (the ctor's); SetCarTuningSpec
@@ -92,51 +84,48 @@ typedef struct {
 	int uniqueDepth;      // +0xE4, Remove/ApplyUniqueUpgrades' count
 } CustTune;
 
-// CustomPhysicsSpec ctor (0x801CA2C8) and Init (0x801CA350): the tunings at
-// 100 unless `tunings` (CUSTTUNE_SIZE bytes) is given, the defaults zeroed,
-// metric units. `cpi` must already be the built car with its junkman parts
-// on, as RebuildPhysicsInfo hands it over.
+// Sets up `s` over `cpi`, which must already be the built car with its junkman parts
+// on. `tunings` is the car's stored block (CUSTTUNE_SIZE bytes), or NULL for all at 100.
+// Units start as metric (retail ctor 0x801CA2C8 and Init 0x801CA350).
 void custtune_init(CustTune* s, const u8* compleat, u8* cpi, const u8* installed,
 	const int* junkman, const u8* tunings);
 
-// IsTuningActive (0x801CA5D0) and GetNumActiveTunings (0x801CA65C, counts
-// types 0..24 and stores the count in numActive).
+// Is a tuning type enabled by a fitted part (0x801CA5D0), and how many are; the count
+// is also stored in numActive (0x801CA65C).
 bool custtune_is_active(const CustTune* s, int type);
 int  custtune_num_active(CustTune* s);
 
-// RebuildCustomTunings (0x801CA6E4): every active type's untuned value into
-// the defaults, then the stored tunings applied over s->cpi. Run once on a
-// freshly built car; the stored bytes may be requantised on the way
-// (UpdateStoredTuning), as retail's own copy is.
+// Applies the stored tunings to s->cpi, after noting every active type's untuned value
+// in the defaults. Run it once, on a freshly built car. The stored bytes may be
+// requantised on the way, as in retail (RebuildCustomTunings 0x801CA6E4).
 void custtune_rebuild(CustTune* s);
 
-// CustomPhysicsSpec::GetValue (0x801CA360) / SetValue (0x801CA3FC): a type's
-// tuned value, in real units, or in the screen's display units with `remap`
-// (RemapValue 0x801CA934: km/h or mph for the gears, cm or inches for the
-// ride heights, N m or ft lb for the curves, the params' 0..10 or -1..1
-// scales where the table gives one). `idx` is the curve point for types 23
-// and 24, else 0. SetValue moves s->cpi and the stored byte (and, for the
-// gears, the nitrous pair and the curves, the types it drags along) at once.
+// Read or move one slider (retail GetValue 0x801CA360 / SetValue 0x801CA3FC), in real
+// units, or with `remap` in the screen's display units: km/h or mph for the gears, cm or
+// inches for the ride heights, N m or ft lb for the curves, 0..10 or -1..1 where the
+// params give a scale. `idx` is the curve point for types 23 and 24, else 0. Setting
+// changes s->cpi and the stored byte at once, along with the types it drags with it (the
+// other gears, the other nitrous value, the neighbouring curve points).
 float custtune_get_value(CustTune* s, int type, int idx, bool remap);
 void  custtune_set_value(CustTune* s, float v, int type, int idx, bool remap);
 
-// GetTuneableRangeMinMax (0x801CAC58): the slider's ends. False, with the
-// outputs untouched, for a type no fitted part enables.
+// The slider's ends. False, with the outputs untouched, for a type no fitted part
+// enables (GetTuneableRangeMinMax 0x801CAC58).
 bool custtune_tuneable_range(CustTune* s, int type, int idx, bool remap, float* mn, float* mx);
-// GetTotalRangeMinMax (0x801CAAC4): the scale the slider is drawn against.
+// The wider scale the slider is drawn against (GetTotalRangeMinMax 0x801CAAC4).
 bool custtune_total_range(CustTune* s, int type, int idx, bool remap, float* lo, float* hi);
 
-// GetTuningTrend (0x801CCAEC): -1 for the ride heights and the final drive
-// (a bigger number is a lower car or a shorter gear), else 1.
+// -1 where a bigger number is less of the thing tuned (ride heights, final drive), else
+// 1 (GetTuningTrend 0x801CCAEC).
 float custtune_trend(int type);
 
-// CustomPhysicsSpec::Reset (0x801CA6C0) = CustomPhysicsTunings::Reset
-// (0x801CA218): one type back to 100, or every byte with `type` -1.
+// Puts one type's stored byte back to 100, or every byte with `type` -1. Does not touch
+// s->cpi (CustomPhysicsSpec::Reset 0x801CA6C0).
 void custtune_reset(CustTune* s, int type);
 
-// The 0x29-byte block alone, as PresetCarSlot keeps it.
-// CustomPhysicsTunings::Reset (0x801CA218), GetValue (0x801CA100: the byte
-// as -1..1), SetValue (0x801CA194) and operator== (0x801CA054).
+// The same on a bare 0x29-byte block, as the save keeps it. Values are -1..1, 0 being
+// the car's own (retail CustomPhysicsTunings: Reset 0x801CA218, GetValue 0x801CA100,
+// SetValue 0x801CA194, operator== 0x801CA054).
 void  custtune_tunings_reset(u8* tunings, int type);
 float custtune_tunings_get(const u8* tunings, int type, int idx);
 void  custtune_tunings_set(u8* tunings, float v, int type, int idx);

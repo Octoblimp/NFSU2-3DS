@@ -71,6 +71,7 @@ from dxt_transcode import decode_dxt  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
 
+# The HOME Menu's limits for a CGFX banner; see the module docstring.
 CAMERA_Z = 44.786        # HOME Menu banner camera: (0, 1, 44.786), yfov 30
 CAMERA_Y = 1.0
 CGFX_LIMIT = 0x80000
@@ -93,12 +94,15 @@ CGFX_LIMIT = 0x80000
 
 
 class Blob:
+    """Raw vertex, index or texel bytes for the IMAG block, with their alignment."""
     def __init__(self, data, align=16):
         self.data = bytes(data)
         self.align = align
 
 
 class Node:
+    """One CGFX struct. `tag` only names it in asserts; `off` is its file offset,
+    set by write_cgfx. Pointer tables and DICTs are wrapped in child Nodes here."""
     def __init__(self, fields, tag=""):
         self.tag = tag
         self.off = None
@@ -115,6 +119,7 @@ class Node:
         assert self.size % 4 == 0, (tag, self.size)
 
 
+# Size in bytes of each field kind on disk ("x" and "vec" vary, see field_size).
 FIXED = {"i": 4, "I": 4, "f": 4, "h": 2, "H": 2, "b": 1, "B": 1, "?": 1,
          "sig": 4, "str": 4, "ptr": 4, "ref": 4,
          "list": 8, "ilist": 8, "dict": 8, "blob": 8}
@@ -129,6 +134,7 @@ def field_size(kind, val):
 
 
 def owned(kind, val):
+    """The child Node a field makes us lay out, or None for scalars and refs."""
     if kind == "ptr":
         return val
     if kind in ("list", "ilist", "dict"):
@@ -144,10 +150,12 @@ class _PNode:
 
 
 def _bit(name, bit):
+    """Bit `bit` of the name, counted LSB first from its first character."""
     return (ord(name[bit // 8]) >> (bit & 7)) & 1
 
 
 def _lookup(root, length, name, minbit=-1):
+    """Walk the tree for `name`, stopping at `minbit`. Returns (node reached, its parent)."""
     name = name.ljust(length, "\0")
     cur = root
     left = cur.left
@@ -189,6 +197,7 @@ def patricia(names):
 
 
 def make_dict(entries):
+    """Build the DICT node for a list of (name, Node); entry 0 is the tree's root."""
     names = [n for n, _ in entries]
     assert len(set(names)) == len(names), names
     tree = patricia(names)
@@ -201,6 +210,7 @@ def make_dict(entries):
 
 
 def write_cgfx(data_node):
+    """Lay out everything reachable from the DATA node and return the CGFX file's bytes."""
     order = []
 
     def layout(node, pos):              # a node's children together, then theirs
@@ -279,17 +289,21 @@ def write_cgfx(data_node):
 # CGFX objects
 
 
+# 3x4 identity matrix, row by row
 IDENTITY34 = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0]
 
+# PICA texture formats, and the (GL format, GL type) pair a TXOB stores beside each
 TEX_RGBA5551, TEX_RGBA4 = 2, 4
 GL_FORMAT = {TEX_RGBA5551: (0x6752, 0x8034), TEX_RGBA4: (0x6752, 0x8033)}
 
-# bone flags
+# Bone flags: which parts of the transform are identity (T0/R0 = no translation/rotation,
+# S1 = unit scale, UNIFORM = uniform scale), then what the bone is needed for.
 B_IDENTITY, B_T0, B_R0, B_S1, B_UNIFORM = 1, 2, 4, 8, 16
 B_RENDER, B_LOCAL, B_WORLD = 64, 128, 256
 
 
 def morton8():
+    """Texel order inside a PICA 8x8 tile: m[y * 8 + x] is the Morton index of (x, y)."""
     m = np.zeros(64, int)
     for y in range(8):
         for x in range(8):
@@ -300,6 +314,7 @@ def morton8():
     return m
 
 
+# 4x4 ordered-dither thresholds
 BAYER4 = np.array([[0, 8, 2, 10], [12, 4, 14, 6], [3, 11, 1, 9], [15, 7, 13, 5]])
 
 
@@ -318,9 +333,8 @@ def swizzle(rgba, fmt):
 
     The HOME Menu samples the first stored row at t = 1, so the image is
     stored as it is and the UVs run from v = 0 at its bottom to 1 at its
-    top. That is how bannertool's own banner.cgfx stores its picture; a
-    3DS show of the banner with the rows flipped had every picture upside
-    down."""
+    top (bannertool's own banner.cgfx does the same). Flipping the rows
+    shows every picture upside down on a 3DS."""
     rgba = dither(rgba, 5 if fmt == TEX_RGBA5551 else 4)
     img = rgba.astype(np.uint32)
     h, w = img.shape[:2]
@@ -336,6 +350,7 @@ def swizzle(rgba, fmt):
 
 
 def image_texture(name, rgba, fmt):
+    """The TXOB (texture object) node for an RGBA image; both sides must be multiples of 8."""
     h, w = rgba.shape[:2]
     image = Node([("i", h), ("i", w), ("blob", Blob(swizzle(rgba, fmt), 128)),
                   ("i", 0), ("i", 16), ("i", 0), ("i", 0)], "IMAGE")
@@ -346,6 +361,7 @@ def image_texture(name, rgba, fmt):
 
 
 def color_bytes(c):
+    """A 0..1 colour as four byte fields."""
     return [("B", min(255, int(round(v * 255)))) for v in c]
 
 
@@ -408,6 +424,7 @@ def material(name, txob, cutout, translucent=False):
     return Node(fields, "MTOB")
 
 
+# id(TXOB node) -> texture name, filled by build_cgfx so material() can name what it refers to
 _TXOB_NAMES = {}
 
 
@@ -440,7 +457,8 @@ def material_members(name):
 
 
 def shape(name, verts, indices, bone):
-    """Positions (n, 3) and UVs (n, 2) interleaved, ushort triangle list."""
+    """A SHAPE from (positions (n, 3), UVs (n, 2)), interleaved, and a ushort triangle
+    list; the whole shape follows one bone."""
     v = np.concatenate([verts[0], verts[1]], 1).astype("<f4")
     lo, hi = verts[0].min(0), verts[0].max(0)
     obb = Node([("I", 0x80000000), ("vec", list((lo + hi) / 2)),
@@ -463,6 +481,7 @@ def shape(name, verts, indices, bone):
 
 
 def bone_node(name, flags, joint, parent):
+    """The head of a bone; finish_bone adds the rest once all the bones exist."""
     return Node([("str", name), ("I", flags), ("i", joint), ("i", parent)], "BONE")
 
 
@@ -470,6 +489,7 @@ BILLBOARD_OFF, BILLBOARD_Y = 0, 5          # 5: YAxial, turned about Y to face t
 
 
 def finish_bone(node, parent, child, prev, nxt, billboard):
+    """Complete a bone with its tree links, a rest transform of identity and its billboard mode."""
     node.__init__(node.fields + [("ref", parent), ("ref", child), ("ref", prev), ("ref", nxt),
                                  ("vec", [1, 1, 1]), ("vec", [0, 0, 0]), ("vec", [0, 0, 0]),
                                  ("vec", IDENTITY34), ("vec", IDENTITY34),
@@ -477,6 +497,7 @@ def finish_bone(node, parent, child, prev, nxt, billboard):
 
 
 def build_cgfx(scene):
+    """Turn build_scene's dict (textures, meshes, bones) into the CGFX file's bytes."""
     textures = []
     for name, rgba, fmt in scene["textures"]:
         tx = image_texture(name, rgba, fmt)
@@ -533,9 +554,9 @@ def build_cgfx(scene):
                    ("list", meshes), ("dict", mats), ("list", shapes), ("dict", []),
                    ("i", 1), ("i", 0), ("i", 0), ("ptr", skeleton)], "CMDL")
 
-    # No animation: the HOME Menu turns every banner model about Y on its own
-    # (seen on a 3DS), which spins the badge, and the background bone's
-    # billboard keeps the background facing the camera through it.
+    # No animation: the HOME Menu turns every banner model about Y on its own,
+    # which spins the badge, and the background bone's billboard keeps the
+    # background facing the camera through it.
     dicts = [[("COMMON", cmdl)], textures] + [[]] * 13
     data = Node([("sig", b"DATA"), ("i", 0)] + [("dict", d) for d in dicts], "DATA")
     return write_cgfx(data)
@@ -546,6 +567,7 @@ def build_cgfx(scene):
 
 
 def gauss_blur(img, sigma):
+    """Separable Gaussian blur over the first two axes, edges clamped."""
     r = max(1, int(sigma * 3))
     k = np.exp(-0.5 * (np.arange(-r, r + 1) / sigma) ** 2)
     k /= k.sum()
@@ -572,6 +594,7 @@ def resize(img, w, h, filt=Image.BICUBIC):
 
 
 def components(mask):
+    """The 4-connected regions of a boolean mask, each an (n, 2) array of (y, x)."""
     h, w = mask.shape
     lab = np.zeros((h, w), int)
     comps = []
@@ -778,13 +801,13 @@ LETTER_WIDTH = 28.0          # world units across the plate (~280 px of the 400)
 THICK = 1.4                  # badge depth
 LETTER_Y = CAMERA_Y          # world y of the plate's centre: mid-screen
 BACK_Z = -19.0               # behind the circle the turning plate sweeps (r = 15)
-# The background is an oval plate with a steel rim, inside the oval the HOME
-# Menu shows of a banner (about 93% x 81% of the top screen, seen on a 3DS
-# with Hot Pursuit 2's banner); half-axes in z = 0 units (the screen is
-# 40 x 24), centred mid-screen.
+# The background is an oval plate with a steel rim, kept inside the oval of a
+# banner the HOME Menu shows (about 93% x 81% of the top screen); half-axes in
+# z = 0 units (the screen is 40 x 24), centred mid-screen.
 OVAL_A, OVAL_B = 16.4, 7.6
 OVAL_RIM = 0.45
 OVAL_SIDES = 96
+# Direction to the light that shades the badge's walls (x right, y up, z to the viewer)
 LIGHT = np.array([-0.4, 0.7, 0.6]) / np.linalg.norm([-0.4, 0.7, 0.6])
 
 
@@ -801,6 +824,8 @@ def steel(u, t):
 
 
 def build_scene(logo):
+    """Build the badge and the background: textures, meshes and bones for build_cgfx,
+    plus the images and counts that main() reports and previews."""
     mask = letter_mask(logo)
     ys, xs = np.nonzero(mask)
     bx0, bx1, by0, by1 = xs.min(), xs.max() + 1, ys.min(), ys.max() + 1
@@ -1083,8 +1108,8 @@ BOV_BANK = "TURBO/TURBO_BIG_0_MB.abk"      # the big turbo's bank
 BOV_STREAM = 3                              # its blow-off: a sharp hiss, ~1.3 s
 BOV_AT = 2.15                               # off the throttle near the top
 SOUND_SECONDS = 2.9                         # the HOME Menu plays at most ~3 s
-# The HOME Menu plays a mono banner sound as its default chime instead (seen
-# on a 3DS with Hot Pursuit 2's banner); stereo 16-bit at 32 kHz plays.
+# Must be stereo: the HOME Menu plays its default chime instead of a mono
+# banner sound. 16-bit at 32 kHz is known to play.
 SOUND_RATE = 32000
 VGMSTREAM = ROOT / "tools" / "bin" / "vgmstream" / "vgmstream-cli.exe"
 
@@ -1099,6 +1124,7 @@ def resample(x, n_out):
 
 
 def decode(pc, rel, stream=None):
+    """Decode a file under SOUND/ (or one stream of a bank) to mono floats at SOUND_RATE."""
     exe = str(VGMSTREAM) if VGMSTREAM.exists() else shutil.which("vgmstream-cli")
     if not exe:
         raise SystemExit("vgmstream-cli not found (tools/bin/vgmstream/)")
@@ -1164,8 +1190,7 @@ def write_wav(path, rate, frames):
 
 
 def preview(scene, out):
-    """A flat look at what was built, for a person to check: the atlas, the
-    background and the front cap over the background (not the 3D render)."""
+    """Save the two textures as PNGs, for a person to check (not a 3D render)."""
     Image.fromarray(scene["atlas"]).save(out / "preview_atlas.png")
     Image.fromarray(scene["back"]).save(out / "preview_back.png")
 

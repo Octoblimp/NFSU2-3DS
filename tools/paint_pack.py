@@ -95,6 +95,7 @@ def top_chunks(data):
 
 
 def children(data, body, size):
+    """{chunk id: (body offset, size)} of a container's direct children."""
     out, off, end = {}, body, body + size
     while off + 8 <= end:
         cid, sz = struct.unpack_from("<II", data, off)
@@ -106,6 +107,7 @@ def children(data, body, size):
 
 
 def find_parts_db(data):
+    """The children of the parts-database container, or None if there is none."""
     for cid, body, size in top_chunks(data):
         if cid == PARTS_CONTAINER:
             return children(data, body, size)
@@ -186,13 +188,9 @@ def paint_table(parts, verbose=False):
         if max(r, g, b) > 255:
             skipped += 1
             continue
-        # Keyed by the record's own hash field, which is what a save stores.
-        # For 451 of the 494 colour parts that field is exactly
-        # bStringHash(pool name) -- which is how the field was identified in
-        # the first place -- but the other 43 are the neon colours and the
-        # CUSTOMPAINT_* slots, whose pool string is a display name ("RED
-        # PULSE") and not the name that was hashed. Requiring the two to agree
-        # threw those away; the hash field is the key either way.
+        # Keyed by the record's own hash field, which is what a save stores. It is
+        # usually bStringHash of the pool name, but the neon colours and the
+        # CUSTOMPAINT_* slots have a display name ("RED PULSE") there instead.
         if name and bstring_hash(name) != name_hash:
             display_named += 1
         # Only the low byte survives the <<24.

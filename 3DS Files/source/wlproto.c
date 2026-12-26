@@ -1,10 +1,11 @@
-// wlproto -- the local wireless link's protocol: see wlproto.h.
+// The local wireless link's protocol: reliable and unreliable messages packed into
+// checksummed packets. See wlproto.h.
 
 #include "wlproto.h"
 
 #include <string.h>
 
-// How far b is behind a, going forward round the 15 bits.
+// How far a is ahead of b, counting forward round the 15 bits.
 static uint16_t seq_diff(uint16_t a, uint16_t b)
 {
     return (uint16_t)((a - b) & WL_SEQ_MASK);
@@ -91,6 +92,7 @@ int wl_link_send(WlLink *l, uint8_t type, const void *data, size_t n,
 // ------------------------------------------------------------------ out
 
 typedef struct Packet {
+// A packet being filled; it is sent when full or at the end of the tick.
     uint8_t buf[WL_PACKET_MAX];
     size_t  n;
     int     count;
@@ -117,6 +119,7 @@ static void packet_send(WlLink *l, Packet *p)
 }
 
 static void packet_put(WlLink *l, Packet *p, const WlMsg *m)
+// Adds a message, sending the packet first if there is no room for it.
 {
     size_t need = WL_MSG_HEADER + m->len;
 
@@ -173,7 +176,7 @@ static int inbox_put(WlLink *l, const WlMsg *m)
     return 1;
 }
 
-// The messages held for the next numbers, while there is room.
+// Moves held messages whose turn has come into the inbox, while there is room.
 static void drain_held(WlLink *l)
 {
     for (;;) {
@@ -189,6 +192,7 @@ static void drain_held(WlLink *l)
 }
 
 static void take(WlLink *l, const WlMsg *m)
+// One message out of a good packet: into the inbox, or held until its turn.
 {
     uint16_t d;
     int      k;

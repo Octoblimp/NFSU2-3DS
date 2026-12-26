@@ -1,19 +1,18 @@
 #!/usr/bin/env python3
 """
-What a sub-section frustum cull would actually save in the world3d slot.
+What a sub-section frustum cull would save in the world's draw time.
 
-TASKS.md #68 says to port the GameCube build's scenery culling rather than
-invent one, and Speed.elf's answer is a per-section tree
-(ScenerySectionHeader::TreeCull, 0x80209724) whose leaves are single scenery
-instances, each tested with its own centre/extent box by
+The GameCube build culls scenery with a per-section tree
+(ScenerySectionHeader::TreeCull, Speed.elf 0x80209724) whose leaves are single
+scenery instances, each tested with its own box by
 eViewPlatInterface::GetVisibleStateSB (0x801e9608) -- a 6-plane test returning
 0 outside / 1 straddling / 2 fully inside, where state 2 is inherited by a
 node's children so they are never tested again.
 
 The port cannot copy that leaf granularity directly: tools/track_pack.py merges
-a section's subsets by (texture, flags) so a section is tens of draw calls
-instead of "over a thousand", and a merged batch's box is therefore the whole
-section's box -- a per-batch test against it would never reject anything.
+a section's subsets by (texture, flags) to keep the draw calls down, and a
+merged batch's box is the whole section's box, so a per-batch test would never
+reject anything.
 
 The middle ground is retail's tree with coarser leaves and one level instead of
 many: cut each merged batch's triangles into a grid of XY cells, give each cell
@@ -23,13 +22,12 @@ exactly -- a batch whose box is outside costs one test, one fully inside is
 drawn whole with no cell tests at all, and only a straddling batch walks its
 cells.
 
-This script measures what that would buy, straight out of the packed
-TRACKS/<code>/*.nfsc and WORLD.NFSX the runtime actually reads, so the decision
-rests on the shipped data rather than on an estimate. It reproduces world.c's
-own draw rules: the DRAW_RADIUS 400 m XY test against the section's draw box,
-the four-plane frustum test, and the LOD_SWITCH 40 m near/far choice
-(SECTION_FAR sections are always far). Retail's visibility lists (visHidden)
-are left out -- they only remove whole sections, equally from both columns.
+This script measures what that buys, straight out of the packed
+TRACKS/<code>/*.nfsc and WORLD.NFSX the runtime reads. It follows world.c's
+draw rules: the DRAW_RADIUS XY test against the section's draw box, the
+four-plane frustum test, and the LOD_SWITCH near/far choice (SECTION_FAR
+sections are always far). Retail's visibility lists (visHidden) are left out:
+they only remove whole sections, equally from both columns.
 
 Usage:
     python tools/world_cullstudy.py <TRACKS/L4RA dir> [--cell 64] [--min-tris 192]
@@ -48,14 +46,15 @@ import numpy as np
 
 WORLD_INDEX = "WORLD.NFSX"
 WORLD_MAGIC = b"NFSW"
-WORLD_HDR = 0x40
+WORLD_HDR = 0x40        # header and record sizes of WORLD.NFSX
 WORLD_REC = 0x60
-SECTION_FAR = 1
+SECTION_FAR = 1         # section flag: distant scenery, drawn at any range
 
-# world.c's own constants.
+# world.c's own constants, metres.
 DRAW_RADIUS = 400.0
 LOD_SWITCH = 40.0
 
+# The .nfsc model's header and table entry sizes (tools/track_pack.py)
 NFSC_MAGIC = b"NFSC"
 NFSC_HDR = 0x40
 TEX_ENTRY = 16
@@ -64,6 +63,7 @@ VERTEX_STRIDE = 32
 
 
 def load_index(dirpath):
+    """The sections listed in WORLD.NFSX: name, draw box, core box, flags."""
     with open(os.path.join(dirpath, WORLD_INDEX), "rb") as f:
         blob = f.read()
     if blob[:4] != WORLD_MAGIC:
@@ -87,6 +87,8 @@ def load_index(dirpath):
 
 
 def load_nfsc(path):
+    """One section's batches, vertex positions and indices. Batches from
+    nearFirst on belong to one LOD only: near up to farFirst, then far."""
     with open(path, "rb") as f:
         blob = f.read()
     if blob[:4] != NFSC_MAGIC:
@@ -190,6 +192,7 @@ def boxes_state(planes, lo, hi):
 
 
 def dist2_xy(lo, hi, pos):
+    """Squared XY distance from a point to a box, 0 inside it."""
     dx = max(lo[0] - pos[0], 0.0, pos[0] - hi[0])
     dy = max(lo[1] - pos[1], 0.0, pos[1] - hi[1])
     return dx * dx + dy * dy
@@ -237,6 +240,7 @@ def main():
     tot = np.zeros(5, np.float64)
     samples = 0
     for spot in spots:
+        # Stand at each section's centre and look round in `yaws` directions.
         eye = np.array([(spot["coremin"][0] + spot["coremax"][0]) * 0.5,
                         (spot["coremin"][1] + spot["coremax"][1]) * 0.5,
                         spot["coremin"][2] + args.eye_z])
@@ -245,6 +249,7 @@ def main():
             look = eye + np.array([math.cos(a), math.sin(a), 0.0]) * 50.0
             pl = frustum(eye, look, half_x, half_y)
             now_t = now_d = cut_t = cut_d = tests = 0
+            # now_* = whole batches as drawn, cut_* = with cells; _t tris, _d draws
             for s in secs:
                 far_sec = bool(s["flags"] & SECTION_FAR)
                 d2 = dist2_xy(s["bbmin"], s["bbmax"], eye)

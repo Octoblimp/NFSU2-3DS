@@ -72,12 +72,14 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import track_pack  # noqa: E402
 
+# Chunk tags and the two retail record sizes (layouts above).
 INFO_TAG = 0x34026
 SPAWNER_TAG = 0x34027
 VOLUMES_TAG = 0x80034020
 POLY_TAG = 0x39200
 INFO = 0x100
 SPAWNER = 0x70
+# WORLD.NFSK version, and its Info record size and flags.
 VERSION = 3
 OUT_INFO = 0x90
 FLAG_POLYTOPE, FLAG_PIECES, FLAG_EMITTERS = 1, 2, 4
@@ -91,6 +93,8 @@ CATEGORIES = [
 
 
 def walk(blob, o, end, tags, out, depth=0):
+    """Appends (tag, offset, size) to `out` for every chunk in `tags`, looking
+    inside container chunks."""
     while o + 8 <= end:
         tag, size = struct.unpack_from("<II", blob, o)
         if o + 8 + size > end:
@@ -103,6 +107,7 @@ def walk(blob, o, end, tags, out, depth=0):
 
 
 def read_infos(l4):
+    """hash -> (name, raw 0x100-byte record) for every SmokeableInfo."""
     found = []
     walk(l4, 0, len(l4), (INFO_TAG,), found)
     if not found:
@@ -138,6 +143,7 @@ def read_polytopes(l4):
             if tag != POLY_TAG:
                 q += 8 + size
                 continue
+            # hdr and vb: payloads start at the next 16-byte boundary.
             hdr = (q + 0x17) & ~0xF
             h = struct.unpack_from("<I", l4, hdr + 0x18)[0]
             v = q + 8 + size
@@ -154,6 +160,7 @@ def read_polytopes(l4):
 
 
 def invert3(m):
+    """Inverse of a 3x3 matrix given as nine row-major values."""
     a, b, c, d, e, f, g, h, i = m
     det = a * (e * i - f * h) - b * (d * i - f * g) + c * (d * h - e * g)
     if abs(det) < 1e-12:
@@ -164,6 +171,8 @@ def invert3(m):
 
 
 def read_spawners(stream_path, sections, overrides_raw, groups):
+    """Every spawner in the streamed sections that becomes a VirginSmokeable, and
+    a count of those skipped by reason."""
     spawners = []
     skipped = collections.Counter()
     with open(stream_path, "rb") as f:
@@ -239,6 +248,7 @@ def model_boxes(stream_path, sections, models):
 
 
 def build(l4_path, stream_path, verbose):
+    """Read both bundles. Returns (info records, spawners, hash -> info index)."""
     l4 = open(l4_path, "rb").read()
     sections = track_pack.read_section_table(l4_path)
     infos = read_infos(l4)
@@ -267,6 +277,7 @@ def build(l4_path, stream_path, verbose):
                     need_model.setdefault(h, s["model"])
     mboxes = model_boxes(stream_path, sections, need_model.values()) if need_model else {}
 
+    # One output record per prop kind in use, clamped as Smokeable::Init does.
     recs = []
     for h in used:
         name, r = infos[h]
@@ -282,6 +293,7 @@ def build(l4_path, stream_path, verbose):
             lo = [plo[k] - cg[k] for k in range(3)]
             hi = [phi[k] - cg[k] for k in range(3)]
             flags |= FLAG_POLYTOPE
+        # No polytope: the model's own size, centred on the body.
         else:
             mb = mboxes.get(need_model[h])
             if not mb:
@@ -322,6 +334,7 @@ def build(l4_path, stream_path, verbose):
 
 
 def pack(recs, spawners, index):
+    """Serialise WORLD.NFSK (layout above)."""
     io = 0x20
     so = io + OUT_INFO * len(recs)
     limit = max(s["id"] for s in spawners) + 1

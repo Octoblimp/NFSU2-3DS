@@ -2,7 +2,7 @@
 #include <stdio.h>
 #include <string.h>
 
-// See presetcar.h for where the table lives and how the engine reads it.
+// Preset ride loader, see presetcar.h.
 #define PRESETCAR_CHUNK_TYPE 0x00030220u
 #define PR_OFF_CAR   0x008
 #define PR_OFF_NAME  0x028
@@ -25,8 +25,7 @@ u32 presetcar_hash(const char* s) {
 	return h;
 }
 
-// The record's strings are fixed 32-byte fields; this keeps a copy terminated
-// even if one were ever written full.
+// Copies one of the record's fixed 32-byte strings, always terminated.
 static void copyName(char* dst, const u8* src) {
 	memcpy(dst, src, 31);
 	dst[31] = '\0';
@@ -43,8 +42,7 @@ bool presetcar_load(const char* bunPath, u32 nameHash, PresetCar* out) {
 	}
 	const long fileSize = ftell(f);
 
-	// The same top-level chunk walk cardb_load() does: one 8-byte read per
-	// chunk rather than the whole ~8MB file.
+	// Walk the file's top-level chunk headers rather than reading all ~8MB of it.
 	long off = 0, chunkOff = -1;
 	u32 chunkSize = 0;
 	while (off + 8 <= fileSize) {
@@ -66,7 +64,7 @@ bool presetcar_load(const char* bunPath, u32 nameHash, PresetCar* out) {
 		return false;
 	}
 
-	// 0x61C3C0: records from chunk + 8, size / 0x338 of them.
+	// Look for the record whose name has the right hash.
 	u8 rec[PRESETCAR_RECORD_SIZE];
 	bool found = false;
 	for (u32 i = 0; i < chunkSize / PRESETCAR_RECORD_SIZE && !found; i++) {

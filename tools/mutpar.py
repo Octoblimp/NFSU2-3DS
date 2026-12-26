@@ -1,40 +1,30 @@
 #!/usr/bin/env python3
-"""Mutation passes out of the tree and in parallel, and the model cached.
+"""Mutation passes for the checkers: run out of the tree, in parallel, and
+with the retail model's transcript cached.
 
-A checker's --mutate used to write each mutant into `3DS Files/source`,
-build, run, and put the original back, one mutant at a time. That had two
-costs. A pass of 273 mutants took most of an hour, and for all of it
-nothing else could be built: a build, or even a read of the source, saw
-whichever mutant was in flight.
+A checker's --mutate breaks the port's source one small change at a time and
+expects the check to notice each one. A pass here first copies what its build
+reads -- the sources, and every header in `3DS Files/source` and beside each
+source -- into a snapshot, and compiles that once. Each mutant is built from
+the snapshot, never from the tree, so the tree can be built or edited while a
+pass runs. The snapshot's own build must give the base transcript, or the pass
+stops. Up to JOBS mutants build and run at once; the lines are printed in the
+pass's order.
 
-Here the pass first copies what its build reads -- the sources, and
-every header in `3DS Files/source` and beside each source -- into a
-snapshot, and compiles the snapshot once. Each mutant is built from the
-snapshot, never from the tree, so the tree is never touched, and an edit
-made to it while a pass runs reaches no mutant. The snapshot's own build
-must give the base transcript, or the pass stops. Up to JOBS mutants
-build and run at once, and the lines are printed in the pass's order,
-each as soon as it and those before it are done.
+A mutant of a source is that file, mutated, under its own name in a temporary
+directory, compiled alone against the snapshot's headers and linked with the
+snapshot's other objects. A mutant of a header is a copy of the whole snapshot
+with the header mutated, every source compiled again. Only a mutation of a file
+the snapshot has no copy of is made in the tree itself, after the rest, with
+hostbuild.write_source's backup.
 
-A mutant of a source is that file, mutated, under its own name in a
-temporary directory: it compiles alone, with the snapshot's copy of its
-directory and of `3DS Files/source` as the include path, so its quoted
-includes find what they found beside the original. It links with the
-snapshot's other objects. A mutant of a header is a copy of the whole
-snapshot with the header mutated, every source compiled again. Only a
-mutation of a file the snapshot has no copy of goes in place, as before,
-after the rest, with hostbuild.write_source's backup.
-
-The model -- retail's code run in mipsemu over the script -- is the slow
-half of a check: seven minutes for car select. Its transcript is a
-function of the script, the Python that ran it and the data it read, so
-model_cached keeps it under a key made of all three: the script's lines,
-every module loaded from tools/ but this one and hostbuild, the retail
-ELF, and the data files the checker names, with any file a script line
-names. Of the checker itself only what comes before its `cut`
-line counts, so that its mutations and its list of equivalents, which
-come after, can change without a seven-minute rerun. Set
-NFSU2_NO_MODEL_CACHE=1 to run the model anyway.
+The model -- retail's code run in mipsemu over the script -- is the slow half of
+a check, minutes for some. model_cached keeps its transcript under a key made of
+everything it depends on: the script's lines, every module loaded from tools/
+but this one and hostbuild, the retail ELF, and the data files the checker or a
+script line names. Of the checker itself only what comes before its `cut` line
+counts, so its mutations and its list of equivalents, which come after, can
+change without a rerun. Set NFSU2_NO_MODEL_CACHE=1 to run the model anyway.
 """
 import concurrent.futures
 import hashlib
@@ -56,6 +46,7 @@ JOBS = max(1, min(16, os.cpu_count() or 4))
 ELF = ROOT / "PS2 Files" / "Full Game" / "SLES_507.31"
 MODEL_CACHE = Path(os.environ.get("NFSU2_MODEL_CACHE")
                    or Path(tempfile.gettempdir()) / "nfsu2-model-cache")
+# Stand-in for an exit code: the harness was killed at its time limit.
 HUNG = -9999
 # Modules of tools/ that the model never runs: the pass's own machinery.
 NOT_THE_MODEL = ("mutpar.py", "hostbuild.py")
@@ -92,6 +83,7 @@ def _named_files(text):
 
 
 def _model_key(lines, data, cut):
+    """The cache key: a hash of everything the model's transcript depends on."""
     main = getattr(sys.modules.get("__main__"), "__file__", None)
     main = Path(main).resolve() if main else None
     text = _script_text(lines)
@@ -160,6 +152,8 @@ def run_exe(argv, out_path, timeout):
 
 
 def _apply(text, before, after):
+    """(text with `before` replaced by `after`, None), or (None, why) unless
+    `before` occurs exactly once. Follows the text's own line endings."""
     crlf = "\r\n" in text
     probe = before.replace(NL, "\r\n") if crlf else before
     repl = after.replace(NL, "\r\n") if crlf else after
@@ -170,6 +164,8 @@ def _apply(text, before, after):
 
 
 def _judge(name, rc, got_path, base, diff, equivalent):
+    """(kind, line to print) for one mutant's run: caught when it hung, crashed
+    or gave another transcript than `base`."""
     if rc == HUNG:
         return "caught", "hung the harness (caught)"
     if rc != 0:
@@ -220,6 +216,8 @@ class Snapshot:
             self.objs, build_name, flags, self.inc, quiet=True)
 
     def _dir(self, d):
+        """The snapshot's copy of the tree directory `d`, made with its headers
+        on first use."""
         if d not in self.dirs:
             to = self.dir / ("d%d" % len(self.dirs))
             to.mkdir()
@@ -320,9 +318,11 @@ def run_pass(todo, sources, build_name, run, base, diff, equivalent,
 
 def _run_pass(snap, todo, sources, build_name, run, base, diff, equivalent,
               jobs):
+    """run_pass over a snapshot that has already given the base transcript."""
     caught, survived, missing, equal = 0, [], [], []
     srcs = set(snap.sources)
 
+    # One mutant, built out of the tree. Runs in a pool thread.
     def one(m):
         name, rel, before, after = m
         new, why = _apply(snap.text(rel), before, after)
@@ -340,6 +340,8 @@ def _run_pass(snap, todo, sources, build_name, run, base, diff, equivalent,
             rc = run(exe, out)
             return _judge(name, rc, out, base, diff, equivalent)
 
+    # The fallback for a file the snapshot has no copy of: mutates the tree itself
+    # and always puts the original back.
     def in_place(m):
         name, rel, before, after = m
         path = ROOT / rel

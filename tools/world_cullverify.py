@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """
-Proves the sub-section cull (TASKS.md #68) never drops a triangle it should
-have drawn.
+Proves the sub-section cull never drops a triangle it should have drawn.
 
 world_cullstudy.py measures what the cull SAVES. This measures what it must
 never cost, which is the half a screenshot cannot settle: a building that only
@@ -108,6 +107,7 @@ def main():
                 eyes.append([lo[0] + (hi[0] - lo[0]) * fx,
                              lo[1] + (hi[1] - lo[1]) * fy,
                              lo[2] + args.eye_z])
+        # Every camera against every batch.
         for eye in eyes:
             for yi in range(args.yaws):
                 a = 2.0 * math.pi * yi / args.yaws

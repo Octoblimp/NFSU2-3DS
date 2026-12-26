@@ -18,8 +18,8 @@ EAXCommon and 0x17..0x5D to EAXFrontEnd).  Every trigger MenuScreen's own
 message path can produce is <= 6, so FE_COMMON_MB.abk covers the lot;
 FE/FE_MB.abk is the EAXFrontEnd bank and is only reached by screens that call
 MakeFrontendSound themselves (the garage, the customiser, the keyboard).
-Built with --abk "PC Files/SOUND/FE/FE_MB.abk" it becomes audio/FEMB.BIN
-(TASKS.md #298): EAXFrontEnd::Play (0x8007DBA4) hands PlayFrontEndSample the
+Built with --abk "PC Files/SOUND/FE/FE_MB.abk" it becomes audio/FEMB.BIN.
+EAXFrontEnd::Play (0x8007DBA4) hands PlayFrontEndSample the
 trigger less 0x17, so that bank's table is indexed from 0 = trigger 0x17.
 
 Which clip a trigger plays: EAXCommon::Play hands the trigger straight to
@@ -29,7 +29,6 @@ each the 1-based sample (stream) it plays: 1..12, then 0 (none) for trigger
 0x0C, then 13..18.  So the clips are packed in stream order and the port maps
 the trigger (main.c feSoundClip): 0..0x0B are the clip itself, 0x0C is
 silent, 0x0D..0x12 are one below.  --probe prints the table as read.
-(TASKS.md #259 first took clip == trigger; #291 found the table.)
 
 Container (little-endian, matches source/audio.c SfxBankHeader):
     0x00 char magic[4] = 'FSFX'
@@ -54,6 +53,7 @@ import sys
 import tempfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+# The default source bank. NFSU2_PC_ROOT overrides where PC Files is.
 ABK = os.path.join(os.environ.get("NFSU2_PC_ROOT") or os.path.join(ROOT, "PC Files"), "SOUND", "GLOBAL", "FE_COMMON_MB.abk")
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import toolbin  # noqa: E402  (dspenc / vgmstream-cli / ffmpeg on any system)
@@ -67,7 +67,7 @@ VGMSTREAM_CANDIDATES = [
     os.path.join(ROOT, "tools", "bin", "vgmstream-cli.exe"),
 ]
 
-FRAME_SAMPLES = 14
+FRAME_SAMPLES = 14      # samples in one DSPADPCM frame
 
 # What each clip is, from the FrontendSoundMap rows InitFrontendSounds builds
 # (Speed.elf 0x801521CC).  Only for the build log -- nothing reads these.
@@ -133,6 +133,7 @@ def run(cmd, **kw):
 
 
 def stream_count(vgm, path):
+    """How many clips vgmstream finds in the bank."""
     out = run([vgm, "-m", path]).stdout
     for line in out.splitlines():
         if line.startswith("stream count:"):
@@ -141,6 +142,7 @@ def stream_count(vgm, path):
 
 
 def stream_samples(vgm, path, index):
+    """Length in samples of clip `index` (1-based)."""
     out = run([vgm, "-m", "-s", str(index), path]).stdout
     for line in out.splitlines():
         if line.startswith("stream total samples:"):
@@ -163,6 +165,7 @@ def wav_frames(path, rate):
 
 
 def probe(vgm, abk):
+    """--probe: lists what each trigger plays."""
     n = stream_count(vgm, abk)
     at, table = trigger_table(abk)
     print("%s: %d stream(s), trigger table %s" % (os.path.basename(abk), n,
@@ -211,8 +214,8 @@ def main():
             res = os.path.join(tmpdir, "res.wav")
             dsp = os.path.join(tmpdir, "clip%02d.dspm" % i)
             # -i: one pass of a looped stream. vgmstream otherwise renders two
-            # loops and a 10 s fade -- FE_MB's index 0x32, the one sample
-            # EAXFrontEnd::Play loops itself, came out at 15 s.
+            # loops and a 10 s fade, which FE_MB's one looping sample (index 0x32,
+            # looped by EAXFrontEnd::Play itself) must not have.
             run([vgm, "-i", "-o", wav, "-s", str(i), args.abk])
             run(["ffmpeg", "-y", "-v", "error", "-i", wav,
                  "-ar", str(args.rate), "-ac", "1", "-c:a", "pcm_s16le", res])
@@ -232,6 +235,7 @@ def main():
     finally:
         shutil.rmtree(tmpdir, ignore_errors=True)
 
+    # Lay out FESFX.BIN: header, offset/size table, then the 32-byte aligned clips.
     count = len(images)
     head = 0x10 + count * 8
     off = (head + 31) & ~31

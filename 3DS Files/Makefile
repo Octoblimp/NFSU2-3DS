@@ -35,38 +35,20 @@ INCLUDES	:=	include
 # by nfsu2_config.txt at runtime (see source/main.c).
 ROMFS		:=
 
-# The HOME Menu's name for the title. The installer shows the short title, but
-# the HOME Menu's bubble shows the LONG description over the publisher, so with
-# it empty the bubble read just "Octoblimp" on hardware (the user, 2026-11-08,
-# #428). The title alone in it still showed only "Octoblimp" (#441), so it
-# follows ZombieOutbreakSim-3DS, whose bubble shows on the same console: a
-# description of its own, the title in it.
+# The names in the SMDH. The installer shows the short title, but the HOME Menu's
+# bubble shows the long description over the publisher. A description that is empty or
+# only repeats the title leaves just the publisher in the bubble, so it needs text of
+# its own.
 APP_TITLE		:= Need for Speed: Underground 2
 APP_DESCRIPTION	:= Need for Speed: Underground 2 PC Game Port to Nintendo 3DS
 APP_AUTHOR		:= Octoblimp
 # makerom -ver packs MAJOR.MINOR.MICRO as (MAJOR << 10) | (MINOR << 4) | MICRO.
 APP_VERSION_MAJOR	:= 1
 APP_VERSION_MINOR	:= 0
-# 0.9.1 (#441): a new version makes the HOME Menu take the new SMDH text.
-# 0.9.2: the 11-09 tester build (#326, #449, #448).
-# 0.10.0: the 11-11 tester build (the user: "increment the minor version number by one").
-# 0.11.0: the 11-11 evening tester build (the user: "increment the version by one").
-# 1.0.0: the 11-11 night tester build (the user: "I do want the version number changed
-#   to 1.0.0 as this may be the final build").
-# 1.0.1: the trunk audio fix (a fitted layout hid the audio slots) and the
-#   PC tools fixes since 1.0.0 (the user: "The bug fix will be a new version").
-# 1.0.2: the racers' retail race route pass (#549, the user: "Ship it as 1.0.2").
-# 1.0.3: racers no longer weave on straights (#550) and the SMS envelope's
-#   arrival animation (#552) (the user: "This can be version 1.0.3").
-# 1.0.4: cover stars on the world map (#556) and PR #6 without its touch
-#   screen (#557) (the user: "mark the release v1.0.4").
-# 1.0.5: the GPS rings in and after races (#559; the user: "you can bring
-#   back the GPS ring fix and make it v1.0.5 but nothing else"), then dspfirm.cdc
-#   at the SD root as well (#562; the user: "Put it back").
-# 1.0.6: the stutter fixes (#565), the race barriers (#566) and the career save
-#   (#567) (the user: "push out the new build to GH", "v1.0.6").
+# Raise the version when the SMDH text or icon changes: the HOME Menu only takes the
+# new ones with a new version.
 # MINOR has 6 bits (0..63), MICRO 4 (0..15).
-APP_VERSION_MICRO	:= 6
+APP_VERSION_MICRO	:= 7
 
 # The HOME Menu banner (a spinning 3D logo, CGFX), its stereo sound and the
 # icon, made from the PC data by tools/make_banner.py (build_cia.ps1 runs it
@@ -93,22 +75,17 @@ CFLAGS	+=	$(INCLUDE) -D__3DS__
 CXXFLAGS	:= $(CFLAGS) -fno-rtti -fno-exceptions -std=gnu++11
 
 ASFLAGS	:=	-g $(ARCH)
-# NOTE: do not raise the .3dsx stack with -Wl,--defsym,__stacksize__=... here.
-# 3dsxtool reads that literal out of the pool as a relocation source and dies
-# with "Relocation to invalid address!". The .3dsx keeps libctru's 32KB default;
-# meta/app.rsf's StackSize covers the CIA. What actually keeps both safe is that
-# the frontend loader chain no longer needs ~35KB of stack -- see texpack.c's
-# s_active[] comment and loadFngScreen()'s scratch below.
-# The wraps route the world's linear allocations into its own arena
-# (source/linarena.h, TASKS.md #270); every other caller still reaches
-# libctru's allocator through them unchanged. The fread wrap keeps the loading
-# screen moving through a load (source/loadpump.h, TASKS.md #303); disarmed it
-# is the real fread. The C3D_FrameBegin / C3D_FrameEnd wraps pace the
-# world's frames on the present, not on a fresh vblank (source/framepace.h,
-# TASKS.md #349). The fopen / stat wraps lay the data mods in GameDir/mods
-# over the stock files (source/modfs.h, TASKS.md #320). The GSPGPU_FlushDataCache
-# wrap writes the cache back in the calling thread instead of asking GSP
-# (source/cacheflush.h, TASKS.md #565).
+# Do not raise the .3dsx stack with -Wl,--defsym,__stacksize__=... here: 3dsxtool takes
+# that literal for a relocation and dies with "Relocation to invalid address!". The .3dsx
+# keeps libctru's 32KB default and meta/app.rsf's StackSize covers the CIA, so large
+# buffers must stay off the main thread's stack (see texpack.c's s_active[]).
+#
+# The --wrap flags put the port's own versions in front of library calls:
+#   linearAlloc, linearMemAlign, linearFree   the world's own arena (source/linarena.h)
+#   fread             keeps the loading screen moving (source/loadpump.h)
+#   C3D_FrameBegin, C3D_FrameEnd   frame pacing on the present (source/framepace.h)
+#   fopen, fclose, stat   data mods from GameDir/mods (source/modfs.h)
+#   GSPGPU_FlushDataCache   cleans the cache without asking GSP (source/cacheflush.h)
 LDFLAGS	=	-specs=3dsx.specs -g $(ARCH) -Wl,-Map,$(notdir $*.map) \
 		-Wl,--wrap=linearAlloc,--wrap=linearMemAlign,--wrap=linearFree,--wrap=fread \
 		-Wl,--wrap=C3D_FrameBegin,--wrap=C3D_FrameEnd \
@@ -143,10 +120,9 @@ CPPFILES	:=	$(foreach dir,$(SOURCES),$(notdir $(wildcard $(dir)/*.cpp)))
 SFILES		:=	$(foreach dir,$(SOURCES),$(notdir $(wildcard $(dir)/*.s)))
 BINFILES	:=	$(foreach dir,$(DATA),$(notdir $(wildcard $(dir)/*.*)))
 PICAFILES	:=	$(foreach dir,$(SOURCES),$(notdir $(wildcard $(dir)/*.v.pica)))
-# #352: the in-world programs share one shader blob, worldsh (source/shaders.h
-# lists them; keep the order). citro3d uploads a program's code when the blob
-# it comes from changes, so separate blobs paid a code upload on most program
-# switches in a frame.
+# The in-world programs share one shader blob, worldsh. citro3d uploads a program's code
+# whenever the blob it comes from changes, so separate blobs would cost an upload on most
+# program switches in a frame. Keep the order the same as source/shaders.h's ShaderId.
 export SHADER_GROUP := scene scenehl scenerf carsh carenv car envmap particle post carge
 PICAFILES	:=	$(filter-out $(addsuffix .v.pica,$(SHADER_GROUP)),$(PICAFILES))
 
@@ -214,10 +190,9 @@ $(DEPSDIR):
 endif
 
 #---------------------------------------------------------------------------------
-# CIA packaging. makerom/bannertool aren't in devkitPro's package repos, so
-# prebuilt binaries live in tools/3ds-bin (see HANDOFF.md). Requires
-# meta/banner.png, meta/icon.png, meta/silence.wav (bannertool) plus
-# meta/app.rsf (makerom).
+# CIA packaging. makerom and bannertool aren't in devkitPro's package repos, so
+# prebuilt binaries live in tools/3ds-bin. Needs meta/app.rsf (makerom) and the banner
+# and icon art chosen above (bannertool).
 #---------------------------------------------------------------------------------
 MAKEROM		:= $(TOPDIR)/../tools/3ds-bin/makerom.exe
 BANNERTOOL	:= $(TOPDIR)/../tools/3ds-bin/bannertool.exe
@@ -256,8 +231,7 @@ $(OUTPUT).elf	:	$(OFILES)
 	@$(bin2o)
 
 #---------------------------------------------------------------------------------
-# citro2d .bcfnt glyph atlas (see data/conduit.bcfnt, generated from the
-# user-supplied Conduit ITC Medium Italic.otf via devkitPro's mkbcfnt).
+# citro2d .bcfnt glyph atlases: the UI fonts in data/, made with devkitPro's mkbcfnt.
 #---------------------------------------------------------------------------------
 %.bcfnt.o	%_bcfnt.h :	%.bcfnt
 #---------------------------------------------------------------------------------
@@ -286,7 +260,7 @@ endef
 	@echo $(notdir $<)
 	@$(call shader-as,$<)
 
-# The shared blob (#352): every SHADER_GROUP source, in that order, one DVLE each.
+# The shared blob: every SHADER_GROUP source, in that order, one DVLE each.
 worldsh.shbin.o worldsh_shbin.h : $(addsuffix .v.pica,$(SHADER_GROUP))
 #---------------------------------------------------------------------------------
 	@echo worldsh.shbin

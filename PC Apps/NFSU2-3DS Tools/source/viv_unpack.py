@@ -26,6 +26,7 @@ MAGICS = (b"BIGF", b"BIG4", b"BIGH")
 
 
 def entries(path):
+    """The archive's directory, as (name with forward slashes, offset, size)."""
     with open(path, "rb") as f:
         head = f.read(16)
         if len(head) < 16 or head[:4] not in MAGICS:
@@ -43,6 +44,7 @@ def entries(path):
 
 
 def safe_join(root, name):
+    """Joins an archive name onto `root`, refusing one that would escape it."""
     parts = [x for x in name.split("/") if x not in ("", ".")]
     if any(x == ".." for x in parts) or not parts or ":" in parts[0]:
         raise SystemExit("unsafe name in archive: %r" % name)
@@ -58,6 +60,7 @@ def unpack(path, out_dir, log=print, want=None):
             if want is not None and not want(name):
                 continue
             dst = safe_join(out_dir, name)
+            # Already unpacked (judged by size), so a rerun only fills the gaps.
             if os.path.isfile(dst) and os.path.getsize(dst) == size:
                 continue
             os.makedirs(os.path.dirname(dst), exist_ok=True)

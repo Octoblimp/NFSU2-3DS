@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """
-Draws the three NFSU2-3DS PC apps' icons (TASKS.md #472) into
-tools/app_icons/: setup.ico (Data Setup: an SD card taking a download, blue),
-mods.ico (Mod Packer: a wrench, orange) and cli.ico (the nfsu2-3ds command
-line: a prompt, dark). Each .ico holds 16 to 256 px; a .png of each sits
-beside it. tools/build_apps.py puts them on the exes. Needs Pillow.
+Draws the three NFSU2-3DS PC apps' icons into tools/app_icons/: setup.ico
+(Data Setup: an SD card taking a download, blue), mods.ico (Mod Packer: a
+wrench, orange) and cli.ico (the nfsu2-3ds command line: a prompt, dark). Each
+.ico holds 16 to 256 px; a .png of each sits beside it. tools/build_apps.py
+puts them on the exes. Needs Pillow.
 
     python tools/make_app_icons.py
 """
@@ -69,8 +69,8 @@ def mods_icon():
     d.ellipse([cx - 80, 250, cx + 80, 410], fill=(0, 0, 0, 0))
     d.ellipse([cx - 40, 790, cx + 40, 870], fill=(0, 0, 0, 0))
     layer = layer.rotate(-45, resample=Image.BICUBIC, center=(N / 2, N / 2 + 20))
-    # The bits cut from the head were drawn transparent onto the layer, so
-    # paste only the layer's own opaque pixels.
+    # The bits cut from the head are transparent on the layer, so composite it
+    # rather than paste it: the background shows through them.
     img.alpha_composite(layer)
     return img
 

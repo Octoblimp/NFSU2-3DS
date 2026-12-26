@@ -1,8 +1,7 @@
-// Ghidra headless script (Java -- this Ghidra 12.1.2 install's .py support requires
-// PyGhidra/CPython which isn't set up, so plain GhidraScript Java is the path of
-// least resistance): locate "HUFF"/"JDLZ" magic strings in the current program,
-// find every function referencing them, and dump each one's decompiled pseudocode.
-// See docs/formats/texture-tpk.md's open HUFF item / task #28.
+// Ghidra headless script: finds the "HUFF" and "JDLZ" magic strings in the current
+// program and prints the decompiled C of every function that refers to them, to
+// locate the texture decompressors (docs/formats/texture-tpk.md). Java because
+// Ghidra's .py scripts need PyGhidra set up.
 //
 // Run via: analyzeHeadless <project dir> <project name> -process <program> \
 //     -noanalysis -scriptPath tools/ghidra_scripts -postScript FindHuff.java

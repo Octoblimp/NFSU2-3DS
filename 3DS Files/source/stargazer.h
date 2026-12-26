@@ -3,12 +3,10 @@
 #include <stdbool.h>
 #include "rideinfo.h"
 
-// The career's visual rating, "the stars" (TASKS.md #268 B): what a ride's
-// visual parts are worth in reputation, and the 0..10 star count the magazine
-// shoots pay by (PlayerCareerState::NotifyShowcaseCompleted) and the DVD covers
-// unlock by (RecalcDVDUnlocks). Decompiled from SpeedPS.elf, the GameCube
-// build with symbols (tools/re/wip268/rep_ps.c, rep2_ps.c, initunl_ps.c,
-// stars_ps.c).
+// The career's visual rating, "the stars": what a car's visual parts are worth in
+// reputation, and the 0..10 star count from it. The magazine shoots pay by it
+// (PlayerCareerState::NotifyShowcaseCompleted) and the DVD covers unlock by it
+// (RecalcDVDUnlocks). From SpeedPS.elf, the GameCube build with symbols.
 //
 //   GetNumberOfStars (StarGazerGuide, 0x80184280)
 //     the sum of GetCarPartRep over the ride's slots 0..0xA9, skipping the
@@ -26,12 +24,12 @@
 
 #define STARGAZER_MAX_STARS 10.0f
 
-// The rep and the stars of `r`'s parts. `pdb` is the unlock table; NULL rates
-// every part 0.
+// The rep and the stars of `r`'s fitted parts. `pdb` holds the unlock table; NULL
+// rates everything 0.
 int stargazer_rep(const RideInfo* r, const PerfDb* pdb);
 float stargazer_stars_for_rep(int rep);
 float stargazer_stars(const RideInfo* r, const PerfDb* pdb);
 
-// MapCarPartToUnlockable (0x8012E8BC): the eUnlockablePartEntity part `p` in
-// CAR_SLOT_ID `slot` prices and unlocks by.
+// The unlockable entity (eUnlockablePartEntity) that part `p` in slot `slot` is priced
+// and unlocked by; 0 for none (retail MapCarPartToUnlockable, 0x8012E8BC).
 int stargazer_unlockable(const CarPartDb* db, int slot, CarPart p);

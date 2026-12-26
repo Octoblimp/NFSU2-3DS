@@ -65,10 +65,8 @@ A sub-table is a 12-byte header then `count` records of 2 + nparm bytes:
                             rather than values (see below)
 
 (Group 7 alone has a shift of 1, 0x200-byte sectors: it is 8.7 MB, past what
-a u16 of 0x100s reaches.  Until 2026-11-05 every record was read as five bytes
-in 0x100-byte sectors. That is right for the
-three-parameter groups -- 0, 6, 7 and 9-13, the Stage 0 lines among them -- and
-wrong for groups 1-5, which have four, and group 8, which has two.)
+a u16 of 0x100s reaches.  Record length varies too: groups 0, 6, 7 and 9-13 have
+three parameters, groups 1-5 have four and group 8 has two.)
 
 Parameter 0 is the DX_Mode the parser passes first (UG2_SpeechParser::Play*,
 SpeedPS.elf 0x8008CB30..): 1 career, 2 frontend, 4 timed, 8 Outrun, 0x10
@@ -135,6 +133,7 @@ IDX = os.path.join(SPEECH, "UG2_Speech.idx")
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import toolbin  # noqa: E402  (dspenc / vgmstream-cli / ffmpeg on any system)
 DSPENC = toolbin.find("dspenc")
+# On PATH while dspenc runs, for its DLLs.
 CYGWIN_BIN = os.path.join(ROOT, "tools", "bin")
 VGMSTREAM_CANDIDATES = [
     toolbin.find("vgmstream-cli"),
@@ -156,7 +155,8 @@ def load_index():
     """Returns (groups, sounds).
 
     groups is a list of dicts, one per group, each with its records in .big
-    order; sounds maps (group, *params) -> [record, ...]."""
+    order; sounds maps (group, *params) -> [record, ...], more than one record
+    where retail picks between alternates."""
     idx = open(IDX, "rb").read()
     big_size = os.path.getsize(BIG)
     ngroups = struct.unpack_from("<I", idx, 4)[0]
@@ -206,6 +206,7 @@ def find_vgmstream():
 
 
 def run(cmd, **kw):
+    """subprocess.run() that prints the output and exits if the tool fails."""
     env = kw.pop("env", None) or os.environ.copy()
     p = subprocess.run(cmd, capture_output=True, text=True, env=env, **kw)
     if p.returncode != 0:
@@ -216,6 +217,7 @@ def run(cmd, **kw):
 
 
 def carve(src, start, length, dst):
+    """Copy `length` bytes at `start` of file `src` to file `dst`."""
     with open(src, "rb") as f, open(dst, "wb") as out:
         f.seek(start)
         left = length
@@ -228,6 +230,7 @@ def carve(src, start, length, dst):
 
 
 def cmd_list(args):
+    """--list: print the clump index, with one group's records for --group."""
     groups, sounds = load_index()
     total = sum(g["count"] for g in groups)
     print("UG2_Speech.idx: %d groups, %d sounds" % (len(groups), total))
@@ -266,6 +269,8 @@ def build_one(rec, out, vgm, env, rate, block, force):
 
 
 def cmd_build(args):
+    """Build the whole set (or --groups) into --out, in parallel, and copy the
+    .idx beside it."""
     if not args.out:
         sys.exit("--out is required")
     os.makedirs(args.out, exist_ok=True)

@@ -1,22 +1,20 @@
-// The collision sounds: retail's EAXCollision (Speed.elf 0x800800B8 on), its
-// stSoundCollision objects (stWorldCollision, stCarOnCarCollision) and the
-// stitch player they play impacts through (cSTICH_PlayBack, cStichWrapper,
-// cSampleWarpper), fed by the physics' Collision objects (Collision::
-// AddImpulse 0x801AB990, Update 0x801AC5EC). TASKS.md #298.
+// The collision sounds: impacts and scrapes for cars, walls and props, fed by
+// the physics' impulses. Ported from retail's EAXCollision, its stSoundCollision
+// objects and the stitch player their impacts go through.
 //
-// An impulse between two bodies opens a Collision, which lives 0.3 s past
-// its last impulse. Within 100 m of the player, its first impulse sizes an
-// impact (the summed impulse through a Slope, by the surface it reads off
-// the hit) and queues it; at most eight play at once, the player's and the
-// nearest first. An impact is a stitch: two to five AEMS samples from
-// MB_Stich_Collision (AEMS_StichCollision), picked by the surface and the
-// impact's strength from GLOBAL/InGameCommon.bun's sound stitches. A world
-// collision sliding along also plays FX_Scrape (FX_Misc_MB), at the slip's
-// level, faded out over 0.1 s when the collision ends.
+// An impulse between two bodies opens a collision, which lives 0.3 s past its
+// last impulse. Within 100 m of the player its first impulse sizes an impact and
+// queues it; at most eight play at once, the player's and the nearest first. An
+// impact is a "stitch": a few AEMS samples from MB_Stich_Collision, picked by the
+// surface and the impact's strength from GLOBAL/InGameCommon.bun's table. (Retail
+// spells it "stich"; its names are kept.) A collision sliding along also plays
+// FX_Scrape at the slip's level, faded out when the collision ends.
 //
-// Each playing collision holds one of the mix map's five Collision state
-// copies (CSTATEMGR_Collision), whose SFXObj_Collision gives the impact and
-// the scrape their volume and azimuth (mixmap.h).
+// Each playing collision holds one of the mix map's five Collision state copies,
+// whose SFXObj_Collision gives the impact and the scrape their volume and
+// azimuth (mixmap.h).
+//
+// Where retail does it (Speed.elf):
 //
 //   EAXCollision       ctor 0x800800B8, Update 0x800807E4,
 //                      CreatCollisionSample 0x800809C0,
@@ -48,31 +46,31 @@
 #include <stdbool.h>
 #include <stdint.h>
 
-// Loads the stitches from `bunPath` (GLOBAL/InGameCommon.bun) and the banks
-// from `audioDir` (audio/, its trailing slash): IG_GLOBAL's
-// MB_Stich_Collision, MB_Stitch_Whoosh and FX_Misc_MB, on the mix map's bus
-// when it is up (carsfxSetup loads it first), else the effects bus. `player`
-// is the human player's car. Hooks carsim's impulses. A missing piece leaves
-// the collisions silent, nothing else.
+// Loads the stitches from `bunPath` (GLOBAL/InGameCommon.bun) and the banks from
+// `audioDir` (audio/, with its trailing slash), and hooks carsim's impulses.
+// Call it once the mix map is up (carsfxSetup loads it), or the sounds go on the
+// plain effects bus. `player` is the human player's car; `rng` the random state
+// to share, NULL for its own. A missing piece leaves the collisions silent,
+// nothing else.
 void colsfxSetup(const char* audioDir, const char* bunPath, const CarSim* player,
 	uint32_t* rng);
-// Ages the collisions and runs each Collision copy's SFXObj_Collision
-// UpdateParams, before mixmapUpdate. `paused`: the pause menu is up.
+// Before mixmapUpdate each frame: ages the collisions and feeds the mix map.
+// `paused`: the pause menu is up.
 void colsfxPreMix(bool paused, float dt);
-// ProcessUpdate, then EAXCollision::Update, after mixmapUpdate.
+// After mixmapUpdate: takes the mix map's levels and runs the sounds.
 void colsfxUpdate(float dt);
-// EAXSound::PlayCameraSnapShot (0x8007D0E8): the photo shoot's camera sound,
-// SFX_Common's FX_Camera (FX_Misc_MB), made at the next colsfxPreMix.
+// The photo shoot's camera click, made at the next colsfxPreMix
+// (EAXSound::PlayCameraSnapShot 0x8007D0E8).
 void colsfxCameraSnapShot(void);
 // Ends every collision sound and unloads (leaving the world). Every stitch
 // below stops with it; its handle is then dead, and freeing it does nothing.
 void colsfxShutdown(void);
 
-// The stitch player for the other sounds that new their own cStichWrapper
-// (road noise's transitions): GetStich(type, idx) played with SND_Params `p`
-// (+4 volume, +8 pitch, +0xC azimuth), NULL when there is no such stitch, no
-// setup, or the pool (12) is full. Playing is the wrapper's +0x1C, which
-// Update clears once every sample is done.
+// The stitch player, for other sounds that use stitches (road noise's
+// transitions and the like). Plays stitch `idx` of `type` with SND_Params `p`
+// ([1] volume, [2] pitch, [3] azimuth); NULL when there is no such stitch, no
+// setup, or the pool is full. Update it every frame; Playing turns false once
+// every sample is done.
 typedef struct ColsfxStitch ColsfxStitch;
 ColsfxStitch* colsfxStitchPlay(int type, int idx, const int32_t p[5]);
 bool colsfxStitchPlaying(const ColsfxStitch* x);

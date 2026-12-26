@@ -1,4 +1,4 @@
-// modfs.h -- data mods laid over the game data (TASKS.md #320).
+// modfs.h -- data mods laid over the game data.
 //
 // A mod is a folder under GameDir/mods/, laid out like GameDir itself:
 // GameDir/mods/<name>/CARS/350Z/... replaces GameDir/CARS/350Z/... . The stock
@@ -34,11 +34,11 @@
 // the first asset is read.
 void modfs_init(const char* gameDir, const char* modsCfg, void (*log)(const char*));
 
-// The mod files read since the last call, one log line each ("mods: CARS/...
-// read from <mod>"). Main thread only; cheap when there are none.
+// Logs the mod files read since the last call, one line each ("mods: CARS/... read
+// from <mod>"). Main thread only; cheap when there are none.
 void modfs_report(void (*log)(const char*));
 
-// How many files the active mods hold (0 with none).
+// How many files the active mods hold, shadowed ones included (0 with none).
 int modfs_file_count(void);
 
 #endif

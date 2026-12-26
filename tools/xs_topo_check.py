@@ -1,4 +1,4 @@
-"""TASKS.md #184: is retail's collision (WORLD.NFST) solid where the XS_ signs stand?
+"""Is retail's collision (WORLD.NFST) solid where the XS_ signs stand?
 
 For every placed XS_ instance in L4RA, the topology walls the runtime's
 gather would find inside the instance's own footprint, in the car's body band
@@ -23,8 +23,8 @@ topo = tpr.Topo(os.path.join(os.environ["APPDATA"], "Azahar", "sdmc", "nfsu2data
                              "L4RA", "WORLD.NFST"))
 topo.set_groups(4000, None)
 
-seen = set()
-stats = collections.defaultdict(lambda: [0, 0])
+seen = set()    # the same instance can be listed by several sections
+stats = collections.defaultdict(lambda: [0, 0])     # kind -> [instances, with a wall]
 examples = collections.defaultdict(list)
 for sec in secs:
     data = tp.read_section(stream, sec)
@@ -41,6 +41,7 @@ for sec in secs:
             seen.add(key)
             cx, cy = (b[0] + b[3]) * 0.5, (b[1] + b[4]) * 0.5
             r = max(b[3] - b[0], b[4] - b[1]) * 0.5
+            # Skip footprints too big to be a sign or post, and degenerate ones.
             if r > 6.0 or r < 0.05:
                 continue
             hits, ground = tpr.probe(topo, cx, cy, b[2], r, verbose=False)

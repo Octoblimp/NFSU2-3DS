@@ -1,5 +1,5 @@
 // Retail's scenery groups: which race barriers, start/finish lines and
-// free-roam shop beams are on screen (TASKS.md #237).
+// free-roam shop beams are on screen.
 //
 // Not every scenery instance is drawn all the time. ScenerySectionHeader::
 // DrawAScenery (Speed.elf 0x80208fa4) skips one whose flags meet the view's
@@ -18,10 +18,9 @@
 // turns them on and off: a set is drawn when it is not hidden or one of its
 // groups is on, and its direction is not the one the race hides.
 //
-// A world packed before #237 has no tagged batches and no WORLD.NFSG, and is
-// drawn exactly as it was. Tagged sections with no WORLD.NFSG draw none of
-// the tagged batches: a race barrier across a free-roam street is the worse
-// of the two ways to be wrong.
+// A world packed without tags has no WORLD.NFSG either and draws everything.
+// Tagged sections with no WORLD.NFSG draw none of the tagged batches: a race
+// barrier across a free-roam street is the worse of the two ways to be wrong.
 #ifndef SCENERY_H
 #define SCENERY_H
 
@@ -41,10 +40,10 @@ void scenery_set_log(void (*sink)(const char* msg));
 Scenery* scenery_open(const char* dirPath);
 void     scenery_close(Scenery* s);
 
-// The groups InitTopologyAndSceneryGroups turns on for `trackId`, and the
-// sets that leaves drawn, written into `on` (SCENERY_SET_BYTES, bit n = set
-// n). `careerStage` is -1 outside career free roam, as for
-// topo_set_groups(); `hasCareerCar` picks FREE_ROAM_STAGE0A or _STAGE0 on
+// Works out which sets are drawn and writes them into `on` (SCENERY_SET_BYTES,
+// bit n = set n), from the groups InitTopologyAndSceneryGroups turns on for
+// `trackId`. `careerStage` is -1 outside career free roam, as for
+// topo_set_groups(); `hasCareerCar` picks FREE_ROAM_STAGE0 over _STAGE0A on
 // stage 0; `reverse` is the race running backwards. With no `s`, every set
 // is off. Returns how many sets are on.
 int scenery_set_groups(const Scenery* s, int trackId, int careerStage,

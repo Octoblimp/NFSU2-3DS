@@ -43,6 +43,8 @@ VERTEX_STRIDE_SCENERY = 24
 
 
 def find_leaves(data, base, end, wanted_types, depth=0):
+    """Every chunk of `wanted_types` between base and end, containers searched too,
+    as (chunk offset, type, size, payload offset)."""
     off = base
     out = []
     while off + 8 <= end:
@@ -78,18 +80,13 @@ def leaf_start(data, payload_start, leaf_size, stride):
     """Like skip_alignment_padding(), but for a leaf of fixed-size records.
 
     The filler is a run of 0x11 bytes, and a record whose own first byte is
-    0x11 is indistinguishable from one more filler byte -- so the run-length
-    scan happily eats it and shifts every field in the leaf by one. That is not
-    hypothetical: L4RA's terrain parts are full of subset records that start
-    0x11 (the low byte of a float), and the shift turned their texture slot
-    into 0xff000000 and their index count into a billion, which is what made
-    ~11% of the converted world draw untextured.
+    0x11 looks just like one more filler byte, so the plain scan can run into
+    the first record and shift every field after it. L4RA's terrain subset
+    records do start that way.
 
-    The records are fixed-stride and the leaf holds a whole number of them, so
-    the true filler length is congruent to the leaf size modulo the stride.
-    Take the longest run the scan allows that still satisfies that -- which is
-    the run itself whenever the scan did not overshoot, so this only ever
-    corrects a leaf it was getting wrong.
+    The leaf holds a whole number of records, so the true filler length is
+    congruent to the leaf size modulo the stride. Take the longest run that
+    satisfies that; it is the scanned run itself when the scan was right.
     """
     i = skip_alignment_padding(data, payload_start, leaf_size) - payload_start
     if stride > 1:
@@ -130,6 +127,7 @@ def find_mesh_objects(data):
 
 
 def _decode_verts_car(data, vstart, nverts):
+    """The 36-byte car vertices as dicts of pos, normal, color and uv."""
     verts = []
     for i in range(nverts):
         rec = data[vstart + i * VERTEX_STRIDE_CAR: vstart + (i + 1) * VERTEX_STRIDE_CAR]
@@ -141,6 +139,7 @@ def _decode_verts_car(data, vstart, nverts):
 
 
 def _decode_verts_scenery(data, vstart, nverts):
+    """The 24-byte scenery vertices, given a straight-up normal they don't store."""
     verts = []
     for i in range(nverts):
         rec = data[vstart + i * VERTEX_STRIDE_SCENERY: vstart + (i + 1) * VERTEX_STRIDE_SCENERY]
@@ -167,6 +166,7 @@ def _car_verts_sane(verts):
 
 
 def extract_mesh(data, vb_off, vb_size, ib_off, ib_size):
+    """One mesh as {"vertices", "indices"}, or None if neither vertex layout fits."""
     vstart = skip_alignment_padding(data, vb_off, vb_size)
     vbytes = vb_size - (vstart - vb_off)
 

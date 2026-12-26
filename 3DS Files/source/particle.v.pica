@@ -1,4 +1,4 @@
-; Vertex shader for the Acid particles (afx.c, TASKS.md #174).
+; Vertex shader for the Acid particle effects: smoke, sparks and so on (afx.c).
 ;
 ; The particles are expanded into world-space quads on the CPU, the way
 ; retail's RenderEffects (SPEED2.EXE 0x48bdf0) hands finished corners to its
@@ -44,6 +44,6 @@
 	end
 .end
 
-; #352: one of the shared worldsh blob's programs (shaders.h); its
-; main has the file's name so the blob can hold them all.
+; One of the programs in the shared worldsh blob (shaders.h); main has the
+; file's name so the blob can hold them all.
 .entry main_particle

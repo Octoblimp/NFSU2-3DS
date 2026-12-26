@@ -1,26 +1,25 @@
+// The GPS (route search, path follow, arrow target) and the road network that traffic
+// and the other cars drive on. gps.h explains the four retail objects this ports. The
+// constants are Speed.elf floats; their addresses are given where each is used.
 #include "gps.h"
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-// See gps.h for what the four retail objects are. Every constant below is the
-// Speed.elf float it is read from; the addresses are given where each is used.
 
 // ---------------------------------------------------------------------------
 // The routes: TRACKS/ROUTESL4RA/RoutesFreeRoam.bin
 // ---------------------------------------------------------------------------
 //
-// The same chunk list trackroute.c reads for a race (LoaderTrackRoutes,
-// 0x801FF230): 0x34121 is the routes back to back, each 0x8C of header then
-// its points at 0x38 each; 0x34122 is the signposts, a 4-byte header and then
-// 0x20 each. Retail keeps two route tables: DAT_803EFDE4[route number] for
-// every by-number lookup (a point's route, a signpost's target) and
-// DAT_803F2CCC[i], the routes in file order, which BuildInitialOpenList walks.
-//
-// 0x34123 is the TrafficIntersections, 0x114 each; LoaderTrackRoutes keeps
-// the chunk as it is (r13-0x62B0, the count at r13-0x62AC) and a point names
-// its own in bits 19-24 of its bits, 0x3F for none.
+// The same chunk list trackroute.c reads for a race (retail LoaderTrackRoutes,
+// 0x801FF230):
+//   0x34121  the routes back to back, each a 0x8C header then its 0x38-byte points
+//   0x34122  the signposts: a 4-byte header, then 0x20 each
+//   0x34123  the traffic intersections, 0x114 each. A point names its own in bits
+//            19-24 of its bits, 0x3F for none
+// Routes are looked up two ways: by route number (byNum: a point's route, a signpost's
+// target) and by position in the file, which is the order the search walks them in.
 #define GPS_CHUNK_ROUTES    0x00034121u
 #define GPS_CHUNK_SIGNPOSTS 0x00034122u
 #define GPS_CHUNK_INTERS    0x00034123u
@@ -32,8 +31,8 @@
 #define GPS_ROUTE_NUMS      0x800 // a point's route number is bits 0-10
 #define GPS_LINES           10    // driving lines per point and route
 
-// One TrackRoutePoint, kept in its file encoding and converted on read the way
-// the engine's accessors do.
+// One route point, kept in its file encoding; the pt*() accessors convert on read
+// (retail TrackRoutePoint).
 typedef struct {
 	float x, y;     // +0x00 / +0x04
 	float raceDist; // +0x08, metres round the race (0 in RoutesFreeRoam.bin)
@@ -50,43 +49,42 @@ typedef struct {
 	// (x 128) of the wider half-width. Lines 0-1 are the racing lines, 2-5
 	// the forward traffic lanes, 6-9 the backward ones (IsTrafficLane).
 	s8 line[GPS_LINES];
-	// +0x2C, one per driving line: its speed in m/s, which FuturePoint::
-	// GetDrivingLineSpeed hands InterpolateDrivingLineSpeed. 100 on the
-	// racing lines (no limit), 6..20 on the traffic lanes.
+	// +0x2C, one per driving line: its speed in m/s. 100 on the racing lines
+	// (no limit), 6..20 on the traffic lanes.
 	u8 speed[GPS_LINES];
 } GpsPoint;
 
+// One route: a run of points along a road (retail TrackRoute).
 typedef struct {
 	int first;              // the route's first point in gn->pts
 	int count;              // +0x34
 	float bbMin[2], bbMax[2]; // +0x60 / +0x68
-	u32 bits;               // +0x70, TrackRoute::GetBits
+	u32 bits;               // +0x70, see gps_route_bits()
 	s8 line[GPS_LINES];     // +0x82 + line: non-zero where the route has it
 } GpsRoute;
 
-// One Signpost. `to` and `toOld` are GetNewRoutePoint resolved at load: the
-// point a taken signpost lands on, through the new fields or, for type 3, the
-// old ones (GetNewRoute/GetNewRoutePoint pick by type).
+// One signpost: a junction, where a walk may or must leave its route for a point on
+// another. `to` and `from` are resolved to point indices at load.
 typedef struct {
-	u32 bits;  // +0x0C: 0-3 type, 18 side, 23 flips direction, 26 corner
-	int to;    // -1 when the file's indices do not resolve
-	int from;  // GetOldRoutePoint (+0x06 on route +0x0A), -1 likewise
-	s16 oldRn; // GetOldRouteNumber, +0x0A
-	s16 newRn; // GetNewRouteNumber: +0x08, or +0x0A for a dead end
+	u32 bits;  // +0x0C: 0-3 type (4-7 for traffic, 8-11 the original), 18 side,
+	           // 23 flips direction, 26 corner
+	int to;    // the point it lands on, -1 when the file's indices do not resolve
+	int from;  // the point it stands at (+0x06 on route +0x0A), -1 likewise
+	s16 oldRn; // the route number it leaves, +0x0A
+	s16 newRn; // the one it leads to: +0x08, or +0x0A for a dead end
 } GpsSign;
 
-// One TrafficIntersection's fixed part: the two routes that cross there
-// (+0x04, by number in the file, by index here) and the point on each where
-// they do (+0x0A). The rest of the record (+0x08 the soonest car each way,
-// +0x10 the baton, +0x14 the cars) is the traffic's own state (traffic.c).
+// The fixed part of a TrafficIntersection: the two routes that cross (+0x04, by number
+// in the file, by index here) and the point on each where they do (+0x0A). The rest of
+// the record is run-time state, which traffic.c keeps.
 typedef struct {
 	int type;      // +0x00: 1 give way, 2 the second route stops, 3 all stop
 	int route[2];  // -1 where the number names no route
 	int point[2];  // the point on each, -1 where it does not resolve
-	bool relevant; // IsRelevant (0x8002C1C8): both routes, each with bit 6
+	bool relevant; // both routes exist and have bit 6 (retail IsRelevant, 0x8002C1C8)
 } GpsInter;
 
-// One road network: a Routes file as LoaderTrackRoutes keeps it.
+// One road network: everything loaded from one Routes file.
 typedef struct {
 	bool loaded;
 	GpsPoint* pts;
@@ -94,14 +92,13 @@ typedef struct {
 	int nPts;
 	GpsRoute* routes;
 	int nRoutes;
-	s16 byNum[GPS_ROUTE_NUMS];
+	s16 byNum[GPS_ROUTE_NUMS]; // route number -> index in `routes`, -1 for none
 	GpsSign* signs;
 	int nSigns;
 	GpsInter* inters;
 	int nInters;
-	// InitTrackRoutes' barrier pass (gps_set_barriers): the file's own bits,
-	// kept so a new set of barriers starts again from them as retail's
-	// RestoreSignposts does, and the key of the set last applied.
+	// For gps_set_barriers: the file's own bits, so each new set of barriers starts
+	// from them (retail RestoreSignposts), and a hash of the set last applied.
 	u32* bakPtBits;
 	u16* bakPtSign; // two per point
 	u32* bakSignBits;
@@ -109,11 +106,9 @@ typedef struct {
 	u32 barKey;
 } GpsNet;
 
-// The two networks the port keeps: RoutesFreeRoam.bin, and a race's own
-// Routes<track><F|B>.bin for its traffic (gps_race_load). Retail's
-// TrackRouteManager holds one or the other, whichever the mode loaded; the
-// port keeps the free-roam one through a race, for the world it returns to,
-// and `gn` says which one every accessor below reads (gps_net_select).
+// The two networks: free roam's, and the current race's for its traffic. Retail holds
+// one or the other; the port keeps free roam's loaded through a race, for the world it
+// returns to. `gn` is the one every accessor below reads (gps_net_select).
 static GpsNet g_net[2];
 static GpsNet* gn = &g_net[GPS_NET_FREEROAM];
 
@@ -129,17 +124,19 @@ static float ptZ(int p) { return gn->pts[p].z8 * (8192.0f / 65536.0f); }
 static float ptLen(int p) { return gn->pts[p].len * (256.0f / 65536.0f); }
 static float ptHalfL(int p) { return gn->pts[p].halfL * (256.0f / 65536.0f); }
 static float ptHalfR(int p) { return gn->pts[p].halfR * (256.0f / 65536.0f); }
-static bool ptPosted(int p) { return (gn->pts[p].bits >> 27) & 1; } // IsPosted, type 2
+static bool ptPosted(int p) { return (gn->pts[p].bits >> 27) & 1; } // drivable for the player
 
-// GetForwardDirection (0x8030230C).
+// The route's own direction at the point, a unit vector (retail GetForwardDirection,
+// 0x8030230C).
 static void ptFwd(int p, float d[2]) {
 	d[0] = gn->pts[p].fx * (1.0f / 32767.0f);
 	d[1] = gn->pts[p].fy * (1.0f / 32767.0f);
 }
 
+// The point's index within its route.
 static int ptIndex(int p) { return p - gn->routes[gn->ptRoute[p]].first; }
 
-// GetPreviousPoint (0x801F7D2C): NULL at a route's first point.
+// The neighbouring points on the same route, -1 past either end.
 static int ptPrev(int p) { return ptIndex(p) > 0 ? p - 1 : -1; }
 
 static int ptNext(int p) {
@@ -147,18 +144,18 @@ static int ptNext(int p) {
 	return p + 1 < r->first + r->count ? p + 1 : -1;
 }
 
-// GetRelativePoint: the next point the way the walk faces.
+// The next point the way the walk faces.
 static int ptRelative(int p, bool fwd) { return fwd ? ptNext(p) : ptPrev(p); }
 
-// The length behind a point: the previous point's, or its own at a route's
-// start -- the engine's own fallback wherever it measures backwards.
+// The length behind a point: the previous point's, or its own at a route's start, as
+// the engine does wherever it measures backwards.
 static float ptLenBack(int p) {
 	const int q = ptPrev(p);
 	return ptLen(q >= 0 ? q : p);
 }
 
-// GetBackwardDirection: the reverse of the previous point's direction, or of
-// the point's own at a route's start.
+// The way back along the route: the reverse of the previous point's direction, or of the
+// point's own at a route's start.
 static void ptBackDir(int p, float d[2]) {
 	const int q = ptPrev(p);
 	ptFwd(q >= 0 ? q : p, d);
@@ -175,10 +172,8 @@ static int ptNumSigns(int p) {
 
 static int ptSign(int p, int i) { return gn->pts[p].sign[i]; }
 
-// How far (px,py) is outside a point's road box, the test CloseEnoughToGoal
-// (0x8003F504), BuildInitialOpenList and GetClosestRoutePoint all make: < 0
-// inside. Sideways against the two half-widths, along against the length
-// ahead and the length behind.
+// How far (px,py) is outside a point's stretch of road, negative inside: sideways
+// against the two half-widths, and along against the length ahead and behind.
 static float ptOutLateral(int p, float px, float py) {
 	float d[2];
 	ptFwd(p, d);
@@ -195,9 +190,8 @@ static float ptOutAlong(int p, float px, float py) {
 
 // --- Signpost accessors ---------------------------------------------------
 //
-// ePostednessType 2 is the player's. Its predicates on the type nibble:
-// IsAlways for 2 and 8, Ignore for 7, IsDontTake for 5 and 10, and type 3 is a
-// dead end every walk stops at.
+// Types, as they apply to the player: 2 and 8 must be taken, 7 is ignored, 5 and 10 must
+// not be taken, 3 is a dead end every walk stops at, and the rest are a free choice.
 #define SIGN_DEAD_END 3
 
 static int spType(int s) { return (int)(gn->signs[s].bits & 15); }
@@ -209,7 +203,9 @@ static bool spAlways(int s) { const int t = spType(s); return t == 2 || t == 8; 
 static bool spIgnore(int s) { return spType(s) == 7; }
 static bool spDontTake(int s) { const int t = spType(s); return t == 5 || t == 10; }
 
-// --- trackroute_nearest's source (TASKS.md #279) ---------------------------
+// --- trackroute_nearest's source ------------------------------------------
+//
+// Callbacks that let trackroute.c search these routes for the nearest road point.
 
 static void srcRoute(const void* ctx, int r, int* first, int* count, float bbMin[2],
 		float bbMax[2], u32* bits) {
@@ -273,7 +269,8 @@ static void gpsLog(void (*log)(const char*), const char* msg) {
 		log(msg);
 }
 
-// LoaderTrackRoutes (0x801FF230) into the network `gn` points at.
+// Reads a Routes file into the network `gn` points at (retail LoaderTrackRoutes,
+// 0x801FF230). Logs one line with the counts, or why it failed.
 static bool netLoad(const char* path, void (*log)(const char* msg)) {
 	char line[160];
 	const char* const tag = gn == &g_net[GPS_NET_RACE] ? "gps race" : "gps";
@@ -445,7 +442,7 @@ static bool netLoad(const char* path, void (*log)(const char* msg)) {
 			const int r = rn >= 0 && rn < GPS_ROUTE_NUMS ? gn->byNum[rn] : -1;
 			in->route[k] = r;
 			in->point[k] = r >= 0 && pt >= 0 && pt < gn->routes[r].count ? gn->routes[r].first + pt : -1;
-			// GetBool(6) of each route.
+			// Bit 6 of a route marks it relevant.
 			if (r < 0 || !((gn->routes[r].bits >> 6) & 1u) || in->point[k] < 0)
 				in->relevant = false;
 		}
@@ -499,33 +496,33 @@ void gps_race_unload(void) {
 }
 
 // ---------------------------------------------------------------------------
-// InitTrackRoutes' barrier pass (TASKS.md #358)
+// The barrier pass: closing roads for the career stage
 // ---------------------------------------------------------------------------
 //
-// InitTrackRoutes (0x801FFA18), run by TrackLoader::FinishedLoadingPart1
-// after InitTopologyAndSceneryGroups has closed the gates EnableBarriers
-// names, takes RoutesFreeRoam.bin's signposts back to their file types
-// (RestoreSignposts 0x801FEF44 -- the shipped bits 0-3/4-7 already equal
-// their originals at 8-11/12-15, so that is the file as loaded) and then,
-// in free roam (the TrackInfo race flags all clear):
-//   CheckForBarrierOverlap 0x801FE828  route bool 12: its box touches a gate
-//   EliminateBarrierViolations 0x801F5F18, until nothing changes
-//   ResetPostedness 0x801FDE1C + DeterminePostedness 0x801FE304
-//   MakeUnpostedRoutesIrrelevant 0x801FE6EC, FindIrrelevantSignposts 0x801F708C
-// Without it the GPS and the racers drove the roads stage 0's
-// BARRIERS_CAREER0 closes: the GPS kept routing the player down the closed
-// road beside Rachel's car and re-routing (with UpdateGPS's sound) every few
-// metres as they drove round it. A host replay of this pass on the shipped
-// file with no gates reproduces its posted bits exactly.
+// Early career stages close parts of the city with barriers. This pass takes the closed
+// gates and works out which signposts and points can no longer be driven, so the GPS and
+// the racers do not route through them. It is the free-roam part of retail's
+// InitTrackRoutes (0x801FFA18):
+//   RestoreSignposts             0x801FEF44  back to the file's own signpost types
+//   CheckForBarrierOverlap       0x801FE828  route bit 12: its box touches a gate
+//   EliminateBarrierViolations   0x801F5F18  repeated until nothing changes
+//   ResetPostedness              0x801FDE1C  \ redo the "posted" bits, which say who
+//   DeterminePostedness          0x801FE304  / may drive each point and which way
+//   MakeUnpostedRoutesIrrelevant 0x801FE6EC
+//   FindIrrelevantSignposts      0x801F708C
+// "Type" `t` below is retail's ePostednessType: 0 racers, 1 traffic, 2 players.
 
-#define BAR_TYPES 3 // ePostednessType: 0 racers, 1 traffic, 2 players
+#define BAR_TYPES 3
 
 static float msSinceBar(u64 t0) { return (float)(svcGetSystemTick() - t0) / (SYSCLOCK_ARM11 / 1000.0f); }
 
+// A closed gate: the line across the road it blocks, world x/y.
 typedef struct { float a[2], b[2]; } BarGate;
 static BarGate* s_gates;
 static int s_nGates;
 
+// A signpost's type for one kind of driver: traffic has its own nibble, racers and
+// players share the other.
 static int barType(int s, int t) {
 	const u32 b = gn->signs[s].bits;
 	if (t == 1)
@@ -533,7 +530,7 @@ static int barType(int s, int t) {
 	return (int)(b & 15);
 }
 
-// ChangeSignType / SetSignType (0x801F4C90).
+// Sets it (retail SetSignType, 0x801F4C90).
 static void barSetType(int s, int t, int v) {
 	u32* b = &gn->signs[s].bits;
 	if (t == 1)
@@ -560,13 +557,12 @@ static void barSetRBool(int r, int b, bool v) {
 	gn->routes[r].bits = (gn->routes[r].bits & ~(1u << b)) | ((v ? 1u : 0u) << b);
 }
 
-// IsPosted / IsPostedDirectional / SetPosted per type: racers 11/18,
-// traffic 25/26, players 27/28.
+// The point bits that say a kind of driver may use it, {forwards, backwards}, by type.
 static const u8 kPostBit[BAR_TYPES][2] = { { 11, 18 }, { 25, 26 }, { 27, 28 } };
 static bool barPosted(int p, int t) { return (gn->pts[p].bits >> kPostBit[t][0]) & 1u; }
 static bool barPostedDir(int p, int t, bool fwd) { return (gn->pts[p].bits >> kPostBit[t][fwd ? 0 : 1]) & 1u; }
 
-// DoLinesIntersect (0x801FFCF8).
+// Whether segments a-b and c-d cross (retail DoLinesIntersect, 0x801FFCF8).
 static bool barLinesCross(const float a[2], const float b[2], const float c[2], const float d[2]) {
 	const float f1 = b[1] - a[1], f4 = d[0] - c[0], f6 = b[0] - a[0], f3 = d[1] - c[1];
 	const float f7 = f6 * f3 - f1 * f4;
@@ -580,9 +576,9 @@ static bool barLinesCross(const float a[2], const float b[2], const float c[2], 
 	return v >= 0.0f && v <= 1.0f;
 }
 
-// CrossesBarrier (0x801F598C): the first closed gate the step crosses, which
-// counts for traffic only when its +0x12 is 0 -- and EnableBarriers sets
-// +0x12 with +0x10 on every gate it closes, so traffic crosses them all.
+// Whether the step from p to q crosses a closed gate (retail CrossesBarrier, 0x801F598C).
+// Never for traffic: retail counts a gate for it only while the gate's +0x12 is 0, and
+// closing one always sets that.
 static bool barCrosses(int p, int q, int t) {
 	if (t == 1)
 		return false;
@@ -593,7 +589,9 @@ static bool barCrosses(int p, int q, int t) {
 	return false;
 }
 
-// GetNextPointOnSegment (0x801F7E28) with takeZero false.
+// The next point of a walk that takes only the signposts it must, flipping `*fwd` when
+// one does. -1 at the end, or at an unposted point unless `skipPosted`
+// (retail GetNextPointOnSegment, 0x801F7E28).
 static int barNextOnSeg(int p, bool* fwd, int t, bool skipPosted) {
 	if (!skipPosted && !barPosted(p, t))
 		return -1;
@@ -614,9 +612,9 @@ static int barNextOnSeg(int p, bool* fwd, int t, bool skipPosted) {
 	return skipPosted || barPosted(q, t) ? q : -1;
 }
 
-// WillCrossBarrier (0x801F5A6C): does driving on from p (the step from
-// `prev` first) reach a closed gate within 200 m (0x8033684C), before a
-// signpost onto another route?
+// Whether driving on from p (the step from `prev` first) reaches a closed gate within
+// 200 m, before a signpost offers a way onto another route
+// (retail WillCrossBarrier, 0x801F5A6C).
 static bool barWillCross(int p, int t, bool fwd, int sign, int prev) {
 	if (prev >= 0 && p >= 0 && barCrosses(prev, p, t))
 		return true;
@@ -644,7 +642,8 @@ static bool barWillCross(int p, int t, bool fwd, int sign, int prev) {
 	return false;
 }
 
-// GetTwin (0x801F4D14): the signpost at the landing point leading back.
+// The matching signpost at the landing point that leads back, or -1
+// (retail GetTwin, 0x801F4D14).
 static int barTwin(int s) {
 	const int o = gn->signs[s].from, n = gn->signs[s].to;
 	if (n == o)
@@ -662,8 +661,8 @@ static int barTwin(int s) {
 	return -1;
 }
 
-// MostFruitfulExit (0x801F4FA4). Its tie-break compares the race distance
-// 30 m down each exit, 0 throughout the free-roam file, so the first wins.
+// The exit to prefer at a point, or -1. Retail breaks ties on race distance, which is 0
+// throughout the free-roam file, so the first wins (retail MostFruitfulExit, 0x801F4FA4).
 static int barMostFruitful(int p, bool fwd, int t) {
 	const int ns = ptNumSigns(p);
 	for (int i = 0; i < ns && i < 2; i++) {
@@ -674,7 +673,9 @@ static int barMostFruitful(int p, bool fwd, int t) {
 	return -1;
 }
 
-// MakeUnreachable (0x801F5218): close the way into the road behind `sign`.
+// Closes the way into the road that `sign` leaves from: walks back along it, turning off
+// each signpost that leads in, until there is another way out to take instead. Recurses
+// up the roads feeding it (retail MakeUnreachable, 0x801F5218).
 static void barMakeUnreachable(int sign, int t, int depth) {
 	if (depth >= 0x65)
 		return;
@@ -727,6 +728,9 @@ static void barMakeUnreachable(int sign, int t, int depth) {
 	}
 }
 
+// One pass over every signpost: turns off those that lead into a closed gate, and makes
+// compulsory those that are the only way to avoid one. Returns how many it changed; the
+// caller repeats until that is 0 (retail EliminateBarrierViolations, 0x801F5F18).
 static int barEliminate(void) {
 	int changed = 0;
 	for (int s = 0; s < gn->nSigns; s++) {
@@ -734,8 +738,9 @@ static int barEliminate(void) {
 			if (barIgnore(s, t))
 				continue;
 			const int o = gn->signs[s].from, n = gn->signs[s].to;
-			const bool u7 = !spBit(s, 18);
-			const bool b11 = u7 != spBit(s, 23);
+			const bool u7 = !spBit(s, 18);           // the way traffic faces at it
+			const bool b11 = u7 != spBit(s, 23);     // and after taking it
+			// b1: turn it off. b2: must take. b3: also close the road behind it.
 			const int ty = barType(s, t);
 			bool b1 = false, b2 = false, b3 = false;
 			if (ty == 2) {
@@ -763,8 +768,9 @@ static int barEliminate(void) {
 	return changed;
 }
 
-// MarkPostedness (0x801FDF40), literally: the loop's flags carry over from
-// one point to the next as retail's do.
+// Marks the stretch of road from p, facing `dir`, as drivable by type `t`, up to where a
+// signpost ends it. The flags deliberately carry over from one point to the next, as
+// retail's do (retail MarkPostedness, 0x801FDF40).
 static void barMark(int p, bool dir, int t) {
 	const bool b10 = ((gn->routes[gn->ptRoute[p]].bits >> 1) & 1u) ? !dir : dir;
 	bool b1 = false, b2 = false;
@@ -808,6 +814,8 @@ static void barMark(int p, bool dir, int t) {
 	}
 }
 
+// Re-marks every drivable stretch, starting from where each usable signpost lands
+// (retail DeterminePostedness, 0x801FE304).
 static void barDetermine(void) {
 	for (int t = 0; t < BAR_TYPES; t++) {
 		for (int s = 0; s < gn->nSigns; s++) {
@@ -827,7 +835,8 @@ static void barDetermine(void) {
 	}
 }
 
-// The 0x3414D gates of a Paths file that hold one of `ids`, into s_gates.
+// Reads into s_gates the gates of a Paths file (chunk 0x3414D, 0x24 each, up to four
+// name hashes at +0x14) that carry one of `ids`. Returns the count, -1 on failure.
 static int barReadGates(const char* pathsFile, const u32* ids, int nIds) {
 	free(s_gates);
 	s_gates = NULL;
@@ -915,6 +924,7 @@ static int barReadGates(const char* pathsFile, const u32* ids, int nIds) {
 	return s_nGates;
 }
 
+// Saves the file's own bits the first time barriers are applied.
 static bool barBackup(void) {
 	if (gn->bakPtBits)
 		return true;
@@ -962,6 +972,7 @@ int gps_set_barriers(const char* pathsFile, const u32* ids, int nIds, void (*log
 	gn = &g_net[GPS_NET_FREEROAM];
 	char line[192];
 	int closedSigns = -1;
+	// FNV-1a over the ids, to spot a repeat of the set already applied.
 	u32 key = 0x811C9DC5u;
 	for (int i = 0; i < nIds; i++)
 		key = (key ^ ids[i]) * 0x01000193u;
@@ -974,7 +985,7 @@ int gps_set_barriers(const char* pathsFile, const u32* ids, int nIds, void (*log
 	const int nGates = barReadGates(pathsFile, ids, nIds);
 	int passes = 0, changes = 0, unposted = 0, dropped = 0;
 	if (nGates > 0) {
-		// CheckForBarrierOverlap.
+		// Flag the routes whose box touches a gate (CheckForBarrierOverlap).
 		for (int r = 0; r < gn->nRoutes; r++)
 			barSetRBool(r, 12, false);
 		for (int i = 0; i < s_nGates; i++) {
@@ -995,7 +1006,7 @@ int gps_set_barriers(const char* pathsFile, const u32* ids, int nIds, void (*log
 			changes += c;
 			passes++;
 		} while (c != 0 && passes < 64);
-		// ResetPostedness, DeterminePostedness.
+		// Clear the posted bits and work them out again.
 		u32 m = 0;
 		for (int t = 0; t < BAR_TYPES; t++)
 			m |= (1u << kPostBit[t][0]) | (1u << kPostBit[t][1]);
@@ -1004,7 +1015,7 @@ int gps_set_barriers(const char* pathsFile, const u32* ids, int nIds, void (*log
 		for (int r = 0; r < gn->nRoutes; r++)
 			barSetRBool(r, 8, false);
 		barDetermine();
-		// MakeUnpostedRoutesIrrelevant.
+		// Routes nobody can drive now stop counting (MakeUnpostedRoutesIrrelevant).
 		for (int r = 0; r < gn->nRoutes; r++) {
 			if (!barRBool(r, 8)) {
 				barSetRBool(r, 9, false);
@@ -1013,8 +1024,8 @@ int gps_set_barriers(const char* pathsFile, const u32* ids, int nIds, void (*log
 				unposted++;
 			}
 		}
-		// FindIrrelevantSignposts: a signpost to or from an irrelevant route
-		// sorts past the end of the list, gone; here it leaves its point's.
+		// Drop signposts to or from such a route from their points. Retail sorts them
+		// past the end of its list instead (FindIrrelevantSignposts).
 		for (int p = 0; p < gn->nPts; p++) {
 			u16 keepS[2] = { 0xFFFF, 0xFFFF };
 			int k = 0;
@@ -1033,7 +1044,7 @@ int gps_set_barriers(const char* pathsFile, const u32* ids, int nIds, void (*log
 			gn->pts[p].sign[1] = keepS[1];
 		}
 	}
-	// IsRelevant on the intersections again.
+	// The intersections' relevance depends on the route bits just changed.
 	for (int i = 0; i < gn->nInters; i++) {
 		GpsInter* in = &gn->inters[i];
 		in->relevant = true;
@@ -1041,6 +1052,7 @@ int gps_set_barriers(const char* pathsFile, const u32* ids, int nIds, void (*log
 			if (in->route[k] < 0 || !barRBool(in->route[k], 6) || in->point[k] < 0)
 				in->relevant = false;
 	}
+	// For the log: how many points the player can no longer drive.
 	int lostF = 0, lostB = 0;
 	for (int p = 0; p < gn->nPts; p++) {
 		lostF += ((gn->bakPtBits[p] >> 27) & 1u) && !((gn->pts[p].bits >> 27) & 1u);
@@ -1064,19 +1076,18 @@ int gps_net_select(int net) {
 }
 
 // ---------------------------------------------------------------------------
-// PathfindingNode
+// PathfindingNode: one state of the route search
 // ---------------------------------------------------------------------------
 //
-// A search state: a point and a facing, the cost so far (g, metres driven) and
-// the estimate to go (h, straight-line metres), and the signpost decisions that
-// led here. The fields are retail's in retail's order; offsets are given so
-// the decompile can be followed.
+// A point and a facing, the cost so far (g, metres driven), the estimate to go (h,
+// straight-line metres), and the signpost decisions that led here. Field order and
+// offsets are retail's, so the decompile can be followed.
 #define GPS_MAX_SUCC 3   // two signposts and straight on
 #define GPS_MAX_DEC  64  // +0x38, u16 each; RecordSignpostDecision stops at 0x3F
 
 typedef struct {
-	int start;            // +0x00
-	int cur;              // +0x04, -1 for NULL
+	int start;            // +0x00, the point the path starts at
+	int cur;              // +0x04, the point it has reached, -1 for a dead end
 	float g, h;           // +0x08 / +0x0C
 	float goal[3];        // +0x10
 	struct {
@@ -1087,12 +1098,12 @@ typedef struct {
 	u16 dec[GPS_MAX_DEC]; // +0x38: bits 0-12 the signpost, bit 13 taken
 	s8 nSucc;             // +0xB8
 	s8 nDec;              // +0xB9
-	u8 reached;           // +0xBA
-	u8 startFwd;          // +0xBB
-	u8 fwd;               // +0xBC
+	u8 reached;           // +0xBA, the goal is at `cur`
+	u8 startFwd;          // +0xBB, facing at the start, 1 with the route
+	u8 fwd;               // +0xBC, facing at `cur`
 } GpsNode;
 
-// EstimateCostToGoal (0x8003FFDC).
+// Sets h, the distance still to go (retail EstimateCostToGoal, 0x8003FFDC).
 static void nodeEstimate(GpsNode* n) {
 	if (n->cur < 0)
 		n->h = 99999.0f; // 0x80318B64
@@ -1102,9 +1113,8 @@ static void nodeEstimate(GpsNode* n) {
 		n->h = hypotf(ptX(n->cur) - n->goal[0], ptY(n->cur) - n->goal[1]);
 }
 
-// AddSuccessor (0x8003FEAC). Retail has no bound; a point carries at most two
-// signposts and IsAlways returns early, so three is the most it ever adds and
-// the bound here is only a guard.
+// Adds a way on from the node (retail AddSuccessor, 0x8003FEAC). The bound is only a
+// guard: two signposts and straight on is the most there can be.
 static void nodeAddSucc(GpsNode* n, int pt, bool fwd, int sign) {
 	if (n->nSucc >= GPS_MAX_SUCC)
 		return;
@@ -1114,7 +1124,9 @@ static void nodeAddSucc(GpsNode* n, int pt, bool fwd, int sign) {
 	n->nSucc++;
 }
 
-// FigureOutSuccessors (0x8003FCAC).
+// Lists the ways on from the node's point: the signposts that may be taken, then
+// straight on. One that must be taken is the only way (retail FigureOutSuccessors,
+// 0x8003FCAC).
 static void nodeFigureOutSuccessors(GpsNode* n) {
 	n->nSucc = 0;
 	if (n->cur < 0 || n->reached)
@@ -1139,7 +1151,7 @@ static void nodeFigureOutSuccessors(GpsNode* n) {
 		nodeAddSucc(n, next, n->fwd, -1);
 }
 
-// Init (0x8003F3F4).
+// Starts a path at `pt` (retail Init, 0x8003F3F4).
 static void nodeInit(GpsNode* n, int pt, bool fwd, const float goal[3]) {
 	memset(n, 0, sizeof(*n));
 	n->start = pt;
@@ -1154,7 +1166,8 @@ static void nodeInit(GpsNode* n, int pt, bool fwd, const float goal[3]) {
 	nodeFigureOutSuccessors(n);
 }
 
-// RecordSignpostDecision (0x8003FF58).
+// Appends a "take" or "don't take" to the path's decisions (retail
+// RecordSignpostDecision, 0x8003FF58).
 static void nodeRecord(GpsNode* n, int sign, bool take) {
 	if (n->nDec < 0x3F) {
 		n->dec[(int)n->nDec] = (u16)((sign & 0x1FFF) | (take ? 0x2000 : 0));
@@ -1162,8 +1175,8 @@ static void nodeRecord(GpsNode* n, int sign, bool take) {
 	}
 }
 
-// CloseEnoughToGoal (0x8003F504): the goal inside this point's road box, and
-// within 4 m of its height (0x80318B3C).
+// Whether the goal is on this point's stretch of road and within 4 m of its height
+// (retail CloseEnoughToGoal, 0x8003F504).
 static bool nodeCloseEnough(const GpsNode* n, int p) {
 	if (ptOutLateral(p, n->goal[0], n->goal[1]) >= 0.0f)
 		return false;
@@ -1183,9 +1196,9 @@ static float jumpCost(int from, int to, bool fwd) {
 	return (ptX(to) - ptX(from)) * d[0] + (ptY(to) - ptY(from)) * d[1];
 }
 
-// Traverse (0x8003F738): drive on from the node's point until the goal is in
-// reach, a real choice comes up, the road ends or 10 km (0x80318B40) have gone
-// by -- signposts the player must take are taken on the way.
+// Drives the node on until the goal is reached, a real choice comes up, the road ends or
+// 10 km have gone by. Signposts the player must take are taken on the way (retail
+// Traverse, 0x8003F738).
 static void nodeTraverse(GpsNode* n) {
 	const float g0 = n->g;
 	while (n->cur >= 0) {
@@ -1237,8 +1250,8 @@ static void nodeTraverse(GpsNode* n) {
 	nodeFigureOutSuccessors(n);
 }
 
-// GetSuccessor (0x8003FAAC): the node moved on to successor i, with every
-// signpost before it recorded as not taken and its own (if any) as taken.
+// Makes the node that takes way `i` on, recording the signposts before it as passed and
+// its own, if any, as taken (retail GetSuccessor, 0x8003FAAC).
 static bool nodeGetSuccessor(const GpsNode* n, int i, GpsNode* out) {
 	if (i >= n->nSucc)
 		return false;
@@ -1253,11 +1266,10 @@ static bool nodeGetSuccessor(const GpsNode* n, int i, GpsNode* out) {
 	return true;
 }
 
-// GetClosestRoutePoint (0x80040094): walk the found path from its start the
-// way it was found -- signposts taken or passed by its decisions -- and stop at
-// the first point whose road box (5 m of slack, 0x80318B8C) holds the car.
-// NULL when the walk reaches the goal's point, or the end of the road, first.
-// `outDir` is the eTrackDirection the walk faces there (0 forwards).
+// Finds the car on the path: walks it from the start by its decisions, to the first
+// point whose stretch of road (with 5 m of slack) holds the car. -1 when the goal or the
+// end of the road comes first. `outDir` is the walk's direction there, 0 forwards
+// (retail GetClosestRoutePoint, 0x80040094).
 static int nodeClosestRoutePoint(const GpsNode* n, const float pos[2], int* outDir) {
 	int p = n->start;
 	bool fwd = n->startFwd;
@@ -1288,8 +1300,7 @@ static int nodeClosestRoutePoint(const GpsNode* n, const float pos[2], int* outD
 			if (spAlways(s)) {
 				taken = s;
 			} else if (decIdx < n->nDec) {
-				// Retail's DumpSignpostDecisions on a mismatch is a debug print;
-				// the walk just goes on.
+				// On a mismatch retail only prints a debug dump; the walk goes on.
 				if ((n->dec[decIdx] & 0x1FFF) == (u16)s) {
 					if (n->dec[decIdx] & 0x2000)
 						taken = s;
@@ -1309,34 +1320,35 @@ static int nodeClosestRoutePoint(const GpsNode* n, const float pos[2], int* outD
 }
 
 // ---------------------------------------------------------------------------
-// PathfindingManager
+// PathfindingManager: the A* search, spread over frames
 // ---------------------------------------------------------------------------
-#define PM_OPEN_MAX   0x9F  // ProcessAStar appends only below this
-#define PM_CLOSED_MAX 0x4FF // and closes only below this
+#define PM_OPEN_MAX   0x9F  // open list capacity
+#define PM_CLOSED_MAX 0x4FF // closed list capacity
 
-// PathfindingNodeLite: what the closed list keeps of a node.
+// What the closed list keeps of a node (retail PathfindingNodeLite).
 typedef struct {
 	int cur;
 	float g;
 	u8 fwd;
 } GpsLite;
 
+// The search's stage: PM_BUILD finds the starting points, PM_ASTAR searches.
 enum { PM_IDLE = 0, PM_BUILD = 1, PM_ASTAR = 2, PM_DONE = 3 };
 
 static struct {
 	int state;       // +0x00
 	int status;      // +0x04: 1 searching, 2 found, 3 no path, 4 nothing to start from
-	int lastStatus;  // +0x08
-	float pos[3];    // +0x0C
-	float dir[2];    // +0x1C
+	int lastStatus;  // +0x08, the finished search's status, kept while the next runs
+	float pos[3];    // +0x0C, the car when it asked
+	float dir[2];    // +0x1C, and its heading
 	float goal[3];   // +0x24
-	int routeIter;   // +0x34
-	bool requested;  // +0x1790, the car that asked: the player, or none
+	int routeIter;   // +0x34, PM_BUILD's place in the routes
+	bool requested;  // +0x1790, a car is waiting for the answer
 	GpsNode pool[PM_OPEN_MAX + 1]; // retail's slot pool; one spare for the
 	                               // successor being weighed
 	GpsNode* open[PM_OPEN_MAX];    // +0x38
 	int nOpen;                     // +0x16B8
-	int initialOpen;               // +0x16C0
+	int initialOpen;               // +0x16C0, starting nodes found; 0 is "lost"
 	GpsNode* freeList[PM_OPEN_MAX + 1];
 	int nFree;
 	GpsLite closed[PM_CLOSED_MAX]; // +0x2B8
@@ -1345,15 +1357,13 @@ static struct {
 	bool haveResult;               // +0x178C
 } pm;
 
-// RealController's GPS state (+0x3EC ..) and its GPS FuturePoints (+0x4B8),
-// and the Player's arrow cache (+0x114). Forward-declared for the manager,
-// which hands its result to the controller.
+// The manager hands its result to the follow code, further down.
 static void ctlSetState(int state, const GpsNode* node);
 
 static GpsNode* pmAlloc(void) { return pm.nFree > 0 ? pm.freeList[--pm.nFree] : NULL; }
 static void pmFree(GpsNode* n) { if (n) pm.freeList[pm.nFree++] = n; }
 
-// ClearLists (0x8003E5B0).
+// Empties both lists and returns every node to the pool (retail ClearLists, 0x8003E5B0).
 static void pmClearLists(void) {
 	pm.nFree = 0;
 	for (int i = PM_OPEN_MAX; i >= 0; i--)
@@ -1362,7 +1372,7 @@ static void pmClearLists(void) {
 	pm.nClosed = 0;
 }
 
-// Init (0x8003E45C). status and lastStatus survive it.
+// Back to idle. status and lastStatus survive it (retail Init, 0x8003E45C).
 static void pmInit(void) {
 	pm.haveResult = false;
 	pm.routeIter = -1;
@@ -1371,7 +1381,8 @@ static void pmInit(void) {
 	pm.nClosed = 0;
 }
 
-// SubmitRequest (0x8003E50C): taken only when idle.
+// Asks for a path from the car to `goal`. Refused unless idle (retail SubmitRequest,
+// 0x8003E50C).
 static bool pmSubmit(const GpsCar* car, const float goal[3]) {
 	if (pm.state != PM_IDLE)
 		return false;
@@ -1389,7 +1400,7 @@ static bool pmSubmit(const GpsCar* car, const float goal[3]) {
 	return true;
 }
 
-// CancelRequest (0x8003F350).
+// Drops the search and turns the follow off (retail CancelRequest, 0x8003F350).
 static void pmCancel(void) {
 	if (pm.requested) {
 		ctlSetState(0, NULL);
@@ -1401,8 +1412,8 @@ static void pmCancel(void) {
 	pm.lastStatus = 0;
 }
 
-// SortOpenList (0x8003EE44): retail's bubble sort, highest g+h first, so the
-// cheapest node is the one popped off the end.
+// Bubble sort, highest g+h first, so the cheapest node is popped off the end (retail
+// SortOpenList, 0x8003EE44).
 static void pmSort(void) {
 	for (int pass = 1; pass <= pm.nOpen; pass++) {
 		bool swapped = false;
@@ -1420,16 +1431,15 @@ static void pmSort(void) {
 	}
 }
 
-// The slice. Retail's bGetTickerDifference is milliseconds, and both loops
-// stop once the elapsed time plus 0.4 ms (0x80318AD8 / 0x80318B0C) would pass
-// 1 ms (0x80318ADC / 0x80318B10).
+// The frame's time slice: both loops stop once the time used plus 0.4 ms of headroom
+// would pass 1 ms, as in retail.
 static float msSince(u64 t0) { return (float)(svcGetSystemTick() - t0) / (SYSCLOCK_ARM11 / 1000.0f); }
 static bool overBudget(u64 t0) { return msSince(t0) + 0.4f > 1.0f; }
 
-// BuildInitialOpenList (0x8003E948): every route whose box holds the car is
-// walked, sampling about one point every 50 m (0x80318B08), for the first
-// posted point whose road box (5 m slack, 0x80318AF8) holds the car within 4 m
-// of height (0x80318AFC); that point starts two nodes, one facing each way.
+// Finds where the car is: walks every route whose box holds it, sampling about a point
+// per 50 m, for the first drivable point whose road (with 5 m of slack) holds the car
+// within 4 m of height. That point starts two nodes, one facing each way (retail
+// BuildInitialOpenList, 0x8003E948).
 static void pmBuild(u64 t0) {
 	for (;;) {
 		if (pm.routeIter >= gn->nRoutes) {
@@ -1452,7 +1462,7 @@ static void pmBuild(u64 t0) {
 				if (fabsf(facing) > 0.0f && ptPosted(p)) {
 					const float along = (pm.pos[0] - ptX(p)) * d[0] + (pm.pos[1] - ptY(p)) * d[1];
 					const float lat = (pm.pos[0] - ptX(p)) * d[1] - (pm.pos[1] - ptY(p)) * d[0];
-					// bBoundingBoxIsInside: [(0, -halfL), (len, halfR)] grown by 5.
+					// The point's road box, (0, -halfL)..(len, halfR), grown by 5 m.
 					if (along >= -5.0f && along <= ptLen(p) + 5.0f &&
 						lat >= -ptHalfL(p) - 5.0f && lat <= ptHalfR(p) + 5.0f &&
 						fabsf(ptZ(p) - pm.pos[2]) < 4.0f) {
@@ -1481,7 +1491,8 @@ static void pmBuild(u64 t0) {
 
 static bool nodeEqual(const GpsNode* a, const GpsNode* b) { return a->cur == b->cur && a->fwd == b->fwd; }
 
-// ProcessAStar (0x8003EEDC).
+// The A* loop: expands the cheapest open node until one reaches the goal, the list runs
+// dry or the time slice is used up (retail ProcessAStar, 0x8003EEDC).
 static void pmAStar(u64 t0) {
 	while (pm.nOpen > 0) {
 		if (pm.haveResult)
@@ -1496,6 +1507,8 @@ static void pmAStar(u64 t0) {
 					break;
 				nodeGetSuccessor(node, i, s);
 				nodeTraverse(s);
+				// Drop it if the same point and facing was already reached as cheaply;
+				// otherwise it replaces that entry.
 				bool discard = false;
 				int openIdx = -1, closedIdx = -1;
 				for (int k = 0; k < pm.nOpen && !discard; k++) {
@@ -1538,7 +1551,7 @@ static void pmAStar(u64 t0) {
 				c->fwd = node->fwd;
 			}
 		} else if (!pm.haveResult) {
-			// SubmitResult (0x8003E658): the first node to arrive wins.
+			// The first node to arrive wins (retail SubmitResult, 0x8003E658).
 			pm.result = *node;
 			pm.haveResult = true;
 		}
@@ -1548,8 +1561,8 @@ static void pmAStar(u64 t0) {
 	pm.state = PM_DONE;
 }
 
-// Service (0x8003E730): build, search, and hand the answer to the car, all
-// against one tick taken on entry.
+// The manager's frame: build, search, and hand the answer to the follow, all against one
+// tick taken on entry (retail Service, 0x8003E730).
 static void pmService(void) {
 	const u64 t0 = svcGetSystemTick();
 	if (pm.state == PM_BUILD)
@@ -1573,24 +1586,22 @@ static void pmService(void) {
 }
 
 // ---------------------------------------------------------------------------
-// FuturePoints, the GPS instance
+// FuturePoints: the route just ahead of the car
 // ---------------------------------------------------------------------------
 //
-// The player's GPS FuturePoints is the route ahead as up to 40 points, each a
-// route point and a distance D down the path from the first one. The fields
-// kept are the ones the GPS reads; the driving-line data a racer's
-// FuturePoints also carries (aggregate fixups, line speeds, splines) is never
-// read for the arrow, which asks for the centre line (line -1, L = 0).
+// Up to 40 points, each a route point and its distance D down the path from the first.
+// Only the fields the GPS reads are kept. The driving-line data of a racer's
+// FuturePoints is left out, as the arrow only asks for the road's centre line.
 #define FP_MAX 40
 
 typedef struct {
-	float D;        // +0x50
-	float offset;   // +0x54: nonzero only on an interpolated point
+	float D;        // +0x50, metres down the path
+	float offset;   // +0x54, metres past the route point; only on interpolated ones
 	s16 route;      // +0x58, the route number
 	s16 point;      // +0x5A, the point's index in it
 	int sign;       // +0x5C, the signpost crossed to reach it, -1 none
 	u8 dir;         // eTrackDirection, 0 forwards
-	u8 interp;      // +0x70
+	u8 interp;      // +0x70, added between two route points
 } GpsFP;
 
 static struct {
@@ -1599,6 +1610,7 @@ static struct {
 	int cached;     // +0xAC, the search start GetClosestPoint was last given
 } fps;
 
+// The future point's index in gn->pts, or -1.
 static int fpPoint(const GpsFP* f) {
 	if (f->route < 0 || f->point < 0 || f->route >= GPS_ROUTE_NUMS)
 		return -1;
@@ -1615,9 +1627,9 @@ static void fpDir(const GpsFP* f, int p, float d[2]) {
 		ptBackDir(p, d);
 }
 
-// GetPosition (0x80039F5C) with line -1: `L` metres to the right of the path
-// and `D - f.D` (plus the point's offset) along it, the height following the
-// road's cross and forward slopes.
+// World position `L` metres right of the path at distance `D` down it, measured straight
+// on from point `f`; the height follows the road's slopes (retail GetPosition, 0x80039F5C,
+// line -1).
 static void fpPosition(const GpsFP* f, float D, float L, float out[3]) {
 	const int p = fpPoint(f);
 	if (p < 0) {
@@ -1641,7 +1653,8 @@ static void fpPosition(const GpsFP* f, float D, float L, float out[3]) {
 	}
 }
 
-// GetD (0x8003A6FC) and GetL (0x8003A3E0, line -1).
+// The reverse: how far down the path (D) and right of it (L) a world position is, as
+// seen from point `f` (retail GetD 0x8003A6FC, GetL 0x8003A3E0).
 static float fpGetD(const GpsFP* f, const float pos[2]) {
 	const int p = fpPoint(f);
 	if (p < 0)
@@ -1660,12 +1673,10 @@ static float fpGetL(const GpsFP* f, const float pos[2]) {
 	return (pos[0] - ptX(p)) * d[1] - (pos[1] - ptY(p)) * d[0];
 }
 
-// GetUnadjustedAmountOutOfBounds (0x80039EE0): how far L lies outside the
-// point's lateral bounds, negative inside.
-// PORT: retail asks the point's virtual GetMinL/GetMaxL, which for a racer's
-// line are filled in by FillInFuturePointMinAndMaxL from the driving-line
-// data. The GPS keeps no line data, so the bounds are the road's own
-// half-widths turned to the direction of travel.
+// How far L lies off the road at the point, metres, negative inside (retail
+// GetUnadjustedAmountOutOfBounds, 0x80039EE0).
+// PORT: retail's bounds can come from a racer's driving line. The GPS keeps no line data,
+// so these are the road's own half-widths.
 static float fpOutOfBounds(const GpsFP* f, float L) {
 	const int p = fpPoint(f);
 	if (p < 0)
@@ -1680,9 +1691,9 @@ static void fpClear(void) {
 	fps.cached = -1;
 }
 
-// GetClosestPoint (0x80037C10), position form, no flags: the cheapest point
-// by 2D distance plus ten times the height difference, skipping ahead about a
-// point per 50 m (0x80318674) of distance.
+// Index of the future point nearest `pos`, or -1: 2D distance plus ten times the height
+// difference, skipping ahead about a point per 50 m of distance (retail GetClosestPoint,
+// 0x80037C10).
 static int fpClosest(const float pos[3], int start) {
 	int best = -1;
 	float bestCost = 0.0f;
@@ -1705,8 +1716,8 @@ static int fpClosest(const float pos[3], int start) {
 	return best;
 }
 
-// GetClosestPoint (0x8003828C), distance form with flag 1: the nearest point
-// at or past D.
+// Index of the nearest point at or past distance D, or -1 (retail GetClosestPoint's
+// distance form with flag 1, 0x8003828C).
 static int fpClosestD(float D, int start) {
 	int best = -1;
 	float bestDiff = 99999.0f;
@@ -1722,7 +1733,8 @@ static int fpClosestD(float D, int start) {
 	return best;
 }
 
-// GetDL (0x80037EC4).
+// Where `pos` is on the path: D down it and L right of it, with the index of the nearest
+// point, -1 for none (retail GetDL, 0x80037EC4).
 static int fpGetDL(const float pos[3], float* D, float* L) {
 	*D = *L = 0.0f;
 	if (fps.count < 1)
@@ -1735,7 +1747,8 @@ static int fpGetDL(const float pos[3], float* D, float* L) {
 	return i;
 }
 
-// GetWorldPosition (0x8003814C): the point D down the path, L to its right.
+// World point D down the path and L to its right, interpolated between the two points
+// around it (retail GetWorldPosition, 0x8003814C).
 static bool fpWorldPosition(float D, float L, int start, float out[3]) {
 	const int i = fpClosestD(D, start);
 	if (i == -1)
@@ -1754,6 +1767,7 @@ static bool fpWorldPosition(float D, float L, int start, float out[3]) {
 	return true;
 }
 
+// Appends a point. False when the array is full.
 static bool fpAdd(float D, float offset, int route, int point, int sign, int dir) {
 	if (fps.count >= FP_MAX)
 		return false;
@@ -1770,8 +1784,8 @@ static bool fpAdd(float D, float offset, int route, int point, int sign, int dir
 
 static int routeNumOf(int p) { return (int)(gn->pts[p].bits & 0x7FF); }
 
-// ShiftLeft (0x80037858): drop the first n points and measure D from the new
-// first one.
+// Drops the first n points and measures D from the new first one (retail ShiftLeft,
+// 0x80037858).
 static void fpShiftLeft(int n) {
 	if (n >= fps.count)
 		return;
@@ -1783,16 +1797,18 @@ static void fpShiftLeft(int n) {
 	fps.cached = fps.cached - n > 0 ? fps.cached - n : 0;
 }
 
-// RemoveInterpolatedPointsFromFront (0x800342C4) -- which, despite the name,
-// trims interpolated points off the far end.
+// Trims interpolated points off the far end, so the walk can go on from a real one
+// (retail RemoveInterpolatedPointsFromFront, 0x800342C4, despite the name).
 static void fpRemoveInterpolated(void) {
 	while (fps.count > 0 && fabsf(fps.fp[fps.count - 1].offset) > 0.001f)
 		fps.count--;
 }
 
-// GetSignpostDecisionFromPathfinding (0x80032D9C).
+// The path being followed: the search's last answer.
 static GpsNode ctlPath;
 
+// Whether the path takes signpost `s` (retail GetSignpostDecisionFromPathfinding,
+// 0x80032D9C).
 static bool decisionFromPathfinding(int s) {
 	const int t = spType(s);
 	if (t == 2)
@@ -1805,12 +1821,11 @@ static bool decisionFromPathfinding(int s) {
 	return false;
 }
 
-// AdvancePoint (0x800339C4) for the player's own FuturePoints (RealController
-// +0x68): a dead end stops the walk and a signpost the car must take is
-// taken, as for any car. PORT: the other signposts are the player's
-// DecideSignpost (RealController's DrivingChoice, from where the player has
-// been steering), which the port does not have; it keeps to the route while
-// the route goes on, and at its end takes the signpost that turns least.
+// fpAdvance for the player's own driving path (gps_pfp_build), which has no GPS route.
+// A dead end stops the walk and a compulsory signpost is taken.
+// PORT: at the other signposts retail guesses from the player's steering
+// (DecideSignpost). The port stays on the route while it goes on, and at its end takes
+// the signpost that turns least.
 static bool fpAdvancePlayer(int* p, bool* fwd, int* sign) {
 	const int ns = ptNumSigns(*p);
 	int best = -1;
@@ -1862,12 +1877,12 @@ static bool fpAdvancePlayer(int* p, bool* fwd, int* sign) {
 	return true;
 }
 
-// AdvancePoint (0x800339C4), the GPS case: step to the next point down the
-// path, across a signpost when the path takes it. `*fwd` is the walk's facing.
-// Set while gps_pfp_build walks the player's own FuturePoints, whose
-// signposts are the driver's choice and not the GPS path's.
+// Set while gps_pfp_build walks the player's own path instead of the GPS's.
 static bool s_fpPlayer;
 
+// Steps to the next point down the path, across a signpost when the path takes it.
+// `*fwd` is the walk's facing, `*sign` the signpost crossed or -1. False at the end of
+// the road (retail AdvancePoint, 0x800339C4).
 static bool fpAdvance(int* p, bool* fwd, int* sign) {
 	const int ns = ptNumSigns(*p);
 	if (s_fpPlayer)
@@ -1880,7 +1895,7 @@ static bool fpAdvance(int* p, bool* fwd, int* sign) {
 		}
 		if (!spApplies(s, *fwd))
 			continue;
-		// MustTakeSignpost (IsAlways), else SignPostDecision's GPS arm.
+		// Compulsory, or one of the path's decisions.
 		const bool take = spAlways(s) || decisionFromPathfinding(s);
 		if (take && gn->signs[s].to >= 0) {
 			*p = gn->signs[s].to;
@@ -1897,9 +1912,9 @@ static bool fpAdvance(int* p, bool* fwd, int* sign) {
 	return true;
 }
 
-// FarEnoughFromPrevPoint (0x80034D98): a new point on a different route that
-// is not at a signpost or a traffic intersection must be over 5 m
-// (0x80318558) past the last one, or it is dropped.
+// Whether a new point is worth adding. One on a different route that is not at a signpost
+// or a traffic intersection must be over 5 m past the last (retail FarEnoughFromPrevPoint,
+// 0x80034D98).
 static bool fpFarEnough(const GpsFP* nf) {
 	if (fps.count < 1)
 		return true;
@@ -1916,8 +1931,8 @@ static bool fpFarEnough(const GpsFP* nf) {
 	return fpGetD(last, at) - last->D > 5.0f;
 }
 
-// AddInterpolatedPoints (0x80034FC4): one point every 8 m (0x80318564) between
-// the last point and a new one, each the last point carried straight on.
+// Fills a long gap before a new point: one point every 8 m, each the last carried
+// straight on (retail AddInterpolatedPoints, 0x80034FC4).
 static void fpAddInterpolated(const GpsFP* nf) {
 	if (fps.count < 1)
 		return;
@@ -1931,8 +1946,8 @@ static void fpAddInterpolated(const GpsFP* nf) {
 	}
 }
 
-// FillUpArray (0x800344F4): walk on from the last point until the array
-// reaches `need` metres (and at least ten points), or is full.
+// Walks on from the last point until the array reaches `need` metres and at least ten
+// points, or is full (retail FillUpArray, 0x800344F4).
 static void fpFillUp(float need) {
 	if (fps.count < 1)
 		return;
@@ -1962,10 +1977,9 @@ static void fpFillUp(float need) {
 				inc = fpGetD(l, at) - l->D;
 			}
 		} else if (!corner) {
-			// PORT: retail checks DAT_803FCA80 (TheRaceParameters +0) and a
-			// second global here, and while either is set it trims the array
-			// back instead; in free roam both stay clear, which is this arm:
-			// keep advancing until the new point is 3 m (0x80318530) on.
+			// Across a junction: keep advancing until the new point is 3 m on.
+			// PORT: during a race retail can trim the array back here instead. That
+			// never happens in free roam, so it is left out.
 			inc = jumpCost(prev, p, prevFwd);
 			while (inc < 3.0f) {
 				int dummy;
@@ -1993,12 +2007,10 @@ static void fpFillUp(float need) {
 				lastD += inc;
 			}
 		} else {
-			// PORT: retail rounds the corner with InterpolateFuturePointsFor-
-			// Corner (0x80035230), which bends the last few points onto an
-			// arc between the two routes' edges. The arrow only ever samples
-			// the centre line 100 m and more ahead, so the corner is taken
-			// as the straight cut its own fallback (LAB_800356C0) makes:
-			// the new point is added as is.
+			// PORT: retail bends the last few points onto an arc round the corner
+			// (InterpolateFuturePointsForCorner, 0x80035230). The arrow only samples
+			// the path 100 m or more ahead, so the point is added as is, a straight
+			// cut, which is also retail's own fallback.
 			fpAdd(nf.D, nf.offset, nf.route, nf.point, nf.sign, nf.dir);
 			lastD = nf.D;
 			cornerD = nf.D;
@@ -2008,7 +2020,9 @@ static void fpFillUp(float need) {
 	}
 }
 
-// Update (0x80033FD0), the GPS instance (+0xA8 set: no direction check).
+// The array's per-frame update: drops the points behind the car and tops it up to `need`
+// metres, or rebuilds it from point `pt` when it is empty. `idx` is the point nearest the
+// car if known, else -1 (retail Update, 0x80033FD0).
 static void fpUpdate(const GpsCar* car, int idx, int pt, int dir, float need) {
 	if (pt < 0)
 		return;
@@ -2024,7 +2038,7 @@ static void fpUpdate(const GpsCar* car, int idx, int pt, int dir, float need) {
 	}
 	fpRemoveInterpolated();
 	if (fps.count == 0) {
-		// BuildArray (0x80034430).
+		// Start again from the given point (retail BuildArray, 0x80034430).
 		fpAdd(0.0f, 0.0f, routeNumOf(pt), ptIndex(pt), -1, dir);
 		fps.cached = 0;
 		fpFillUp(need);
@@ -2044,7 +2058,7 @@ static void fpUpdate(const GpsCar* car, int idx, int pt, int dir, float need) {
 }
 
 // ---------------------------------------------------------------------------
-// The player's driving FuturePoints (gps.h, gps_pfp_build)
+// The player's driving FuturePoints (see gps_pfp_build in gps.h)
 // ---------------------------------------------------------------------------
 
 static struct {
@@ -2057,12 +2071,11 @@ int gps_pfp_build(int start, bool fwd, const float carPos[3], float need, int* c
 	*closest = -1;
 	if (!gn->loaded || start < 0 || start >= gn->nPts)
 		return 0;
-	// The walk is the GPS instance's own code, run on the array the GPS keeps
-	// and then given back to it as it was.
+	// The walk reuses the GPS's code and array, so save the array and put it back after.
 	static u8 keep[sizeof(fps)];
 	memcpy(keep, &fps, sizeof(fps));
 	fpClear();
-	// BuildArray (0x80034430): the point the car is on, then FillUpArray.
+	// The point the car is on, then the walk.
 	fpAdd(0.0f, 0.0f, routeNumOf(start), ptIndex(start), -1, fwd ? 0 : 1);
 	s_fpPlayer = true;
 	fpFillUp(need);
@@ -2077,8 +2090,7 @@ int gps_pfp_build(int start, bool fwd, const float carPos[3], float need, int* c
 		o->right[0] = at1[0] - o->pos[0];
 		o->right[1] = at1[1] - o->pos[1];
 		o->zPerL = at1[2] - o->pos[2];
-		// GetUnadjustedMinL / MaxL, as fpOutOfBounds takes them: the road's
-		// half-widths turned to the way the path runs.
+		// The road's edges, turned to the way the path runs.
 		const int q = fpPoint(f);
 		const float hl = q >= 0 ? ptHalfL(q) : 0.0f, hr = q >= 0 ? ptHalfR(q) : 0.0f;
 		o->minL = -(f->dir == 0 ? hl : hr);
@@ -2106,34 +2118,36 @@ void gps_pfp_position(int i, float L, float out[3]) {
 }
 
 // ---------------------------------------------------------------------------
-// RealController's GPS
+// The follow: keeping the path in front of the car (retail RealController's GPS)
 // ---------------------------------------------------------------------------
 
 static struct {
-	int state;   // +0x3EC, eGPSState: 0 off, 1 following, 3 no path
+	int state;   // +0x3EC: 0 off, 1 following, 3 no path
 	int curPt;   // +0x3F0, the path point to rebuild from, -1 none
-	bool curFwd; // +0x3F4
+	bool curFwd; // +0x3F4, the path's facing there
 } ctl;
 
-// SetGPSState (0x800329EC).
+// The search's answer arrives here (retail SetGPSState, 0x800329EC).
 static void ctlSetState(int state, const GpsNode* node) {
 	ctl.state = state;
 	if (node)
 		ctlPath = *node;
 }
 
-// CalculateGPSArrowLookaheadDistance (0x8003269C): 1.5 s of driving
-// (0x80318488), never under 100 m (0x8031848C).
+// How far down the path the arrow points: 1.5 s of driving, never under 100 m (retail
+// CalculateGPSArrowLookaheadDistance, 0x8003269C).
 static float lookahead(const GpsCar* car) {
 	const float d = car->speed * 1.5f;
 	return d < 100.0f ? 100.0f : d;
 }
 
-// UpdateGPSFuturePoints (0x800326C4).
+// The follow's frame: ends the GPS on arrival, finds the car on the path again if it has
+// left it, and asks for a new search if it cannot (retail UpdateGPSFuturePoints,
+// 0x800326C4).
 static void ctlUpdate(const GpsCar* car) {
 	int idx = -1;
 	if (ctl.state != 0) {
-		// Arrival: within 30 m (0x803184A0) and 4 m of height (0x803184A4).
+		// Arrival: within 30 m, and 4 m of height.
 		const float dist = hypotf(car->pos[0] - ctlPath.goal[0], car->pos[1] - ctlPath.goal[1]);
 		if (dist < 30.0f && fabsf(car->pos[2] - ctlPath.goal[2]) < 4.0f) {
 			ctl.state = 0;
@@ -2169,20 +2183,21 @@ static void ctlUpdate(const GpsCar* car) {
 		ctl.state = 1;
 		return;
 	}
-	// RecalculateGPSPath (0x80032AEC), taken only once the manager is idle.
+	// Off the path: search again. Refused while a search is already running
+	// (retail RecalculateGPSPath, 0x80032AEC).
 	pmSubmit(car, ctlPath.goal);
 	fpClear();
 }
 
 // ---------------------------------------------------------------------------
-// GPSManager
+// GPSManager: what the career and the world map talk to
 // ---------------------------------------------------------------------------
 
 static struct {
-	float target[3]; // +0x00
-	float icon[2];   // +0x10
-	bool found;      // +0x18
-	bool started;    // +0x1C
+	float target[3]; // +0x00, the goal
+	float icon[2];   // +0x10, where the maps draw its icon
+	bool found;      // +0x18, a path has been found
+	bool started;    // +0x1C, stays set after arrival until gps_stop
 } mgr;
 
 int gps_status(void) {
@@ -2224,17 +2239,15 @@ void gps_start(const GpsCar* car, const float target[3], const float icon[2]) {
 bool gps_is_target(const float target[3]) {
 	if (gps_status() == GPS_STATUS_IDLE)
 		return false;
-	// bEqual with 0.001 (0x80329488).
+	// Within 0.001 on each axis.
 	for (int k = 0; k < 3; k++)
 		if (fabsf(mgr.target[k] - target[k]) > 0.001f)
 			return false;
 	return true;
 }
 
-// The arrival cancels the path and leaves the manager started (+0x1C), as in
-// retail, so `started` alone kept the rings pulsing on a spot already reached,
-// through the race begun there and back in free roam after it (#559). The
-// status is what says the GPS is on.
+// Goes by the status, not mgr.started: arrival leaves `started` set, as in retail, and
+// the icon would stay on a spot already reached.
 bool gps_icon(float out[2]) {
 	if (gps_status() == GPS_STATUS_IDLE)
 		return false;
@@ -2259,8 +2272,8 @@ void gps_update(const GpsCar* car) {
 // ---------------------------------------------------------------------------
 
 static struct {
-	bool has;       // +0x114
-	float pos[3];   // +0x118
+	bool has;       // +0x114, `pos` is valid
+	float pos[3];   // +0x118, the last target
 } arrow;
 
 void gps_arrow_reset(void) { arrow.has = false; }
@@ -2270,7 +2283,7 @@ bool gps_arrow_target(const GpsCar* car, float out[3]) {
 		arrow.has = false;
 		return false;
 	}
-	// WantToDisplayGPSArrow and a current path point: the FuturePoints.
+	// The point `lookahead` metres down the path from the car.
 	if (ctl.curPt >= 0 && fps.count != 0) {
 		float D, L;
 		const int idx = fpGetDL(car->pos, &D, &L);
@@ -2301,9 +2314,9 @@ static void vcross(const float a[3], const float b[3], float out[3]) {
 	out[2] = a[0] * b[1] - a[1] * b[0];
 }
 
-// RenderArrow (0x802181AC). The arrow hangs at half the half-FOV above the
-// centre of the view, cos(half-FOV) x 10 m (0x80339CB8) out, and its -z points
-// at the target with +y kept as close to world up as that allows.
+// The arrow hangs 10 m out from the eye, tilted above the centre of the view by half the
+// half-FOV. Its -z points at the target and +y stays as near world up as that allows
+// (retail RenderArrow, 0x802181AC).
 void gps_arrow_matrix(const float eye[3], const float fwd[3], const float up[3],
 	u16 fovU16, const float target[3], float rows[4][3]) {
 	const float toRad = 6.28318531f / 65536.0f;
@@ -2339,7 +2352,7 @@ void gps_debug(int* state, int* pmState, int* fpCount, int* pathDecisions) {
 }
 
 // ---------------------------------------------------------------------------
-// The road network, for traffic (TASKS.md #316)
+// The road network, for traffic (documented in gps.h)
 // ---------------------------------------------------------------------------
 
 int gps_num_routes(void) { return gn->loaded ? gn->nRoutes : 0; }
@@ -2397,14 +2410,12 @@ float gps_lane_offset(int p, int line) {
 
 float gps_line_offset(int p, int line) {
 	const float off = gps_lane_offset(p, line);
-	// IsForwardsTrafficLane (0x800188B4) or IsForwardsRacingLine (0x800188A8,
-	// line 0 only): line 1 is the racing line the other way
-	// (MakeDrivingLineNumberBackwards), which the free-roam racers drive
-	// (encounter.c).
+	// Lines that run the route's way. Line 1 is the racing line the other way, which
+	// the free-roam racers drive (encounter.c).
 	if ((unsigned)(line - GPS_LINE_TRAFFIC_FWD) < GPS_LANES_PER_SIDE || line == 0)
 		return off;
-	// A backward line: GetBackwardPosition (0, off), measured back across the
-	// forward direction.
+	// A backward line: the offset is right of the backward direction, so turn it to be
+	// right of the forward one.
 	float b[2], f[2];
 	ptBackDir(p, b);
 	ptFwd(p, f);
@@ -2456,8 +2467,7 @@ float gps_intersection_length(int i, int side, bool fwd) {
 	if (fwd) ptFwd(p, d);
 	else     ptBackDir(p, d);
 	ptFwd(q, o);
-	// The other road's two edges, GetForwardPosition (0, -halfL) and
-	// (0, halfR) at its point, along this route's way at this one.
+	// How far along this route each edge of the other road lies; the nearer one counts.
 	const float ex = ptX(q) - ptX(p), ey = ptY(q) - ptY(p);
 	const float l = ptHalfL(q), r = ptHalfR(q);
 	const float a = (ex - l * o[1]) * d[0] + (ey + l * o[0]) * d[1];

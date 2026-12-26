@@ -1,8 +1,8 @@
-; The car env map's sphere build (envmap.c, TASKS.md #166): one face of the
-; six at a time, laid onto the 128x128 sphere map through the disc mesh
-; envmap.c builds once. Everything is worked out on the CPU, because the
-; sphere map's directions and the faces are both fixed in the env camera's
-; frame: all that is left here is the pass-through. 20-byte vertices:
+; Builds the car's sphere-mapped environment texture (envmap.c): lays one of the
+; six rendered faces at a time onto the 128x128 sphere map, through a disc mesh
+; envmap.c builds once. The sphere map's directions and the faces are both fixed
+; in the env camera's frame, so the CPU works everything out up front and this
+; only passes it through. 20-byte vertices:
 ;
 ;   v0  the disc position, float2, already in clip space (x, y)
 ;   v1  float3: the face texture's (s, t) at that direction, and the face's
@@ -34,6 +34,6 @@
 	end
 .end
 
-; #352: one of the shared worldsh blob's programs (shaders.h); its
-; main has the file's name so the blob can hold them all.
+; One of the programs in the shared worldsh blob (shaders.h); main has the
+; file's name so the blob can hold them all.
 .entry main_envmap

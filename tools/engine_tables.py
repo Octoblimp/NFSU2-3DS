@@ -49,6 +49,7 @@ TAB = "\t"
 
 
 class Exe:
+    """SPEED2.EXE read by virtual address, through its section table."""
     def __init__(self, path):
         self.d = open(path, "rb").read()
         d = self.d
@@ -78,6 +79,7 @@ class Exe:
         return struct.unpack_from("<f", self.d, self.off(v))[0]
 
     def cstr(self, v):
+        # The string that the pointer at v points to.
         o = self.off(self.u32(v))
         s = self.d[o:self.d.index(b"\0", o)].decode("ascii")
         assert s.isprintable() and s, hex(v)
@@ -291,7 +293,7 @@ def main():
         L.append(TAB + ", ".join(str(v) for v in cos[i:i + 16]) + ",")
     L += ["};", ""]
 
-    ints = {6, 7, 12, 13}   # the words at +0x18, +0x1C, +0x30, +0x34
+    ints = {6, 7, 12, 13}   # the words at +0x18, +0x1C, +0x30, +0x34; the rest are floats
     L.append("// [truck ? 2 : 0 | drifting], SFXCTL_Skid::SetupCTL's pick.")
     L.append("static const SkidParams kSkidParams[%d] = {" % N_SKID)
     for i in range(N_SKID):

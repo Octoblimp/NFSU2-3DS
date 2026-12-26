@@ -1,6 +1,7 @@
-// See carlights.h. Every constant below is retail's: the flares' Speed.elf's,
-// the light on the road's SPEED2.EXE's (the GameCube's draws nothing; see
-// ROAD_ALPHA). The comments name the addresses they were read from.
+// Light flares on cars, street lamps and props, the cars' light on the road, and the
+// player's projected headlight beam. See carlights.h. The constants are retail's: the
+// flares' from Speed.elf, the light on the road's from SPEED2.EXE (the GameCube build
+// draws none; see ROAD_ALPHA).
 #include "carlights.h"
 #include "shaders.h"
 
@@ -9,6 +10,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+// CARLIGHTS.nfsl's layout: record sizes and texture order (tools/carlights_pack.py).
 #define LIGHTS_MAGIC    0x4C53464Eu  // 'NFSL' little-endian
 #define LIGHTS_VERSION  3
 #define LIGHTS_HDR      0x30
@@ -21,165 +23,114 @@
 #define TEXFMT_RGB565   0
 #define TEXFMT_RGBA8    2
 
-// The CarRenderInfo constructor's colour for an empty HEADLIGHT_BULB slot,
-// SPEED2.EXE's packed 0x0090aa90.
+// Headlight colour of a car without a HEADLIGHT_BULB part (SPEED2.EXE's 0x0090aa90).
 static const u8 kDefaultBulb[3] = { 0x90, 0xaa, 0x90 };
 
-// RenderFlaresOnCar's intensities (0x8033c00c..0x8033c030): a lit headlight
-// is its driver's base of 1 plus 1, and brake lights 0.85 at rest and that
-// plus 16 while braking, the centre one half of it -- all clamped to 1, so
-// lit and braking both come out at full strength.
+// Intensity of each lamp (RenderFlaresOnCar, 0x8033c00c..0x8033c030), clamped to 1
+// when drawn. The centre brake light gets half of BRAKE_ON and is off at rest.
 #define HEAD_LIT        2.0f
 #define BRAKE_REST      0.85f
 #define BRAKE_ON        (0.85f + 16.0f)
 #define BRAKE_CENTRE    0.5f
 
-// eRenderLightFlare's fade (0x80322180/4): on the squared distance, full up to
-// 32000 and gone at 40000.
+// Flares fade out with the squared distance to the eye, full up to FADE_NEAR2 and gone
+// at FADE_FAR2 (eRenderLightFlare, 0x80322180/4).
 #define FADE_NEAR2      32000.0f
 #define FADE_FAR2       40000.0f
 #define DIST_EPS        5e-11f       // 0x80322190
-// A reflection's flare (flareType 1, CARLIGHTS_REFLECTION): faded between
-// 3900 and 4000 (0x80322188/c), some 63 m, and in view while a box 2 m out
-// from the lamp each way (r13-0x7498, 0x8046d948) meets the frustum --
-// GetVisibleState where the main view's flare asks GetVisibleStateSB of the
-// lamp alone.
+// A car's flare in the road's reflection fades much sooner (about 63 m), and counts as
+// in view while a box REFL_BOX out from the lamp each way meets the frustum, where the
+// main view tests the lamp's point alone (0x80322188/c, 0x8046d948).
 #define REFL_FADE_NEAR2 3900.0f
 #define REFL_FADE_FAR2  4000.0f
 #define REFL_BOX        2.0f
-// A world lamp's reflection on the wet road (flareType 2, #323): drawn at its
-// mirror image under the road, in view while a box reflectionStretch out from
-// that each way meets the frustum, and stretched down the screen by as much
-// -- by half when the lamp is under 4 m (0x803221a4) off the road -- at a
-// fixed alpha of 255 (0x803221a8). reflectionStretch (r13-0x7508) is
-// MINreflectionStretch 1.2 + (MAXreflectionStretch 10 - 1.2) times the rain
-// intensity (Rain +0x43e8), which SetRainBase sets to 1 and nothing changes:
-// 10.
+// A world lamp's reflection on the wet road is drawn at its mirror image under the road,
+// stretched down the screen by WREFL_STRETCH (half for a lamp less than WREFL_LOW above
+// its mirror image) at a fixed alpha. Retail derives the stretch from the rain
+// intensity, which always ends up at its maximum of 10.
 #define WREFL_STRETCH   10.0f
 #define WREFL_LOW       4.0f
 #define WREFL_ALPHA     255
-// eLightFlare +0x1c, the height of the lamp's mirror image under the road:
-// WREFL_UNSET (999, 0x80322170) until worked out, WREFL_NONE (9999,
-// 0x80322174) for a lamp with no reflection -- within 0.05 m (0x80322178) of
-// the road, or over none.
+// Height of a lamp's mirror image, cached per lamp (eLightFlare +0x1c): WREFL_UNSET
+// until worked out, WREFL_NONE for a lamp with no reflection, either within
+// WREFL_GROUNDED metres of the road or over none.
 #define WREFL_UNSET     999.0f
 #define WREFL_NONE      9999.0f
 #define WREFL_GROUNDED  0.05f
-// PORT: retail works a lamp's out the first time it draws, every lamp in the
-// visible packs at once; the port asks the ground for at most this many a
-// frame and leaves the rest a frame or two without their reflections, so
-// that coming round a corner into a lit street is not a spike.
+// PORT: at most this many lamps look for the ground per frame, so turning into a lit
+// street does not cost a spike; the rest wait a frame or two for their reflection.
+// Retail does each lamp the first time it draws.
 #define WREFL_PROBES    16
-// FlareSweep (0x8046d95c): the quad turns this many degrees from the left
-// edge of the screen to the right.
+// A flare turns by this many degrees as its lamp moves from the left edge of the screen
+// to the right (FlareSweep, 0x8046d95c).
 #define FLARE_SWEEP     240.0f
-// eView+0xc, CalculateH: the eye's distance to a 256-unit-wide image plane.
+// Half width of the image plane that flare sizes are scaled against (CalculateH).
 #define H_HALF_WIDTH    256.0f
 #define SCREEN_W        400.0f
 #define SCREEN_HALF_W   200.0f
 #define SCREEN_HALF_H   120.0f
 
-// RenderTextureHeadlights' quad (SPEED2.EXE 0x8028cc..0x802900, Speed.elf
-// 0x8046ee68..0x8046eea0): hOffX 13 m ahead of the car's origin, hRad 10 m
-// either way along the car and 4.9 m across it, and hOffY, which nothing
-// sets (SPEED2.EXE 0x8a1c4c), 0. The car has to be upright for it: its up
-// axis's height at least 0.707 (0x78a7d4), within 45 degrees of vertical.
+// The headlights' light on the road: a flat quad centred ROAD_OFF_X ahead of the car's
+// origin, with half-sizes ROAD_RAD_X along the car and ROAD_RAD_Y across it, in metres.
+// Drawn only while the car's up axis is within 45 degrees of vertical
+// (RenderTextureHeadlights, SPEED2.EXE 0x8028cc..0x802900).
 #define ROAD_OFF_X      13.0f
 #define ROAD_OFF_Y      0.0f
 #define ROAD_RAD_X      10.0f
 #define ROAD_RAD_Y      4.9f
 #define ROAD_UPRIGHT    0.707f
-// The quad's vertex alpha: the colour OR 0x80000000. Speed.elf ORs the same
-// constant into its RGBA-ordered colour, which sets red's top bit and leaves
-// alpha 0, so the GameCube draws nothing; this is the PC's.
+// The quad's vertex alpha, from the PC. The GameCube build puts these bits in the wrong
+// channel and ends up with alpha 0, so its light is invisible.
 #define ROAD_ALPHA      0x80
-// PORT (TASKS.md #362): retail's ePoly is one flat quad in the car's floor
-// plane, so over a crest, a dip or a camber change its far end, 23 m out, sinks
-// under the road and the depth test cuts a piece out of the light. Here the
-// same quad -- corners, UVs and colour -- is split ROAD_GRID_X by ROAD_GRID_Y
-// and each inner point dropped onto the road (the world lamps' ground hook)
-// ROAD_LIFT above it, so the light lies on the road the way retail means it to.
-// Only a ground within ROAD_DRAPE_MAX of the floor plane is taken: a road
-// under a bridge, or none at all, leaves that point on the plane.
+// PORT: retail's road light is one flat quad in the car's floor plane, whose far end
+// sinks under the road over a crest, dip or camber change. Here it is split into a grid
+// and each point is dropped onto the road, ROAD_LIFT above it. Only ground within
+// ROAD_DRAPE_MAX of the expected height is taken, so a road under a bridge is ignored.
 //
-// A kerb (TASKS.md #385) is a step, not a slope: a cell with road at one edge
-// and pavement at the other runs straight from one to the other, under the
-// pavement, and the depth test cut the light off along every kerb. #385 drew
-// such a cell flat at the step's height; the testers then saw "hollow grey and
-// white squares that extend from the car" (#391) -- cells lifted whole over
-// the road beside them, and over the top of any barrier within ROAD_DRAPE_MAX.
-// Now (#391) the main view's road light is moved toward the eye, each point
-// along its own line of sight, by ROAD_PULL of its distance (at most
-// ROAD_PULL_MAX): nothing moves on the screen and the texture keeps its
-// perspective, only the depth test gives way, by a margin that grows with the
-// distance as a kerb's cover of the road behind it does under a low camera.
-// A 0.15 m kerb seen from the chase camera's ~1.5-2 m needs about a tenth of
-// the distance. ROAD_PULL_MAX stays under ROAD_LAMP_GAP, so a car's own body
-// still hides the light under its nose. The road's reflection keeps its light
-// where it is: its eye is the mirror image, not v->eye.
+// ROAD_PULL handles kerbs, where a cell runs under the pavement's edge: in the main
+// view each point moves toward the eye along its line of sight by that fraction of its
+// distance (at most ROAD_PULL_MAX). Nothing shifts on screen, only the depth test gives
+// way. ROAD_PULL_MAX must stay under ROAD_LAMP_GAP so the car's body still hides the
+// light under its nose. Do not lift whole cells instead: they show as floating squares.
 #define ROAD_GRID_X     6
 #define ROAD_GRID_Y     4
 #define ROAD_LIFT       0.06f
 #define ROAD_DRAPE_MAX  3.0f
 #define ROAD_PULL       0.1f
 #define ROAD_PULL_MAX   1.0f
-// #394 / #392: the drape is for a car on the road. A car in the air -- a jump,
-// or the crash camera's wild hit, which throws it metres up -- kept its light
-// on the road under it, up to ROAD_DRAPE_MAX below the lamps: the testers saw
-// the player's light come from "like a 4 feet below the headlights" and the
-// traffic's from under their front wheels, big. Retail's quad is in the car's
-// floor plane whatever is under it, so it goes up with the car; here, while
-// no wheel is down (CARLIGHTS_AIRBORNE), the drape fades out between
-// ROAD_AIR_LO and ROAD_AIR_HI of the car's origin over the road under it (it
-// rides about 0.2 m up on the road), and past that the quad is retail's flat
-// one. The wheels, not the probe, say whether the car is up: the road under
-// an origin is now and then a lower surface (0.9 m logged on a flat highway).
+// The drape is for a car on the road. While no wheel is down (CARLIGHTS_AIRBORNE) it
+// fades out as the origin rises from ROAD_AIR_LO to ROAD_AIR_HI metres over the road
+// (a car rides at about 0.2), ending as retail's flat quad that goes up with the car.
+// The wheels decide, not the ground probe, which sometimes finds a lower surface.
 #define ROAD_AIR_LO     0.4f
 #define ROAD_AIR_HI     1.0f
-// #411: "headlight light clipping through the ground when driving up or down
-// hills, especially when driving on the sidewalk or very close to walls". A
-// point of the drape with no road under it -- inside the building beside the
-// pavement, past the outside wall of a corner -- stayed on the car's floor
-// plane. On a slope change that plane rises out of the ground or sinks into
-// it, through the walls, and the depth pull (#391) brought what sank back
-// through the road. Now:
-//   - each row of points looks for the road where the rows nearer the car
-//     say it goes (their slope carried on), within ROAD_DRAPE_MAX of that, so
-//     the drape follows a hill instead of the floor plane;
-//   - a point with no road there has no light: its vertex is faded to 0, so
-//     the light ends at the road's edge instead of standing in a wall.
-// A car with no road under itself keeps retail's flat quad, as in the air.
-// The gap between a racer's foremost headlamp and the quad's near edge:
-// retail's 3 m less the racers' lamps (1.71..1.75 m in the log). #384 kept it
-// for the traffic's longer noses too; undone 2026-11-09 (retail).
+// How each point looks for the road (roadDrape()): around the height that the rows
+// nearer the car lead to, so the drape follows a hill. A point with no road there (in a
+// building, past an outside wall) is faded to 0, so the light ends at the road's edge.
+// A car with no road under itself keeps the flat quad.
+
+// Gap in metres between a racer's foremost headlamp and the quad's near edge.
 #define ROAD_LAMP_GAP   1.25f
 #define ROAD_QUADS      (ROAD_GRID_X * ROAD_GRID_Y)
-// The drape is the same for a car's reflection pass and both eyes' main
-// passes, so it is worked out once a frame per car and kept here.
+// Drapes kept per frame, one a car: the reflection pass and both eyes share them.
 #define ROAD_CACHE      48
 
-// One row of LightFlareParameters, the order the table stores it in.
+// How one flare layer looks; a row of retail's LightFlareParameters.
 typedef struct {
-	float minSize, maxSize;
-	float r, g, b, a;
+	float minSize, maxSize;       // size at intensity 0 and 1, times the scale below
+	float r, g, b, a;             // 0x80 is full colour; 255 is opaque
 	float power;      // pow(facing, power) shapes the intensity
 	float pull;       // metres toward the eye
-	float minScale, maxScale;
-	int tex;
+	float minScale, maxScale;     // clamp on depth / H, the on-screen size scale
+	int tex;                      // s_tex index
 } FlareParams;
 
-// LightFlareParameterIndicies (0x80359128): headlights draw rows 0 and 1,
-// brake lights row 2. The values are SingleLightFlareParameters
-// (0x80358e94) as RenderFlares (0x80240840) leaves it for the main view in
-// a race: it puts the inner row's power at 1.45 while TheGameFlowManager's
-// state is 6, the one BeginGameFlowRacing sets, and 2.8 (0x8033c2d0) in any
-// other. eDisplayFrame calls it right before RenderFEFlares on the same main
-// view, so the frontend's cars (game flow 3) draw with 2.8.
+// A headlight draws an inner and an outer layer, a brake light one (retail
+// SingleLightFlareParameters, 0x80358e94). The inner layer's power is 1.45 in the world
+// and 2.8 in the frontend, set by RenderFlares (0x80240840) from the game flow state.
 static const FlareParams kHeadInner = { 0, 64, 100, 120, 170, 80, 1.45f, 0.8f, 0.01f, 0.048f, 0 };
 static const FlareParams kHeadInnerFE = { 0, 64, 100, 120, 170, 80, 2.8f, 0.8f, 0.01f, 0.048f, 0 };
-// The rear-view mirror's (CARLIGHTS_MIRROR): FUN_0061ae90 for view 3 scales
-// the inner row's min and max size by 2.7 (0x7a6764) and its power by 0.75
-// (0x7a6760).
+// The rear-view mirror's inner layer: sizes x2.7, power x0.75 (SPEED2.EXE FUN_0061ae90).
 static const FlareParams kHeadInnerRVM = { 0, 64 * 2.7f, 100, 120, 170, 80, 1.45f * 0.75f, 0.8f,
 	0.01f, 0.048f, 0 };
 static const FlareParams kHeadOuter ={ 28, 28, 100, 120, 140, 20, 3.0f, 0.8f, 0.01f, 0.015f, 1 };
@@ -191,29 +142,22 @@ typedef struct {
 	float uv[2];
 } FlareVert;
 
-// eLightFlare's flags (+0x2d), what eRenderLightFlare does with the lamp's
-// facing, the cosine between its direction and the way to the eye: bit 1 takes
-// its size (a lamp lit both ways), else it is clamped at 0; bit 4 shapes the
-// intensity by pow(facing, power), and without it the caller's intensity
-// stands. A car's lamps are 4; the world's are almost all 2 -- neither -- and
-// draw full whichever way they face.
+// Per-lamp flags, for how a flare uses "facing", the cosine between the lamp's direction
+// and the way to the eye. TWO_SIDED takes its absolute value, otherwise it is clamped at
+// 0; SHAPED scales the intensity by pow(facing, power). Cars' lamps are SHAPED; most
+// world lamps have neither (2) and draw full whichever way they face.
 #define FLARE_TWO_SIDED 1
 #define FLARE_SHAPED    4
 
-// Six vertices a quad. A stock car draws at most seven (two layers on each
-// headlight, one on each of three brake lights) and its light on the road,
-// ROAD_QUADS since #362 draped it; every car goes in four times -- the road's
-// reflection and the main view, once an eye (stereo.h, #364). A frame has room
-// for 3072 (TASKS.md #383: 1024 overflowed with 16 traffic cars, 18 cars x 19
-// quads x 4 passes, and the cars drawn last lost their lights at random). A
-// car that would not fit is skipped, and that is logged. The world's lamps (#323) have a buffer of
-// their own, open while the world is: one quad a lamp in view, each eye's
-// view and the reflection's, and the frame's stop at 2048.
+// Six vertices a quad (no index buffer). FRAME_VERTS is one frame's room for all cars:
+// about 31 quads a car, in up to four passes (reflection and main view, each per eye).
+// A car that does not fit is skipped and logged. World lamps have their own buffer,
+// one quad a lamp in view per pass.
 #define QUAD_VERTS      6
-// 4096 since #385's 6 x 4 road light: 31 quads a car, four passes, 25 cars.
 #define FRAME_VERTS     (4096 * QUAD_VERTS)
 #define WORLD_VERTS     (2048 * QUAD_VERTS)
 
+// Headlight colour of one HEADLIGHT_BULB part, looked up by part hash.
 typedef struct {
 	u32 hash;
 	u8 rgb[3];
@@ -224,13 +168,13 @@ static Bulb* s_bulbs;
 static int s_nBulbs;
 static C3D_Tex s_tex[LIGHTS_NTEX];
 static bool s_texOk[LIGHTS_NTEX];
-static FlareVert* s_vbuf;
-static int s_half, s_used;
+static FlareVert* s_vbuf;    // cars' quads, two halves used on alternate frames
+static int s_half, s_used;   // this frame's half, and vertices used in it
 static FlareVert* s_wbuf;    // the world's lamps', WORLD_VERTS a half
 static int s_wused;
 static int s_wprobes;        // ground probes left this frame (reflZ())
 
-static DVLE_s*         s_dvle;   // the shared blob\'s (shaders.h, #352)
+static DVLE_s*         s_dvle;   // owned by the shared shader blob (shaders.h)
 static shaderProgram_s s_prog;
 static int             s_uMvp = -1;
 static bool            s_shader;
@@ -266,9 +210,9 @@ static bool initShader(void) {
 
 static bool isPow2(u32 v) { return v && !(v & (v - 1)); }
 
-// One Tex entry's mip chain, already tiled by the packer, a C3D_TexLoadImage
-// per level the way carneon.c uploads NEONBLUR. `type` is GPU_TEX_2D, or
-// GPU_TEX_PROJECTION for the beam, which only texture unit 0 can sample.
+// Loads one texture and its mips, which the packer has already tiled. `e` is its table
+// entry. `type` is GPU_TEX_2D, or GPU_TEX_PROJECTION for the beam, which only texture
+// unit 0 can sample.
 static bool loadTex(FILE* f, const u8* e, long size, C3D_Tex* tex, GPU_TEXTURE_MODE_PARAM type) {
 	const u32 w = rd32(e + 4), ht = rd32(e + 8), fld = rd32(e + 12);
 	const u32 off = rd32(e + 16), bytes = rd32(e + 20);
@@ -313,12 +257,9 @@ static bool loadTex(FILE* f, const u8* e, long size, C3D_Tex* tex, GPU_TEXTURE_M
 	return ok;
 }
 
-// The projected headlight's clip (FUN_005bc5d0): a 64x1 ramp along the beam,
-// texels 33 to 47 (int)(255 * sqrt(1 - i / 15)) for i = 0..14 and the rest
-// 0, every channel the same. HeadlightClipMat looks it up at 0.5 + 0.005 w,
-// so the beam starts 1.6 m out, fades to nothing at 51.6 m and is gone
-// behind the projector. The PICA's smallest texture is 8 high, so the row is
-// repeated; L8 gives the TEV the same value in red, green and blue.
+// The projected headlight's range: a ramp along the beam that starts 1.6 m out, fades to
+// nothing at 51.6 m and is 0 behind the projector (SPEED2.EXE FUN_005bc5d0). It is looked
+// up at 0.5 + 0.005 * distance. PICA textures are at least 8 high, so the row repeats.
 #define HL_CLIP_W       64
 #define HL_CLIP_H       8
 #define HL_CLIP_FIRST   33           // 0x21
@@ -352,13 +293,9 @@ static bool makeClip(void) {
 	return true;
 }
 
-// #412: how far from the middle HEADLIGHTS is lit, as a fraction of the
-// textured frustum's half-width (s) and half-height (t): the largest
-// |texel centre - 1/2| of any texel with colour, plus one texel for the
-// bilinear filter, doubled; over every mip level. HEADLIGHTS (128x64) has
-// colour in columns 22..106 and rows 12..58 only, so the beam is black over a
-// third of its frustum's width. |c - 1/2| reads the same whichever way the
-// tiles run, so the swizzle's order does not matter, only the texel's spot.
+// How much of the beam's texture is lit, as a fraction of its half-width (s) and
+// half-height (t), over all mips and with a texel's margin for filtering. About a third
+// of the width is black, so model3d.c can scissor the beam's pass tighter with this.
 static float s_beamExtS = 1.0f, s_beamExtT = 1.0f;
 
 static void beamExtent(C3D_Tex* t) {
@@ -476,6 +413,7 @@ void carlights_close(void) {
 	s_vbuf = NULL;
 }
 
+// Bulb colour by part hash, NULL if unknown; the pack is sorted by hash.
 static const Bulb* lookup(u32 hash) {
 	int lo = 0, hi = s_nBulbs;
 	while (lo < hi) {
@@ -498,10 +436,8 @@ void carlights_setup(CarLights* l, const CarKitInfo* info) {
 	l->lights = info->lights < CARKIT_LIGHTS ? info->lights : CARKIT_LIGHTS;
 	memcpy(l->light, info->light, (size_t)l->lights * sizeof(CarKitLight));
 	l->centreBrakeOff = info->centreBrakeOff;
-	// The bulb's RED/GREEN/BLUE, which the GC build stores halved: its world
-	// vertex colours count 0x80 as full, and the TEV doubles them back.
-	// The light on the road follows the PC build (roadLight()), which keeps
-	// them whole.
+	// The flares use the GameCube's halved bulb colour (0x80 is full; the TEV doubles
+	// it back). The light on the road and the beam follow the PC, which keeps it whole.
 	const Bulb* bl = info->bulbPart ? lookup(info->bulbPart) : NULL;
 	const u8* rgb = bl ? bl->rgb : kDefaultBulb;
 	for (int c = 0; c < 3; c++) {
@@ -511,25 +447,23 @@ void carlights_setup(CarLights* l, const CarKitInfo* info) {
 	l->set = true;
 }
 
-// InitCarDynamicLights' tweakables (Speed.elf .sdata 0x8046eee8..): reach,
-// inner radius, offset along the car, colour and cone, head then tail.
+// The two spotlights a car adds to the light database, head then tail: reach, inner
+// radius, offset along the car, cone and colour (InitCarDynamicLights' tweakables,
+// Speed.elf .sdata 0x8046eee8..).
 static const float kDynSize[CARLIGHTS_DYNAMIC]   = { 90.0f, 10.0f };  // CarLightSize
 static const float kDynInner[CARLIGHTS_DYNAMIC]  = { 0.0f, 0.0f };    // CarLightFarStart
 static const float kDynOffset[CARLIGHTS_DYNAMIC] = { 0.0f, 1.0f };    // CarLightOffsets
-// CarLightAngles: 16-bit angles, which the cone field takes as a float and
-// the light query then reads as radians. A units slip in retail, kept: the
-// cones it gives (cos 0.86 ahead, 0.29 behind) are what the cars are lit by.
+// 16-bit angles that the light query then reads as radians. A units slip in retail, kept
+// on purpose: the resulting cones (cos 0.86 ahead, 0.29 behind) are what cars are lit by.
 static const u16 kDynAngle[CARLIGHTS_DYNAMIC]    = { 14000, 16384 };
 // CarLightColours[1]: 0x90 read as R | G << 8 | B << 16, a dim red.
 #define DYN_TAIL_COLOUR 0x00000090u
 
 void carlights_dynamic(const CarLights* l, const float rot[3][3], const float origin[3],
 		u32 flags, LightDbLight out[CARLIGHTS_DYNAMIC]) {
-	// The headlight's colour is CarRenderInfo+0x380, which on the PC is the
-	// whole bulb as B << 16 | G << 8 | R (SPEED2.EXE 0x635d52) -- what this
-	// light reads as R, G, B. The GameCube's +0x380 is the halved bulb in
-	// RGBA order, which the same read turns into (0, B/2, G/2); the port
-	// follows the PC, as roadLight() does. Car+0x93c off makes it black.
+	// Bulb colour packed as the light query reads it, black with the lamps off. This is
+	// the PC's whole bulb (CarRenderInfo+0x380); the GameCube reads its own halved RGBA
+	// value in the wrong order.
 	const u8* bulb = l && l->set ? l->beam : kDefaultBulb;
 	const u32 head = (flags & CARLIGHTS_HEAD_ON)
 		? (u32)bulb[0] | ((u32)bulb[1] << 8) | ((u32)bulb[2] << 16) : 0u;
@@ -553,12 +487,12 @@ void carlights_dynamic(const CarLights* l, const float rot[3][3], const float or
 	}
 }
 
-static u32 s_frameNo = 1;   // carlights_frame()'s count, for the road light's cache
+static u32 s_frameNo = 1;   // carlights_frame() count, for the road light's cache
 // For the log: road lights draped since the last line, which
 // carlights_frame() writes every ROAD_LOG_FRAMES.
 #define ROAD_LOG_FRAMES 300u
 static u32 s_roadDrapes;
-static u32 s_roadAir;              // drapes faded for a car in the air (#394)
+static u32 s_roadAir;              // drapes faded for a car in the air
 static float s_roadClrLo = 1e9f, s_roadClrHi = -1e9f;   // floor over the road
 
 void carlights_frame(void) {
@@ -581,6 +515,7 @@ void carlights_frame(void) {
 	s_wprobes = WREFL_PROBES;
 }
 
+// Car space to world.
 static void toWorld(float out[3], const float p[3], const float rot[3][3],
 		const float origin[3]) {
 	for (int i = 0; i < 3; i++)
@@ -591,6 +526,7 @@ static float dot3(const float a[3], const float b[3]) {
 	return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
 }
 
+// Writes one vertex.
 static void put(FlareVert* q, const float p[3], const u8 rgba[4], float u, float v) {
 	memcpy(q->pos, p, sizeof(q->pos));
 	memcpy(q->rgba, rgba, 4);
@@ -603,11 +539,8 @@ typedef struct {
 	int tex;
 } Quad;
 
-// GetVisibleState: an axis-aligned box, its centre `d` from the eye and
-// `half` its half-size, against the view's four sides and the eye's plane --
-// outside when its corner furthest in along a plane's normal is behind it.
-// The sides are the screen test's, |right.d| pxX <= 200 fwd.d and
-// |up.d| pxY <= 120 fwd.d.
+// True when an axis-aligned box touches the view: centre `d` relative to the eye, half
+// sizes `half`, against the four sides and the eye's plane (retail GetVisibleState).
 static bool boxInView(const float d[3], const float half[3], const CarNeonView* v) {
 	float n[5][3];
 	for (int i = 0; i < 3; i++) {
@@ -626,21 +559,20 @@ static bool boxInView(const float d[3], const float half[3], const CarNeonView* 
 	return true;
 }
 
-// eRenderLightFlare's flareType: the main view's, a car's in the road's
-// reflection, a world lamp's in it, and the light flare pool's in the main
-// view (flareType 3: the main view's test and fade, no turn).
+// Which pass a flare is for (retail's flareType): the main view, a car's in the road's
+// reflection, a world lamp's in it, or a prop's from the light flare pool.
 enum { FLARE_MAIN, FLARE_REFL_CAR, FLARE_REFL_WORLD, FLARE_POOL };
 
-// eRenderLightFlare for one lamp, both of its layers, into `out`. `right`
-// and `down` are the camera matrix's first two columns; like retail, each
-// layer turns and scales them in place, so a headlight's outer layer comes
-// out turned twice and sized by both layers' radii. `type` is a FLARE_*:
-// FLARE_REFL_CAR, flareType 1, is the same quad at the same place, with its
-// own visibility and fade and no turn (eCreateAxisRotationMatrix is type 0's
-// alone); FLARE_REFL_WORLD, flareType 2, the lamp's mirror image, its `wp`
-// and `dir` mirrored by the caller, its down axis times `stretch`, at
-// WREFL_ALPHA; FLARE_POOL, flareType 3, FLARE_MAIN with no turn, the caller
-// having worked its intensity out. `flags` is the lamp's FLARE_*.
+// Builds the quads of one lamp, a layer per row, into `out` and returns how many (retail
+// eRenderLightFlare). `override` replaces the rows' colour, `H` is the image plane
+// distance, `type` a FLARE_* pass and `flags` the lamp's FLARE_TWO_SIDED/SHAPED.
+//   FLARE_MAIN        turns with the lamp's place on screen
+//   FLARE_REFL_CAR    own visibility test and fade, no turn
+//   FLARE_REFL_WORLD  the caller passes the mirrored `wp` and `dir`; the quad is
+//                     `stretch` times as tall, at a fixed alpha
+//   FLARE_POOL        as main, without the turn
+// Like retail, each layer turns and scales the same axes in place, so a headlight's
+// outer layer is turned twice and sized by both layers' radii.
 static int flare(Quad* out, const FlareParams* const* rows, int nRows, const float wp[3],
 		const float dir[3], float intensity, const u8* override, const CarNeonView* v,
 		float H, int type, u32 flags, float stretch) {
@@ -656,7 +588,7 @@ static int flare(Quad* out, const FlareParams* const* rows, int nRows, const flo
 		if (!boxInView(d, box, v))
 			return 0;
 	} else {
-		// GetVisibleStateSB: the lamp itself has to be inside the view.
+		// The main view needs the lamp itself on screen (GetVisibleStateSB).
 		if (z <= 1e-4f)
 			return 0;
 		sx = dot3(d, v->right) / z * v->pxX;
@@ -683,11 +615,10 @@ static int flare(Quad* out, const FlareParams* const* rows, int nRows, const flo
 	else if (facing < 0.0f)
 		facing = 0.0f;
 
-	// Behind the eye -- a reflection's box can be in view with its lamp not
-	// -- this is under the rows' minScale, which it is clamped to.
+	// Can be negative: a reflection's box may be in view with its lamp behind the eye.
+	// The clamp to minScale below handles that.
 	float scale = z / H;
-	// The turn, from where the lamp sits across the screen: GetScreenPosition
-	// over GetPixelWidth, 0 at the left edge.
+	// Turn angle, from where the lamp sits across the screen (0 at the left edge).
 	const float ang = type != FLARE_MAIN ? 0.0f
 		: FLARE_SWEEP * ((sx + SCREEN_HALF_W) / SCREEN_W) * ((float)M_PI / 180.0f);
 	const float cs = cosf(ang), sn = sinf(ang);
@@ -717,8 +648,7 @@ static int flare(Quad* out, const FlareParams* const* rows, int nRows, const flo
 		if (scale > p->maxScale)
 			scale = p->maxScale;
 		const float rad = size * scale;
-		// eCreateAxisRotationMatrix about the view axis, applied as v * M:
-		// screen-right turns toward screen-up.
+		// Turn about the view axis: screen-right turns toward screen-up.
 		for (int i = 0; i < 3; i++) {
 			const float r = R[i] * cs - D[i] * sn;
 			const float dn = D[i] * cs + R[i] * sn;
@@ -761,23 +691,12 @@ static int flare(Quad* out, const FlareParams* const* rows, int nRows, const flo
 	return n;
 }
 
+// Ground height callback, set by carlights_world_set_ground().
 static CarLightsGround s_ground;
 static void* s_groundUd;
 
-// RenderTextureHeadlights (Speed.elf 0x80236f98, SPEED2.EXE 0x60d5d0): the
-// headlights' light on the road, 2PLAYERHEADLIGHT1 on one ePoly lying in the
-// car's z = 0 plane, in the bulb's colour. U runs along the car, so the
-// texture's left edge, where its two lamps' hot spots are, lies 3 m ahead
-// and its right edge 23 m ahead.
-//
-// RenderCarsTexturedHeadlights (0x80236d24 / 0x615490) draws it for every
-// car in the world whose lamps are on, after every flare, under
-// TexturedHeadLightsON (1 in both builds, and nothing writes it). Its other
-// tests are the flares': the car drawn and not blinking, which the caller
-// owns, and the render box at ten times its size in view, which the GPU's
-// clipping does.
-// The ground under one point of the quad, ROAD_LIFT over it, or false for no
-// ground within ROAD_DRAPE_MAX of the floor plane's height `z`.
+// Finds the road under one point of the road light, ROAD_LIFT above it. False if there is
+// none within ROAD_DRAPE_MAX of height `z`.
 static bool roadGround(const float p[3], float z, float* out) {
 	if (!s_ground)
 		return false;
@@ -789,19 +708,20 @@ static bool roadGround(const float p[3], float z, float* out) {
 	return true;
 }
 
+// One car's road light grid for this frame, in world space.
 typedef struct {
-	const CarLights* l;
+	const CarLights* l;                            // cache key, with frame and origin
 	u32   frame;
 	float origin[3];
 	float pts[ROAD_GRID_X + 1][ROAD_GRID_Y + 1][3];
-	u8    lit[ROAD_GRID_X + 1][ROAD_GRID_Y + 1];   // 0 = no road there (#411)
+	u8    lit[ROAD_GRID_X + 1][ROAD_GRID_Y + 1];   // 0 = no road there, fade out
 } RoadDrape;
 
 static RoadDrape s_drape[ROAD_CACHE];
 static int s_drapeNext;
 
-// This frame's drape for car `l` at `rot`/`origin`, worked out if it is not
-// in the cache yet.
+// This frame's grid for car `l`, worked out on the first call and cached for the other
+// passes. `offX` is the quad centre's distance ahead of the origin.
 static const RoadDrape* roadDrape(const CarLights* l, const float rot[3][3],
 		const float origin[3], float offX, bool airborne) {
 	for (int c = 0; c < ROAD_CACHE; c++) {
@@ -815,10 +735,9 @@ static const RoadDrape* roadDrape(const CarLights* l, const float rot[3][3],
 	d->frame = s_frameNo;
 	memcpy(d->origin, origin, sizeof(d->origin));
 	s_roadDrapes++;
-	// How much of the drape a car this far over the road gets (#394): 1 on
-	// the road, 0 in the air. No road under it leaves nothing to drape onto.
+	// How far the grid goes down onto the road: 1 for a car on it, 0 in the air.
 	float drape = 1.0f, gO;
-	// No road under the car itself: retail's flat quad, nothing faded (#411).
+	// With no road under the car itself, keep the flat quad and fade nothing.
 	const bool onRoad = roadGround(origin, origin[2], &gO);
 	if (airborne && onRoad) {
 		const float clr = origin[2] - (gO - ROAD_LIFT);
@@ -830,11 +749,8 @@ static const RoadDrape* roadDrape(const CarLights* l, const float rot[3][3],
 			s_roadAir++;
 		}
 	}
-	// The corners in ePoly order with its default UVs (ePoly::ePoly,
-	// SPEED2.EXE 0x5bb1c0): (0,0) at -x -y, (1,0) at +x -y, (1,1) at +x +y,
-	// (0,1) at -x +y -- U along the car, V across it.
-	// Rows from the car out (i is along it): a row's road is looked for where
-	// the two rows before it, found, say it goes (#411).
+	// u runs along the car, v across it. Rows go outward from the car, so each row can
+	// look for the road at the height the two before it lead to.
 	float found[ROAD_GRID_X + 1][ROAD_GRID_Y + 1];
 	bool has[ROAD_GRID_X + 1][ROAD_GRID_Y + 1];
 	for (int i = 0; i <= ROAD_GRID_X; i++) {
@@ -874,18 +790,18 @@ float carlights_head_x(const CarLights* l) {
 	return x;
 }
 
+// Builds the headlights' light on the road, texture 2PLAYERHEADLIGHT1 in the bulb's
+// colour, from 3 m to 23 m ahead of the car. Returns the quads written, 0 for a tilted
+// car. `eye` enables the kerb depth pull; pass NULL in the reflection, whose eye is the
+// mirrored one (RenderTextureHeadlights, Speed.elf 0x80236f98, SPEED2.EXE 0x60d5d0).
 static int roadLight(Quad* out, const CarLights* l, const float rot[3][3],
 		const float origin[3], bool airborne, const float* eye) {
 	if (rot[2][2] < ROAD_UPRIGHT)
 		return 0;
-	// Retail's quad starts 3 m ahead of every car's origin, whatever the car:
-	// under a van's or a bus's nose, where the crash camera's low view sees
-	// the light come out from under the wheels. That is the PC's own look;
-	// #384's forward shift for long noses was undone at the user's word
-	// (2026-11-09).
+	// Retail's quad starts 3 m ahead of the origin whatever the car, so it comes out from
+	// under a long van's or bus's nose. Kept on purpose.
 	const RoadDrape* d = roadDrape(l, rot, origin, ROAD_OFF_X, airborne);
-	// The PC's +0x380 keeps the bulb whole (0x635d52: B << 16 | G << 8 | R),
-	// and its no-fog world shader doubles colour, not alpha.
+	// The PC's whole bulb colour; the TEV doubles colour but not alpha.
 	const u8 rgba[4] = { l->beam[0], l->beam[1], l->beam[2], ROAD_ALPHA };
 	static const int tri[QUAD_VERTS][2] = { { 0, 0 }, { 1, 0 }, { 1, 1 }, { 0, 0 }, { 1, 1 }, { 0, 1 } };
 	int n = 0;
@@ -898,7 +814,7 @@ static int roadLight(Quad* out, const CarLights* l, const float rot[3][3],
 				memcpy(p, d->pts[a][b], sizeof(p));
 				static const u8 kDark[4] = { 0, 0, 0, 0 };
 				if (eye) {
-					// Toward the eye along its line of sight (#391).
+					// Kerb fix: move toward the eye along its line of sight (ROAD_PULL).
 					const float e[3] = { eye[0] - p[0], eye[1] - p[1], eye[2] - p[2] };
 					const float dist = sqrtf(dot3(e, e));
 					float t = ROAD_PULL;
@@ -923,9 +839,8 @@ void carlights_draw(const CarLights* l, const C3D_Mtx* vp, const CarNeonView* v,
 		const float rot[3][3], const float origin[3], u32 flags, const float gain[3]) {
 	if (!l || !l->set || !s_vbuf || !s_shader || !v || !v->fov)
 		return;
-	// RenderFlaresOnCar's first two tests -- the car at least 3 pixels big
-	// and its render box in view -- only drop cars whose lamps the distance
-	// fade and the per-lamp view test below drop anyway.
+	// Retail also skips cars under 3 pixels or out of view; the distance fade and the
+	// per-lamp view test below already cover that.
 	const float H = H_HALF_WIDTH / tanf((float)v->fov * ((float)M_PI / 65536.0f));
 	const bool braking = (flags & CARLIGHTS_BRAKING) != 0;
 	const float brake = braking ? BRAKE_ON : BRAKE_REST;
@@ -1001,9 +916,8 @@ void carlights_draw(const CarLights* l, const C3D_Mtx* vp, const CarNeonView* v,
 	drawQuads(base, (int)(w - base), start, count, vp, gain);
 }
 
-// The quads `base` holds, `count[t]` vertices from `start[t]` in texture t,
-// drawn. The caller has counted them used: they stay for the GPU until this
-// half of the buffer comes round again.
+// Draws quads already in linear memory: count[t] vertices from start[t] in texture t.
+// The caller counts them as used, since the GPU reads them after this returns.
 static void drawQuads(FlareVert* base, int nv, const int start[LIGHTS_NTEX],
 		const int count[LIGHTS_NTEX], const C3D_Mtx* vp, const float gain[3]) {
 	GSPGPU_FlushDataCache(base, (u32)nv * sizeof(FlareVert));
@@ -1024,14 +938,8 @@ static void drawQuads(FlareVert* base, int nv, const int start[LIGHTS_NTEX],
 	// The flare textures are black-edged and drawn additive, testing depth
 	// against the car and the street without writing it.
 	C3D_DepthTest(true, GPU_GREATER, GPU_WRITE_COLOR);
-	// The vertex colours count 0x80 as full; carneon_light_env() doubles
-	// them back. Colour only: the GC's psModulate (0x801e4c54, the ePoly
-	// default) doubles alpha too,
-	// but its textures keep the PS2's halved alpha, which the PC's carry
-	// already doubled -- the flare textures here are 253..254 throughout --
-	// and the PC's shaders leave alpha alone (afx.c). Either way a flare's
-	// opacity is its row's A / 255. The light on the road is the PC's
-	// throughout: the whole bulb colour doubled, at half opacity.
+	// Vertex colours count 0x80 as full and carneon_light_env() doubles them back. Colour
+	// only: the PC's textures and shaders used here leave alpha as it is.
 	carneon_light_env(gain);
 	for (int t = 0; t < LIGHTS_NTEX; t++) {
 		if (!count[t])
@@ -1046,31 +954,28 @@ static void drawQuads(FlareVert* base, int nv, const int start[LIGHTS_NTEX],
 
 // ------------------------------------------------------- the world's lamps
 //
-// TASKS.md #323. Every streamed section with lamps carries a light flare pack
-// (chunk 0x80135100); while the section is loaded its header hangs off the
-// section's slot in DAT_803f50b0. eRenderWorldLightFlares (0x800cd1bc) -- in
-// game flow 6, the world, with light flares on (r13-0x74b8) -- finds the
-// drivable section under the view's eye (FindDrivableSection) and walks its
-// visible list: for each loaded section on it whose pack's box GetVisibleState
-// passes, every flare goes through eRenderLightFlare with intensity 1.0
-// (0x803221c8), its reflection's z as cached (0.0, 0x803221cc), the identity
-// for its matrix, no reflexion and the view's flareType. tools/flare_pack.py
-// lays the packs out flat in WORLD.NFSF.
+// Every streamed section with lamps has a pack of light flares (retail chunk
+// 0x80135100), laid out flat in WORLD.NFSF by tools/flare_pack.py. The packs of the
+// sections visible from the eye are drawn through flare() at full intensity (retail
+// eRenderWorldLightFlares, 0x800cd1bc).
 
 #define WFLARE_MAGIC    0x4653464Eu  // 'NFSF' little-endian
 #define WFLARE_VERSION  2
 #define WFLARE_HDR      0x30
 
+
+// The lamps of one section, with their bounding box.
 typedef struct {
 	u16 section, count;
-	u32 first;
+	u32 first;               // first WorldFlare
 	float lo[3], hi[3];
 } WorldPack;
 
+// One lamp.
 typedef struct {
 	float pos[3];
 	float dir[3];
-	u8 type, flags;          // LightFlareParameterIndicies' pair, FLARE_*
+	u8 type, flags;          // flare type (WFLARE_TYPE), FLARE_*
 	u16 section;
 	u32 hash;
 } WorldFlare;
@@ -1081,12 +986,13 @@ typedef struct {
 	float pos[3];            // its translation, which finds it in the section
 	u16 section;
 	u8 nA, nB;
-	u32 first;
+	u32 first;               // first WorldMark
 } WorldInst;
 
+// One flare marker on a prop, in world space.
 typedef struct {
 	float pos[3];
-	u8 type, pad[3];         // the ePositionMarker's
+	u8 type, pad[3];         // marker type; flare type is this + WPOOL_TYPE
 } WorldMark;
 
 _Static_assert(sizeof(WorldPack) == 32, "WORLD.NFSF's packs are 32 bytes");
@@ -1094,49 +1000,34 @@ _Static_assert(sizeof(WorldFlare) == 32, "WORLD.NFSF's flares are 32 bytes");
 _Static_assert(sizeof(WorldInst) == 20, "WORLD.NFSF's instances are 20 bytes");
 _Static_assert(sizeof(WorldMark) == 16, "WORLD.NFSF's marks are 16 bytes");
 
-// LightFlareParameterIndicies' pair for type 9 (0x80359128 + 9 * 8): row
-// 0x80358ff4 and none. Every lamp in L4RA is type 9; one of another type has
-// no row here and is not drawn (the open counts them).
+// The only lamp type in the L4RA map's packs, and its look (0x80358ff4). Lamps of any
+// other type are not drawn; opening the file logs how many there are.
 #define WFLARE_TYPE     9
 static const FlareParams kWorld = { 30, 30, 110, 100, 75, 110, 1.0f, 4.0f, 0.001f, 0.1f, 2 };
 
-// The light flare pool. DrawAScenery (0x80208fa4) takes a flare out of it
-// (eGetNextLightFlareInPool, 0x800cbc58) for each ePositionMarker of the model
-// it draws a scenery instance at in the player's view, view 1 or 2: a marker
-// of type 3 into the second pool, the rest into the first, WPOOL_SIZE each and
-// none once one is full. The flare is of type marker type + 10, at the
-// instance's matrix times the marker less the model's pivot (flare_pack.py
-// places them all); a type 3 faces out from the instance's translation across
-// the ground and is shaped by facing (flags 4), the rest are flags 2, drawn
-// whichever way they face. eRenderLightFlarePool (0x800cbdb0) draws both
-// pools in the main view after the world's lamps, and eResestLightFlarePool
-// (0x800cbf20) empties them at the end of eDisplayFrame -- so the road's
-// reflection, which asks for the second pool before the main view's scenery
-// has filled it, always finds it empty, and the port draws none there. (The
-// GameCube's sphere map takes the second pool too, eRenderLightFlarePool(view,
-// 0, 4); the port's env map is the PC's faces, which draw no flares.)
+// The light flare pool: flares on props (reflectors, cat's eyes, pole lamps). Each
+// marker on the model a prop is drawn with adds one flare, of type marker type +
+// WPOOL_TYPE. Type 13 lamps go in a second pool and are shaped by facing, the rest go in
+// the first and draw whichever way they face; a full pool drops the rest (retail
+// DrawAScenery 0x80208fa4, eRenderLightFlarePool 0x800cbdb0).
+// Only the main view draws them. Retail's reflection asks for the second pool before the
+// scenery has filled it, so it always finds it empty.
 #define WPOOL_SIZE      200
 #define WPOOL_TYPE      10        // the flare type of a marker of type 0
 #define WPOOL_TYPES     5         // 10..14, the rows below
 #define WPOOL_SPLIT     3         // the marker type the second pool takes
-// eRenderLightFlarePool skips a type 13 in the second pool -- the median
-// poles' lamps -- while the blink (0x8046d940) is off; eResestLightFlarePool
-// flips it each time the world time it adds up passes half a second.
+// The median poles' lamps blink, switching each time this many seconds pass (retail
+// eResestLightFlarePool, 0x800cbf20).
 #define WPOOL_BLINKER   13
 #define WPOOL_BLINK     0.5f
-// eRenderLightFlare's flareType 3: a flare of any type but 13 and 14 is lit
-// only inside the player's headlights, the cosine between the car's forward
-// axis (+0x88) and the way from the car (+0x58) to the flare at least
-// RainInTheHeadlights (0x8046f114), 0.96 -- 16 degrees either way -- its
-// intensity rising from 0 there to 1 dead ahead.
+// Reflectors (types below WPOOL_UNLIT) only show inside the player's headlights: within
+// this cosine of the car's forward axis (16 degrees), rising to full dead ahead
+// (RainInTheHeadlights, 0x8046f114).
 #define WPOOL_CONE      0.96f
-#define WPOOL_UNLIT     13        // types this and above draw at 1.0
+#define WPOOL_UNLIT     13        // this type and above always draw at 1.0
 
-// LightFlareParameterIndicies' rows for types 10..14 (0x80359128 + type * 8,
-// one row each; SPEED2.EXE's are the same): the amber reflectors (the
-// guardrails' and the cat's eyes'), the red (the post boots'), a blue one, the
-// median poles' amber lamp and a type 14 L4RA's props never name -- the flag
-// girl's flares' (#497, carlights_pool_flare()).
+// Looks of types 10..14: amber reflector (guardrails, cat's eyes), red (posts), blue,
+// the median poles' amber lamp, and the flag girl's flares (carlights_pool_flare()).
 static const FlareParams kPool[WPOOL_TYPES] = {
 	{ 10, 10, 110, 75, 0, 150, 1.0f, 2.7f, 0.001f, 0.1f, 2 },
 	{ 10, 10, 110, 0, 0, 150, 1.0f, 4.0f, 0.001f, 0.1f, 2 },
@@ -1145,19 +1036,20 @@ static const FlareParams kPool[WPOOL_TYPES] = {
 	{ 1, 10, 105, 26.5f, 0, 70, 1.0f, 1.0f, 0.07f, 0.07f, 2 },
 };
 
+// The loaded WORLD.NFSF; the four tables below point into it.
 static u8* s_wfile;
 static const WorldPack* s_wpacks;
 static const WorldFlare* s_wflares;
-static float* s_wreflZ;      // a lamp's eLightFlare +0x1c
+static float* s_wreflZ;      // each lamp's mirror image height, WREFL_UNSET at first
 static s16* s_wpackOf;       // section number -> its pack, -1 for none
 static int s_wnumbers;       // entries in s_wpackOf, s_wiFirst and s_wiCount
-static int s_wpeak[2];       // the most quads a view has drawn, for the log
+static int s_wpeak[2];       // the most quads drawn, main view and reflection, for the log
 static bool s_wfullLogged;
 static const WorldInst* s_winsts;
 static const WorldMark* s_wmarks;
 static u16* s_wiFirst;       // section number -> its first marked instance
 static u16* s_wiCount;       // and how many it has
-static CarLightsInstRef* s_wrefs;
+static CarLightsInstRef* s_wrefs;   // one per instance, the lookup callback's cache
 static u32 s_wmissing;       // marked instances their section did not have
 static int s_wpoolPeak;      // the most props' flares a view has drawn
 static CarLightsInstLod s_instLod;
@@ -1166,8 +1058,7 @@ static float s_blinkTime;
 static bool s_blink;
 static bool s_carSet;
 static float s_carPos[3], s_carFwd[3];
-// The pool's flares that are not a prop's (#497): FlagGirlFlareEffect::
-// TriggerEffect takes one from the first pool each update, type 14, flags 2.
+// Pool flares that belong to no prop: the flag girl's, set by carlights_pool_flare().
 #define WPOOL_EXTRA     4
 static struct { int type; float pos[3]; } s_wextra[WPOOL_EXTRA];
 static bool s_wextraOn[WPOOL_EXTRA];
@@ -1324,9 +1215,8 @@ bool carlights_world_open(const char* path) {
 	return true;
 }
 
-// eLightFlare +0x1c for lamp `i`: TopologyCoordinate::GetElevation under it,
-// and the lamp's height mirrored in that -- false while it is still to be
-// worked out and this frame's probes are spent.
+// Height of lamp `i`'s mirror image in the road under it, worked out once. False while it
+// is still unknown and this frame's ground probes are spent.
 static bool reflZ(u32 i, float* out) {
 	float z = s_wreflZ[i];
 	if (z == WREFL_UNSET) {
@@ -1344,16 +1234,14 @@ static bool reflZ(u32 i, float* out) {
 	return true;
 }
 
-// eRenderLightFlarePool(view, 0, 0), the main view's: both pools, flareType
-// 3, into `w` up to `end`. The pools are filled here as well, from the
-// instances in `sections` the last world_draw() drew. PORT: in the sections'
-// order and each one's instances in the pack's, where retail fills them in its
-// scenery tree's -- which is only seen past WPOOL_SIZE in a pool. Sets `*full`
-// when the buffer runs out; returns where it got to.
+// Adds the props' flares and the flag girl's to the main view, from `w` up to `end`;
+// returns where it got to and sets `*full` if the buffer ran out. PORT: instances go in
+// file order rather than retail's scenery tree order, which only shows once a pool
+// passes WPOOL_SIZE.
 static FlareVert* drawPool(FlareVert* w, FlareVert* end, const CarNeonView* v, float H,
 		const u16* sections, int n, bool* full) {
 	int used[2] = { 0, 0 };
-	// The flares put in the pool by hand (#497): unlit types, drawn at 1.0.
+	// The flag girl's flares: always lit, drawn at 1.0.
 	for (int i = 0; i < WPOOL_EXTRA; i++) {
 		if (!s_wextraOn[i])
 			continue;
@@ -1378,6 +1266,7 @@ static FlareVert* drawPool(FlareVert* w, FlareVert* end, const CarNeonView* v, f
 		for (u32 j = s_wiFirst[sec]; j < last; j++) {
 			const WorldInst* in = &s_winsts[j];
 			const int lod = s_instLod(sec, in->pos, &s_wrefs[j], s_instLodUd);
+			// -1 no such instance, 0 not drawn, 1 its A model, 2 its B.
 			if (lod < 0) {
 				s_wmissing++;
 				if (s_wmissing <= 8) {
@@ -1404,6 +1293,7 @@ static FlareVert* drawPool(FlareVert* w, FlareVert* end, const CarNeonView* v, f
 				if (pool && type == WPOOL_BLINKER && !s_blink)
 					continue;
 				float I = 1.0f;
+				// Reflectors are lit by the player's headlights alone.
 				if (type < WPOOL_UNLIT) {
 					if (!s_carSet)
 						continue;
@@ -1419,6 +1309,7 @@ static FlareVert* drawPool(FlareVert* w, FlareVert* end, const CarNeonView* v, f
 				}
 				float dir[3] = { 0.0f, 0.0f, 0.0f };
 				u32 fl = 2;
+				// The poles' lamps face outward from the prop's origin.
 				if (mk->type == WPOOL_SPLIT) {
 					fl = FLARE_SHAPED;
 					const float dx = mk->pos[0] - in->pos[0], dy = mk->pos[1] - in->pos[1];
@@ -1465,8 +1356,7 @@ void carlights_world_draw(const C3D_Mtx* vp, const CarNeonView* v, const u16* se
 			d[c] = 0.5f * (p->lo[c] + p->hi[c]) - v->eye[c];
 			half[c] = 0.5f * (p->hi[c] - p->lo[c]);
 		}
-		// The pack's own box, the lamps' and not their reflections' --
-		// reflexion or none, as retail asks it.
+		// The box of the lamps themselves, also in the reflection pass, as retail does.
 		if (!boxInView(d, half, v))
 			continue;
 		for (u32 j = 0; j < p->count; j++) {
@@ -1533,24 +1423,15 @@ void carlights_world_draw(const C3D_Mtx* vp, const CarNeonView* v, const u16* se
 
 // ------------------------------------------------- the projected headlight
 //
-// FUN_005c2ae0 (SPEED2.EXE; eUpdateHeadlightCamera, Speed.elf 0x801d7460, on
-// the GameCube) puts view 9's camera on the player's car in a race: at the
-// car's position (+0x50, the GameCube's +0x48) raised 0.75 m up its own up
-// axis, looking along its forward tipped 0.1 down, with world up for up; near
-// 1 and far 100 (no matter here: the beam takes x, y and w alone), and a FOV
-// of 2.5 rad, 143 degrees. The GameCube's is the same code with its own
-// numbers -- 2 m ahead, 4 m up, 0.8 down, 80 degrees -- which throw a short
-// pool the car hides from its own chase camera; the PC's lies low and flat
-// and reaches out past the bonnet to the clip's 50 m.
+// The player's headlight beam, thrown onto the world as a projected texture. The
+// projector sits HL_EYE_UP above the car's origin, looking along its forward axis tipped
+// slightly down. These are the PC's numbers (SPEED2.EXE FUN_005c2ae0, FUN_005c7ec0); the
+// GameCube's aim steeply down and give a short pool the car hides from its own camera.
 //
-// The projection is the PC's (FUN_005c7ec0 for views 9 and 10): x' = cot(fov/2)
-// x, y' = -cot(0.6002 fov/2) y and w = z, in EA's view space (x right, y down,
-// z ahead); then FUN_005bdaa0's bias, 0.5 with
-// no scale: s w = x' + w/2, t w = y' + w/2. The texture covers the middle half
-// of the frustum each way, and HEADLIGHTS' top row, its bright notched edge,
-// falls on the frustum's lower side -- the road just ahead, the way
-// 2PLAYERHEADLIGHT1 lies on the road with its notch toward the car. The
-// PICA's V runs up the texture, so t here is 1 minus the PC's.
+// Projector space is x right, y down, z ahead (= w). The texture lookup is
+//   s w = cot(fov/2) x + w/2,  t w = w/2 + cot(fovY/2) y
+// so the texture covers the middle half of the frustum each way. The PICA's V runs up
+// the texture, so t here is 1 minus the PC's.
 #define HL_EYE_AHEAD    0.0f          // SPEED2.EXE 0x7a27b0
 #define HL_EYE_UP       0.75f         // 0x7a27b4
 #define HL_DROP         0.1f          // 0x7a27c0
@@ -1559,11 +1440,13 @@ void carlights_world_draw(const C3D_Mtx* vp, const CarNeonView* v, const u16* se
 #define HL_BIAS         0.5f          // 0x80052c / 0x800530
 #define HL_CLIP_SCALE   0.005f        // 0x79bfc0
 #define HL_CLIP_OFF     0.5f          // 0x784260
-// Where the clip ramp is above zero under linear filtering: from texel 32's
-// centre to texel 48's, as distances along the beam.
+// The beam's near and far distances: where the clip ramp is above zero under linear
+// filtering.
 #define HL_NEAR (((HL_CLIP_FIRST - 0.5f) / HL_CLIP_W - HL_CLIP_OFF) / HL_CLIP_SCALE)
 #define HL_FAR  (((HL_CLIP_END + 0.5f) / HL_CLIP_W - HL_CLIP_OFF) / HL_CLIP_SCALE)
 
+// Writes a row of a world-to-projector transform: axis a * ka + b * kb, taken relative
+// to `eye`, plus the constant `add`.
 static void hlRow(float out[4], const float a[3], float ka, const float b[3], float kb,
 		const float eye[3], float add) {
 	float d = 0.0f;
@@ -1589,7 +1472,7 @@ bool carlights_headlight(const CarLights* l, const float rot[3][3], const float 
 		return false;
 	for (int c = 0; c < 3; c++)
 		z[c] /= zl;
-	// eCreateLookAtMatrix's axes: right = ahead x up, down = ahead x right.
+	// Look-at axes: right = ahead x world up, down = ahead x right.
 	float x[3] = { z[1], -z[0], 0.0f };
 	const float xl = sqrtf(dot3(x, x));
 	if (xl < 1e-4f)
@@ -1614,9 +1497,8 @@ bool carlights_headlight(const CarLights* l, const float rot[3][3], const float 
 	hlRow(out->planes[3], z, ay, y, -1.0f, eye, 0.0f);
 	hlRow(out->planes[4], z, 1.0f, none, 0.0f, eye, -HL_NEAR);
 	hlRow(out->planes[5], z, -1.0f, none, 0.0f, eye, HL_FAR);
-	// And the corners of the part of it HEADLIGHTS has colour in: |x'| =
-	// ax d s_beamExtS, |y'| = ay d s_beamExtT at d = HL_NEAR and HL_FAR along
-	// z. model3d.c scissors the beam's pass to their box on screen (#412).
+	// Corners of the part of the frustum the texture has colour in; model3d.c scissors
+	// the beam's pass to their box on screen.
 	for (int i = 0; i < 8; i++) {
 		const float d = (i & 4) ? HL_FAR : HL_NEAR;
 		const float ex = ax * s_beamExtS, ey = ay * s_beamExtT;
@@ -1624,9 +1506,8 @@ bool carlights_headlight(const CarLights* l, const float rot[3][3], const float 
 		for (int c = 0; c < 3; c++)
 			out->corners[i][c] = eye[c] + d * (z[c] + sx * x[c] + sy * y[c]);
 	}
-	// HeadlightColor is the bulb / 128 (0x787af0), the whole +0x380 as
-	// carlights_dynamic() reads it; the TEV takes half of it, the bulb / 255
-	// to within a step, and doubles back (model3d.c hlStages()).
+	// The whole bulb colour, as carlights_dynamic() uses it (model3d.c's hlStages()
+	// handles the scaling).
 	const u8* bulb = l && l->set ? l->beam : kDefaultBulb;
 	out->colour = 0xFF000000u | ((u32)bulb[2] << 16) | ((u32)bulb[1] << 8) | bulb[0];
 	out->beam = &s_tex[TEX_BEAM];

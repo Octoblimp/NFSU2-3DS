@@ -4,7 +4,8 @@
 #include <stdlib.h>
 #include <string.h>
 
-// See trackpath.h for where the file lives and where every offset came from.
+// Loads the trigger zones and answers "which zone of this type is the car in".
+// See trackpath.h for the file and its record.
 #define TP_CONTAINER_TYPE 0x80034147u // TrackPathManager::Loader's magic
 #define TP_ZONE_CHUNK     0x0003414Au // the zone list
 #define TP_MAX_ZONES      4096        // the shipped L4RA file has 671
@@ -14,8 +15,8 @@
 _Static_assert(sizeof(TrackPathZone) == TPZ_HEADER_BYTES,
 	"TrackPathZone must match the shipped record head");
 
-// Speed.elf 0x8036FD14. The order is the enum, and FixupPointers' loop bound
-// (`cmpwi r10, 0x14`) is what says the enum stops at 20.
+// Retail's own names, in enum order [Speed.elf 0x8036FD14]. FixupPointers' loop
+// bound (`cmpwi r10, 0x14`) is what says the enum stops at 20.
 static const char* const kTypeNames[TPZ_TYPE_COUNT] = {
 	"NO_WRONG_WAY", "WRONG_WAY", "RESET", "RESET_TO_POINT", "GUIDED_RESET",
 	"TUNNEL", "OVERPASS", "OVERPASS_SMALL", "DRIFT_GATE", "DRIFT_HOT_SPOT",
@@ -32,9 +33,9 @@ struct TrackPaths {
 	u8* blob;   // the 0x3414A payload, nothing else
 	u32 bytes;
 	int count;
-	// TrackPathManager::FixupPointers' +0x448 table: the first zone of each
-	// type, with the list's end in the extra slot so FindZone's [type+1] read
-	// needs no special case for the last type.
+	// The first zone of each type, with the list's end in the extra slot, so
+	// type + 1 always gives where a type ends [TrackPathManager::FixupPointers'
+	// +0x448 table].
 	const u8* typeBegin[TPZ_TYPE_COUNT + 1];
 	int typeCount[TPZ_TYPE_COUNT];
 };
@@ -43,16 +44,16 @@ static u32 rd32le(const u8* p) {
 	return (u32)p[0] | ((u32)p[1] << 8) | ((u32)p[2] << 16) | ((u32)p[3] << 24);
 }
 
-// bBoundingBoxIsInside (Speed.elf 0x8005D76C), with retail's own slack of 0 at
-// the one call site that matters (FindZone passes 0.0f).
+// Whether (x, y) is in the zone's box, edges included [bBoundingBoxIsInside,
+// Speed.elf 0x8005D76C, with the slack of 0 FindZone passes].
 static bool boxHas(const TrackPathZone* z, float x, float y) {
 	return x >= z->bbMin[0] && x <= z->bbMax[0] &&
 	       y >= z->bbMin[1] && y <= z->bbMax[1];
 }
 
-// bIsPointInPoly (Speed.elf 0x8005DB24), instruction for instruction: the
-// crossing-number test, with the edge taken as half-open in Y so a point
-// exactly on a horizontal boundary belongs to one polygon and not both.
+// Whether a point is inside a polygon of `n` XY pairs, by counting crossings
+// [bIsPointInPoly, Speed.elf 0x8005DB24]. An edge is half-open in Y, so a point
+// exactly on a shared horizontal boundary belongs to one polygon, not both.
 //
 // The divide needs no guard: the branch above it is only taken when one of
 // v[i].y, v[j].y is <= py and the other is strictly > py, so they differ.
@@ -78,8 +79,8 @@ TrackPaths* trackpath_open(const char* path, void (*log)(const char* msg)) {
 
 	FILE* f = fopen(path, "rb");
 	if (!f) {
-		// Expected on a card packed before this build: TRACKS/ROUTESL4RA is a
-		// new copy step. Free roam keeps working, it just has no triggers.
+		// Not fatal: a game folder copied without TRACKS/ROUTESL4RA still has
+		// free roam, just with no triggers.
 		if (log) {
 			snprintf(line, sizeof(line), "trackpath: no %s -- triggers off", path);
 			log(line);
@@ -96,9 +97,8 @@ TrackPaths* trackpath_open(const char* path, void (*log)(const char* msg)) {
 		return NULL;
 	}
 
-	// The same flat {u32 type, u32 size} walk eventdb_load() does: top level
-	// for the container, then its body for the zone chunk. Only the one
-	// payload is ever read.
+	// Walk the flat {u32 type, u32 size} list for the container, then its body
+	// for the zone chunk. Only that one payload is read.
 	long payload = -1;
 	u32 payloadSize = 0;
 	long off = 0;
@@ -169,10 +169,8 @@ TrackPaths* trackpath_open(const char* path, void (*log)(const char* msg)) {
 	fclose(f);
 	tp->bytes = payloadSize;
 
-	// Validate the whole walk before trusting any of it. A record that lies
-	// about its stride would otherwise send the per-frame search off the end
-	// of the buffer, and the file is the user's own copy of a retail asset --
-	// not something to take on faith.
+	// Check the whole list before trusting any of it: a record with a wrong
+	// stride would send the per-frame search off the end of the buffer.
 	u32 p = 0;
 	int n = 0;
 	u32 prevType = 0;
@@ -212,8 +210,8 @@ TrackPaths* trackpath_open(const char* path, void (*log)(const char* msg)) {
 	}
 	tp->count = n;
 
-	// FixupPointers (0x80201DC4): one forward pass, because the list is sorted
-	// by type. A type with no zones gets begin == end and never matches.
+	// Index the list by type [FixupPointers, 0x80201DC4]. One forward pass will
+	// do because it is sorted by type. A type with no zones gets begin == end.
 	{
 		const u8* cur = tp->blob;
 		const u8* end = tp->blob + tp->bytes;

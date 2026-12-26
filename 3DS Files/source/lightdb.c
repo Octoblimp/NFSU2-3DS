@@ -1,5 +1,6 @@
-// See lightdb.h. The file layout is documented at the top of
-// tools/lightdb_pack.py.
+// Street-lamp lookup for car lighting: loads WORLD.NFSL and answers "which
+// lights reach this point, and how strongly". See lightdb.h; the file layout is
+// documented at the top of tools/lightdb_pack.py.
 #include "lightdb.h"
 #include "vaabb.h"
 
@@ -10,6 +11,7 @@
 
 #define NFLD_MAGIC   0x444C464Eu  // 'NFLD' little-endian
 #define NFLD_VERSION 1
+// Record sizes in the file, in bytes, and the largest file accepted.
 #define NFLD_HDR     0x20
 #define NFLD_PACK    16
 #define NFLD_NODE    VAABB_NODE
@@ -20,11 +22,12 @@
 // while the count is at most 9).
 #define STATIC_MAX 10
 
+// One streamed section's lights and the slice of the node table that is its tree.
 typedef struct {
-	u16 section;
+	u16 section;     // retail section number (letter * 100 + n)
 	u16 nodes;
-	u32 firstNode;
-	u32 firstLight;
+	u32 firstNode;   // into LightDb.nodes; the pack's root
+	u32 firstLight;  // into LightDb.lights; leaf items count from here
 	u32 lights;
 } LightPack;
 
@@ -147,9 +150,9 @@ void lightdb_query_reset(LightDbQuery* q) {
 	q->n = 0;
 }
 
-// QueryLightHelper (0x800c9d00) for an omni or a spot. Its type-0 branch
-// keeps the ambient lights aside in the query, which elSetupLights never
-// reads (and L4RA ships none), so they are not kept here.
+// Adds one omni or spot light to the query if it is on and reaches `pos`
+// (retail QueryLightHelper, 0x800c9d00). Retail also keeps ambient lights aside,
+// but nothing reads them and L4RA ships none, so they are dropped here.
 void lightdb_query_light(LightDbQuery* q, const LightDbLight* L, const float pos[3]) {
 	if (L->state != 1)
 		return;
@@ -197,8 +200,8 @@ void lightdb_hit_colour(const LightDbQuery* q, int i, const float pos[3], float 
 	const LightDbLight* L = q->light[i];
 	float s = 1.0f;
 	if (L->type == LIGHTDB_TYPE_SPOT) {
-		// bSin(cone / 2 + pi/2), the cosine of the half-angle, through bSin's
-		// 16-bit angle (Speed.elf 0x8005930c: (int)(rad * 10430.378)).
+		// The cosine of the cone's half-angle, as bSin(cone / 2 + pi/2) through
+		// bSin's 16-bit angle (Speed.elf 0x8005930c: (int)(rad * 10430.378)).
 		const float rad = L->cone * 0.5f + 1.5707964f;
 		const u16 a = (u16)(int)(rad * 10430.378f);
 		const float cosCut = sinf((float)a * (2.0f * (float)M_PI / 65536.0f));

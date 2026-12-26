@@ -22,8 +22,7 @@ open, a section and the textures it is the first to use sit together, and the
 two are one read.
 
 Why compressed, and why LZ4 by default. The world reads at about 4.2 MB/s on
-Azahar, and the hardware's SD is the reason the user asked for this to be
-minded. LZ4-HC packs the sections to about 43% and the bank to about 42%
+Azahar, and a real SD card is the slower case to plan for. LZ4-HC packs the sections to about 43% and the bank to about 42%
 (zlib-9: 34%), and decodes at a cost the ARM11 can ignore; inflate is several
 times slower per byte on that core, enough to eat what its smaller reads save
 unless it overlaps the reads (P6). The codec is chosen per blob, so `--codec
@@ -108,6 +107,7 @@ BANK_NAME, BANK_MAGIC, BANK_HDR, BANK_REC = "WORLD.NFSB", b"NFSB", 0x40, 0x20
 NFSC_MAGIC, NFSC_HDR, VERTEX_SIZE = b"NFSC", 0x40, 32
 
 
+# The TRACKS/L4RA folder on Azahar's emulated SD card.
 def default_dir():
     appdata = os.environ.get("APPDATA", "")
     return os.path.join(appdata, "Azahar", "sdmc", "nfsu2data", "TRACKS", "L4RA")
@@ -148,6 +148,7 @@ def encode(data, codec):
 
 
 def decode(data, codec, raw):
+    """The `raw` original bytes of a blob encode() stored."""
     if codec == CODEC_STORE:
         return bytes(data)
     if codec == CODEC_ZLIB:
@@ -156,6 +157,7 @@ def decode(data, codec, raw):
 
 
 def read_index(path):
+    """WORLD.NFSX as (its bytes, the section names in record order)."""
     blob = open(path, "rb").read()
     if blob[:4] != INDEX_MAGIC or struct.unpack_from("<I", blob, 0x0c)[0] != INDEX_REC:
         sys.exit("%s is not a v2 world index" % path)
@@ -168,14 +170,15 @@ def read_index(path):
 
 
 def read_bank(path):
+    """WORLD.NFSB as (open file, its header and tables' bytes, texture hashes,
+    [(file offset, size)] of each texture's mip chain)."""
     f = open(path, "rb")
     hdr = f.read(BANK_HDR)
     if hdr[:4] != BANK_MAGIC or struct.unpack_from("<I", hdr, 0x0c)[0] != BANK_REC:
         sys.exit("%s is not a texture bank" % path)
     n, payload = struct.unpack_from("<2I", hdr, 8)[0], struct.unpack_from("<I", hdr, 0x10)[0]
     recs = f.read(n * BANK_REC)
-    # The texture-animation table (track_pack.py, TASKS.md #326) rides with
-    # the records; its length is the header's +0x20, zero in an older bank.
+    # The texture-animation table (track_pack.py) rides with the records; its
     recs += f.read(struct.unpack_from("<I", hdr, 0x20)[0])
     hashes, spans = [], []
     for i in range(n):
@@ -187,6 +190,7 @@ def read_bank(path):
 
 
 def build(world_dir, codec, verbose):
+    """Writes WORLD.NFSZ next to the loose files and returns its path."""
     index_blob, names = read_index(os.path.join(world_dir, INDEX_NAME))
     bank_f, bank_table, hashes, tex_spans = read_bank(os.path.join(world_dir, BANK_NAME))
     by_hash = {h: i for i, h in enumerate(hashes)}
@@ -200,6 +204,8 @@ def build(world_dir, codec, verbose):
     out_path = os.path.join(world_dir, ARCHIVE_NAME)
     tmp_path = out_path + ".tmp"
     out = open(tmp_path, "wb")
+    # Leave room for the header and tables; they are written last, once every
+    # offset is known.
     out.write(b"\0" * data_off)
     sec_entries = [b"\0" * SEC_ENTRY] * n_sec
     tex_entries = [None] * n_tex
@@ -253,6 +259,7 @@ def build(world_dir, codec, verbose):
         if verbose:
             print("  %-6s %8d -> %8d B, %d piece(s), span %d" %
                   (name, len(blob), sum(comp), len(pieces), span))
+    # Then the textures no section uses.
     for t in range(n_tex):
         if tex_entries[t] is None:
             put_texture(t)

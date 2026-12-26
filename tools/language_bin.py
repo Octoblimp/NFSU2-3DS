@@ -2,23 +2,18 @@
 """
 Decoder for NFSU2's LANGUAGES/*.bin string tables (bChunk type 0x00039000).
 
-Format confirmed via:
-  - tools/bin_unpack.py chunk walk on PC Files/LANGUAGES/English.bin (single
-    0x39000 leaf, 250416 bytes).
-  - Cross-checked against yugecin/nfsu2-re (community RE project,
-    nfsu2-re-binfiles/main.c's read_language_strings()), which documents the
-    exact struct layout from a live decompile of the game's own loader.
-  - Independently verified: the wchar remap table's non-identity entries
-    matched byte-for-byte against our own hex dump of the file before
-    consulting the reference source. Note they are NOT Windows-1252: English
-    .bin uses 0x81 -> U+2019, 0x82 -> U+2122, 0x83 -> U+2013, 0x84 -> U+201D,
-    0x86 -> U+2026, 0x87 -> U+201C, 0x88 -> U+201E, 0x89-0x8C -> four Hangul
-    syllables, and 0xA9/0xAE/0xD1 mapped to themselves. 16 non-zero entries in
-    all, affecting 62 of the 3925 strings.
-  - Spot-checked against extracted/fng_parsed/LS_Demo_Legal.json: the legal
-    screen's third String widget carries stringHash=2531555110 (0x96e47726)
-    with a literal UTF-16LE fallback string embedded in its "St" tag; the
-    same hash resolves via this decoder to byte-identical English.bin text.
+Sources for the format:
+  - the chunk walk of PC Files/LANGUAGES/English.bin (tools/bin_unpack.py): a
+    single 0x39000 leaf;
+  - yugecin/nfsu2-re (community RE project), read_language_strings() in
+    nfsu2-re-binfiles/main.c, which documents the struct layout;
+  - a check against the legal screen's .fng, whose string widget carries both a
+    hash and its literal text: the hash resolves here to the same text.
+
+The wchar remap table is NOT Windows-1252. English.bin uses 0x81 -> U+2019,
+0x82 -> U+2122, 0x83 -> U+2013, 0x84 -> U+201D, 0x86 -> U+2026, 0x87 -> U+201C,
+0x88 -> U+201E, 0x89-0x8C -> four Hangul syllables, and 0xA9/0xAE/0xD1 mapped to
+themselves.
 
 Struct layout (all fields little-endian, offsets relative to the start of
 the 0x39000 leaf's payload, i.e. right after its 8-byte {type,size} chunk
@@ -39,11 +34,9 @@ header):
         int32_t  stringOffset;      // relative to stringsOffset
     };
     // strings blob at stringsOffset: back-to-back NUL-terminated strings,
-    // stored raw-byte (not UTF-16). The wchar table IS the encoding for those
-    // bytes -- an earlier version of this note called it a mere font-glyph
-    // remap you could ignore, and that is what left the port rendering
-    // "EA GAMES<0x82> TRAX" as "EA GAMES? TRAX" (TASKS.md #128). Decode
-    // through it, as decode_string() below and source/langbin.c both do.
+    // stored raw-byte (not UTF-16). The wchar table IS the encoding of those
+    // bytes, so decode through it, as decode_string() below and
+    // source/langbin.c both do; skipping it loses the TM signs and quotes.
 """
 import struct
 import sys
@@ -63,6 +56,7 @@ def find_leaf_0x39000(data: bytes):
 
 
 class LanguageTable:
+    """One language's strings, decoded and looked up by hash with get()."""
     def __init__(self, payload: bytes):
         wchar_table_off, num_strings, table_off, strings_off = \
             struct.unpack_from("<4I", payload, 0)

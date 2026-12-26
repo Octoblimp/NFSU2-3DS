@@ -1,31 +1,20 @@
-// See smokeable.h. The file layout is documented at the top of
-// tools/smokeable_pack.py.
+// The props a car can knock over; see smokeable.h. The file layout is documented at the top
+// of tools/smokeable_pack.py. Addresses are Speed.elf's.
 //
-// What is retail's and what is not:
-//   * Conversion, the anchor, the impulses, the damping modes, sleeping, the
-//     timers and the clearing away are Speed.elf's, with its numbers (below).
-//   * PORT: a prop meets the ground as its box's corners against the plane the
-//     topology gives under its centre of gravity, once a frame, where retail
-//     runs its GJK polytope through the world's collision geometry. The
-//     contact is Contact::CollisionImpulse's: the larger of the two bounces
-//     and frictions, the minimum impulse, the scrape ramp.
-//   * PORT: against the walls it is a footprint through world_collide_coord,
-//     the cars' wall test, its speed into the wall taken away; props do not
-//     meet each other, and IsCarSmokeableWallContact has no counterpart.
-//   * PORT: the drawn prop is the section's own scenery instance moved by a
-//     matrix (model3d_draw_instance), so a prop goes when its section
-//     unloads; retail's has its own model and outlives it.
-//   * No pieces, as in retail (TASKS.md #517): Smokeable::Break (GC
-//     0x801D4DA0, PC 0x5AE000) swaps a prop for its info's +0x8C pieces
-//     ("<model>_CHILD1"), but only once its break strength (GC +0x148, PC
-//     +0x154) reads -1. Init sets that to 0 and ConsiderImpulse wears it down
-//     only while it is non-zero; no other code in either exe writes it, so
-//     no prop ever breaks (13 L4RA infos list a piece, with no info for it).
-//   * The emitters are retail's: the SmokeableInfo's two groups (+0x84 when
-//     the anchor gives, +0x88 when it wakes) copied by Init, started by
-//     ActivateAnchorEmitters and Awaken, carried by ServiceEmitters (afx.c).
-//   * The prop's own contacts with the world go to the impulse hooks
-//     (carsim_prop_world_impulse), so the collision sounds hear them.
+// Conversion, anchors, impulses, damping, sleeping, timers and clearing away follow retail,
+// with its numbers.
+//
+// PORT:
+// - Against the ground a prop is its box's corners against one plane, the ground under its
+//   centre of gravity, probed once a frame. Retail runs GJK against the world's collision
+//   geometry. The impulse is Contact::CollisionImpulse's.
+// - Against walls it is a footprint through the cars' wall test (world_collide_coord).
+//   Props do not collide with each other.
+// - A loose prop is drawn as its section's scenery instance moved by a matrix, so it
+//   disappears when its section unloads. Retail's has its own model and outlives it.
+//
+// Props never break into pieces, in retail either: Smokeable::Break (0x801D4DA0) exists, but
+// nothing ever sets the break strength it waits for.
 #include "smokeable.h"
 #include "model3d.h"
 #include "topology.h"   // TOPO_COORD_PROP
@@ -35,14 +24,15 @@
 #include <stdlib.h>
 #include <string.h>
 
+// The WORLD.NFSK file: magic, version, and the sizes of its header and records.
 #define NFSK_MAGIC   0x4B53464Eu  // 'NFSK' little-endian
 #define NFSK_VERSION 3
 #define NFSK_HDR     0x20
 #define NFSK_INFO    0x90
 #define NFSK_SPAWNER 0x50
-#define NFSK_MAX     (1u * 1024 * 1024)
+#define NFSK_MAX     (1u * 1024 * 1024)   // refuse anything bigger
 
-// Retail's numbers.
+// Retail's numbers, in metres, seconds and kilograms. The names are where they come from.
 #define SMK_POOL          32               // ConvertToSmokeable's slot pool
 #define SMK_MAX_STEP      (1.0f / 60.0f)   // SmokeableMaximumTimeStep (r13-0x68BC)
 #define SMK_LIFT_SHRINK   0.2f             // ZOffsetShrinkSpeed (r13-0x68B8), m/s
@@ -50,83 +40,84 @@
 #define SMK_GRAVITY       9.8f             // ComputeAuxiliaries (0x801D5054)
 #define SMK_FAST          2.0f             // CheckDampingSuitability (0x801D4EB4): mode 0 above
 #define SMK_SLOW          0.8f             //   mode 1 above, mode 2 below
-#define SMK_DAMP          0.95f            //   mode 1's momentum scale
-#define SMK_CAR_SETTLE    0.1f             //   s since a car before mode 2; ConsiderSleeping's too
+#define SMK_DAMP          0.95f            //   momentum scale of mode 1, per substep
+#define SMK_CAR_SETTLE    0.1f             //   s since a car's touch before mode 2, or sleep
 #define SMK_SLEEP_SPEED   0.1f             // ConsiderSleeping (0x801D4A84)
-#define SMK_SLEEP_TOUCH   0.025f           //   s in contact first
-#define SMK_REVERT        2.0f             // CheckTimers (0x801D45A8): unwoken, back to a virgin
+#define SMK_SLEEP_TOUCH   0.025f           //   s in contact before it may sleep
+#define SMK_REVERT        2.0f             // CheckTimers (0x801D45A8): s before an unwoken prop reverts
 #define SMK_THINK_MASK    0x7F             // SmokeableThink (0x801D21A8): every 128 frames
 #define SMK_THINK_PHASE   0x4D
-#define SMK_FREE_LOW      10               // DeleteFarAway: the far pass under this many free
-#define SMK_FREE_CRITICAL 4                //   and at once, nearer, under this
-#define SMK_FAR           300.0f
-#define SMK_FAR_CRITICAL  20.0f
-#define SMK_NEAR          120.0f
+#define SMK_FREE_LOW      10               // DeleteFarAway: start clearing under this many free slots
+#define SMK_FREE_CRITICAL 4                //   under this, every frame and from much nearer
+#define SMK_FAR           300.0f           //   cleared beyond this
+#define SMK_FAR_CRITICAL  20.0f            //   the same when critical
+#define SMK_NEAR          120.0f           //   cleared beyond this once SMK_OLD
 #define SMK_OLD           15.0f            //   s since it woke
-#define SMK_BOUNCE        0.10f            // Contact: the ground's, the larger of the two
+#define SMK_BOUNCE        0.10f            // Contact: the ground's; the larger of it and the prop's
 #define SMK_FRICTION      0.30f
 #define SMK_WALL_BOUNCE   0.05f
 #define SMK_MIN_J         0.30f            // MinimumContactImpulseFactor
-#define SMK_SCRAPE        1.00f            // MaxFrictionScrapeSpeed
+#define SMK_SCRAPE        1.00f            // MaxFrictionScrapeSpeed: full friction from this slip
 #define SMK_MAX_J         1000.0f          // RigidBody::ApplyImpulse's clamps
 #define SMK_MAX_L         10.0f
 
-// PORT: how near the ground counts as still touching it (Collision objects
-// persist between steps in retail), how high above the box the plane probe
-// looks, and the kerb a prop's wall band starts above.
+// PORT: how near the ground still counts as touching it, how far above the box the ground
+// probe starts, and the kerb height a prop's wall band starts above.
 #define SMK_TOUCH_MARGIN  0.02f
 #define SMK_PROBE_ABOVE   1.0f
 #define SMK_KERB          0.2f
-#define SMK_CELL          64.0f            // the spawner grid
-#define SMK_STEP_TRAVEL   0.1f             // #329: the most a box point moves a substep
+#define SMK_CELL          64.0f            // side of a spawner grid cell
+#define SMK_STEP_TRAVEL   0.1f             // the most a point of the box moves in one substep
 #define SMK_MAX_STEPS     16
 
+// A kind of prop, from the track's SmokeableInfo table. Vectors are in the model's axes.
 typedef struct {
 	u32   hash;
 	float mass, invMass;
-	float invI[3][3];
-	float cg[3], lo[3], hi[3];
-	float anchor, lifetime, bounce, friction;
+	float invI[3][3];            // inverse inertia
+	float cg[3], lo[3], hi[3];   // centre of gravity from the model's origin; the box from the cg
+	float anchor, lifetime, bounce, friction;   // lifetime in s after waking, 0 forever
 	u32   flags;
 	char  name[24];
-	u32   emitAnchor;    // +0x84, the emitter group the anchor's giving starts
-	u32   emitAwaken;    // +0x88, the one waking starts
-	u8    category;      // +0xD8, MatchSmokeableCategory's
+	u32   emitAnchor;    // emitter group started when the anchor gives (info +0x84)
+	u32   emitAwaken;    // the one started when it wakes (+0x88)
+	u8    category;      // MatchSmokeableCategory's (+0xD8)
 } SmkInfo;
 
+// One prop's place in the world. World space, metres.
 typedef struct {
 	u16   section, info;
 	u32   id;
-	float rot[3][3];     // the matrix's rows: the model's axes, world
-	float pos[3];        // its translation, the scenery instance's
-	float lo[3], hi[3];  // the virgin's box, world
-	// The scenery instance that draws it, looked up as its section came in.
+	float rot[3][3];     // rows: the model's axes
+	float pos[3];        // the scenery instance's translation
+	float lo[3], hi[3];  // the virgin's box
+	// The scenery instance that draws it, looked up when its section loads.
 	u32      serial;     // world_section_serial() it was found under, 0 none
 	Model3D* model;
 	u32      inst;
-	bool     found;
-	bool     hidden;     // out of its section's own draw
-	bool     disabled;   // SmokeableSpawnerDisabledBits
+	bool     found;      // model and inst are valid
+	bool     hidden;     // the instance is out of its section's own draw
+	bool     disabled;   // already converted (SmokeableSpawnerDisabledBits), or a bad record
 } SmkSpawner;
 
+// A loose prop. The +0x offsets are retail's Smokeable's.
 typedef struct {
 	bool       used;
 	int        spawner;
-	CarSimProp b;
-	float      rot0[3][3];  // the spawner's axes, orthonormal: what the draw turns from
+	CarSimProp b;           // the rigid body, shared with the car contacts
+	float      rot0[3][3];  // the spawner's axes, orthonormal: the pose the model is baked in
 	float      lift;        // +0x15C: how far the body sits above where it is drawn
-	float      gravity;     // RigidBody +0x14C
-	int        mode;        // +0x4F0, CheckDampingSuitability's last
-	bool       colliding;   // +0x16
-	bool       touching;    // +0x14: a car this frame
-	float      born, woke, lastCar, touchSince;  // the clock, s; woke < 0 never
-	float      gp[3], gn[3];  // the ground plane under it, the last probe's
-	bool       gHit;
+	float      gravity;     // m/s^2, 0 while it settles
+	int        mode;        // damping mode 0..2, see auxiliaries() (+0x4F0)
+	bool       colliding;   // against the ground, a wall or a car (+0x16)
+	bool       touching;    // a car touched it this frame (+0x14)
+	float      born, woke, lastCar, touchSince;  // clock times, s; woke < 0 for never
+	float      gp[3], gn[3];  // the ground plane under it, a point and the normal
+	bool       gHit;        // the plane is valid
 	float      radius;      // half its box's diagonal
-	u8*        mask;        // the batches drawing its instance
-	// Its emitter copies (Smokeable +0x4DC, +0x4E4), afx.c's handles, and
-	// +0x4EC: 1 once the anchor's have started, 2 once they have their
-	// velocity.
+	u8*        mask;        // bit per model batch: the ones that draw its instance
+	// Its emitters' afx.c handles (+0x4DC, +0x4E4). anchorState (+0x4EC) is 0 before the
+	// anchor gives, 1 once its emitters have started, 2 once they have their velocity.
 	s16        fxAnchor[AFX_PROP_EMITTERS], fxAwaken[AFX_PROP_EMITTERS];
 	int        nAnchor, nAwaken;
 	int        anchorState;
@@ -138,15 +129,15 @@ struct Smokeables {
 	int         infoCount;
 	SmkSpawner* sp;
 	int         spCount;
-	// The spawners by where they are: SMK_CELL cells over their boxes.
+	// A grid over the spawners' boxes; cell c's are cellList[cellStart[c]..cellStart[c + 1]).
 	float       gx0, gy0;
 	int         gnx, gny;
 	u16*        cellStart;  // gnx * gny + 1
 	u16*        cellList;
 	SmkProp     prop[SMK_POOL];
-	float       clock;
+	float       clock;      // s since the world opened
 	u32         frame;
-	u32         serial;     // the last prop's, for colsfx.c
+	u32         serial;     // last given to a prop, so colsfx.c can tell them apart
 	Afx*        afx;
 	SmokeableStats st;
 };
@@ -198,12 +189,13 @@ static void clampLen3(float* v, float max) {
 	}
 }
 
+// Logs a line.
 static void say(const Smokeables* s, const char* msg) {
 	if (s && s->log)
 		s->log(msg);
 }
 
-// Gram-Schmidt over the rows, as RigidBody keeps its matrix orthonormal.
+// Makes the rows orthonormal again (Gram-Schmidt), as integration lets them drift.
 static void orthonormalise(float r[3][3]) {
 	float l = len3(r[0]);
 	if (l < 1e-6f) {
@@ -225,7 +217,7 @@ static void orthonormalise(float r[3][3]) {
 	cross3(r[0], r[1], r[2]);
 }
 
-// The prop's world inverse inertia applied to `v` (carsim.c's twin).
+// Applies the prop's world-space inverse inertia to `v`.
 static void invInertiaWorld(const CarSimProp* p, const float* v, float* o) {
 	float b[3], t[3];
 	for (int k = 0; k < 3; k++) b[k] = dot3(p->rot[k], v);
@@ -235,13 +227,13 @@ static void invInertiaWorld(const CarSimProp* p, const float* v, float* o) {
 		o[k] = p->rot[0][k] * t[0] + p->rot[1][k] * t[1] + p->rot[2][k] * t[2];
 }
 
-// ComputeAuxiliaries__13PhysicsSystem: the velocities from the momenta.
+// Velocities from the momenta (PhysicsSystem::ComputeAuxiliaries).
 static void velocities(CarSimProp* p) {
 	for (int k = 0; k < 3; k++) p->vel[k] = p->P[k] * p->invMass;
 	invInertiaWorld(p, p->L, p->w);
 }
 
-// RigidBody::ApplyImpulse, `r` from the centre of gravity.
+// Adds the impulse J at `r` from the centre of gravity, clamped (RigidBody::ApplyImpulse).
 static void applyImpulse(CarSimProp* p, const float* J, const float* r) {
 	float j[3] = { J[0], J[1], J[2] }, l[3];
 	clampLen3(j, SMK_MAX_J);
@@ -254,7 +246,7 @@ static void applyImpulse(CarSimProp* p, const float* J, const float* r) {
 	velocities(p);
 }
 
-// The corner `i` of the prop's box (bit k: hi along axis k), world.
+// Corner `i` of the prop's box in world space (bit k set: the hi side of axis k).
 static void corner(const CarSimProp* p, int i, float* o) {
 	float c[3];
 	for (int k = 0; k < 3; k++) c[k] = (i >> k) & 1 ? p->hi[k] : p->lo[k];
@@ -262,7 +254,7 @@ static void corner(const CarSimProp* p, int i, float* o) {
 		o[k] = p->pos[k] + c[0] * p->rot[0][k] + c[1] * p->rot[1][k] + c[2] * p->rot[2][k];
 }
 
-// How far the box reaches below and above its centre of gravity.
+// The lowest and highest world z the box reaches.
 static void heightRange(const CarSimProp* p, float* lo, float* hi) {
 	float a = 1e30f, b = -1e30f;
 	for (int i = 0; i < 8; i++) {
@@ -277,6 +269,7 @@ static void heightRange(const CarSimProp* p, float* lo, float* hi) {
 
 // ------------------------------------------------------------------ loading
 
+// Builds the grid that finds the spawners near a car.
 static bool buildGrid(Smokeables* s) {
 	float x0 = 1e30f, y0 = 1e30f, x1 = -1e30f, y1 = -1e30f;
 	for (int i = 0; i < s->spCount; i++) {
@@ -443,7 +436,7 @@ void smokeable_set_afx(Smokeables* s, Afx* a) {
 
 // -------------------------------------------------------------- the emitters
 
-// A bMatrix4 as afx.c takes it: the axes as rows, then the position.
+// Packs axes and a position into the 4x4 afx.c takes (retail's bMatrix4, axes as rows).
 static void matrix4(const float rot[3][3], const float pos[3], float m[16]) {
 	for (int r = 0; r < 3; r++) {
 		for (int k = 0; k < 3; k++)
@@ -455,8 +448,7 @@ static void matrix4(const float rot[3][3], const float pos[3], float m[16]) {
 	m[15] = 1.0f;
 }
 
-// RemoveAutoEmitter for every copy (~Smokeable): the water already in the air
-// falls on.
+// Lets go of the prop's emitters; particles already in the air carry on (~Smokeable).
 static void detachEmitters(Smokeables* s, SmkProp* p) {
 	for (int i = 0; i < p->nAnchor; i++)
 		afx_detach(s->afx, p->fxAnchor[i]);
@@ -465,8 +457,8 @@ static void detachEmitters(Smokeables* s, SmkProp* p) {
 	p->nAnchor = p->nAwaken = 0;
 }
 
-// Awaken (0x801D4CE4): the first time the prop wakes, its +0x88 group starts
-// where the body is (+0x4ED set, never again).
+// Starts the waking emitters at the body, the first time the prop wakes only (Awaken,
+// 0x801D4CE4).
 static void awakenEmitters(Smokeables* s, SmkProp* p) {
 	CarSimProp* b = &p->b;
 	if (b->emitted)
@@ -484,8 +476,8 @@ static void awakenEmitters(Smokeables* s, SmkProp* p) {
 	}
 }
 
-// ActivateAnchorEmitters (0x801D4768): the anchor gave, and its +0x84 group
-// starts where the spawner put it (SetInitialPosition) and stays there.
+// Starts the anchor's emitters where the prop stood, where they stay
+// (ActivateAnchorEmitters, 0x801D4768).
 static void anchorEmitters(Smokeables* s, SmkProp* p) {
 	const SmkSpawner* sp = &s->sp[p->spawner];
 	const SmkInfo* in = &s->info[sp->info];
@@ -501,9 +493,8 @@ static void anchorEmitters(Smokeables* s, SmkProp* p) {
 	}
 }
 
-// ServiceEmitters (0x801D4418), at the end of Move while the prop is awake:
-// the awaken copies ride on the body and their particles take its velocity;
-// the anchor copies take the velocity once.
+// Keeps an awake prop's emitters going: the waking ones ride on the body and take its
+// velocity; the anchor's take the velocity once (ServiceEmitters, 0x801D4418).
 static void serviceEmitters(Smokeables* s, SmkProp* p) {
 	const CarSimProp* b = &p->b;
 	if (!b->awake)
@@ -521,8 +512,8 @@ static void serviceEmitters(Smokeables* s, SmkProp* p) {
 
 // --------------------------------------------------------------- the virgins
 
-// The prop's spawner back in its section's draw and convertible again
-// (EnableSmokeableSpawner), or not; the prop slot freed either way.
+// Frees a prop's slot. With `reenable` its spawner becomes a virgin again and its scenery
+// shows (EnableSmokeableSpawner); without, both stay off.
 static void drop(Smokeables* s, int k, bool reenable) {
 	SmkProp* p = &s->prop[k];
 	SmkSpawner* sp = &s->sp[p->spawner];
@@ -538,8 +529,8 @@ static void drop(Smokeables* s, int k, bool reenable) {
 	memset(p, 0, sizeof(*p));
 }
 
-// Each spawner's instance, found again whenever its section's load changes,
-// and hidden again if it was knocked loose earlier in the session.
+// Finds each spawner's scenery instance again when its section has loaded or unloaded, and
+// hides it if the prop was knocked loose earlier.
 static void syncSpawners(Smokeables* s, const World* w) {
 	for (int i = 0; i < s->spCount; i++) {
 		SmkSpawner* p = &s->sp[i];
@@ -559,8 +550,8 @@ static void syncSpawners(Smokeables* s, const World* w) {
 	}
 }
 
-// The ground under (x, y) at or below zMax through the props' coordinate:
-// its height and normal. False where there is none.
+// The ground under (x, y) at or below zMax, as props collide with it: its height and
+// normal. False where there is none.
 static bool probe(const World* w, float x, float y, float zMax, float* z, float* n) {
 	const float xy[2] = { x, y };
 	bool hit = false;
@@ -568,9 +559,9 @@ static bool probe(const World* w, float x, float y, float zMax, float* z, float*
 	return hit;
 }
 
-// ConvertToSmokeable (0x801D2ED8): the virgin becomes a Smokeable at the
-// spawner's matrix, lifted clear of the ground under it; the spawner is
-// disabled and its scenery hidden. -1 when the pool is full.
+// Turns a virgin into a loose prop at its spawner's pose, lifted clear of the ground, and
+// hides its scenery. Returns its slot, -1 when the pool is full (ConvertToSmokeable,
+// 0x801D2ED8).
 static int convert(Smokeables* s, const World* w, int si) {
 	int k = 0;
 	while (k < SMK_POOL && s->prop[k].used)
@@ -603,8 +594,7 @@ static int convert(Smokeables* s, const World* w, int si) {
 	if (++s->serial == 0)
 		s->serial = 1;
 	b->serial = s->serial;
-	// The lift: the ground under the spawner against the bottom of the box,
-	// 5 cm clear. The body goes up by it and the drawn model does not.
+	// Lift the body so its box clears the ground. The drawn model stays put (p->lift).
 	float gz, gn[3];
 	p->gHit = probe(w, sp->pos[0], sp->pos[1], sp->hi[2] + SMK_PROBE_ABOVE, &gz, gn);
 	if (p->gHit) {
@@ -647,8 +637,9 @@ static int convert(Smokeables* s, const World* w, int si) {
 
 // ------------------------------------------------------------- the movement
 
-// CheckDampingSuitability then ComputeAuxiliaries: which mode the prop is in
-// and what it does to the momenta and gravity.
+// Picks the prop's damping mode from its speed, and applies it: 0 moves freely, 1 loses
+// momentum every substep, 2 stops dead with no gravity (CheckDampingSuitability,
+// ComputeAuxiliaries).
 static void auxiliaries(const Smokeables* s, SmkProp* p) {
 	CarSimProp* b = &p->b;
 	const float v = len3(b->vel), w = len3(b->w);
@@ -676,10 +667,9 @@ static void auxiliaries(const Smokeables* s, SmkProp* p) {
 	velocities(b);
 }
 
-// PORT (#329): a friction impulse no larger than the one that stops the slip
-// at `r`, as the car's contact caps it (carsim_prop_contact). Retail's
-// Coulomb term alone, on a 5 kg sign's corner, turns the slip round at many
-// times its speed.
+// PORT: caps a friction impulse at the one that stops the slip at `r`, as the car's contact
+// does. Retail's plain Coulomb term on a light sign's corner would throw the slip into
+// reverse at many times its speed.
 static float smkFrictionCap(const CarSimProp* b, const float* r, const float* vt, float vtl,
 		float jf) {
 	if (vtl <= 1e-5f)
@@ -693,10 +683,9 @@ static float smkFrictionCap(const CarSimProp* b, const float* r, const float* vt
 	return kt > 1e-6f && jf * kt > vtl ? vtl / kt : jf;
 }
 
-// PORT: the box against the ground plane. The corners below it are pushed
-// out along its normal and the impulse goes in at their depth-weighted
-// middle, the one contact retail's GJK would give a face lying on a plane.
-// True while the box is on or within SMK_TOUCH_MARGIN of the ground.
+// PORT: the box against the ground plane. Pushes the box out along the normal by its
+// deepest corner, and applies one impulse at the depth-weighted middle of the corners
+// below. True while the box is on the ground or within SMK_TOUCH_MARGIN of it.
 static bool groundContact(SmkProp* p) {
 	if (!p->gHit)
 		return false;
@@ -725,12 +714,14 @@ static bool groundContact(SmkProp* p) {
 		cp[k] = cp[k] / wsum + n[k] * deepest;
 		r[k] = cp[k] - b->pos[k];
 	}
+	// The contact point's velocity, and how fast it is going into the ground.
 	float wxr[3], vp[3];
 	cross3(b->w, r, wxr);
 	for (int k = 0; k < 3; k++) vp[k] = b->vel[k] + wxr[k];
 	const float vn = dot3(vp, n);
 	if (vn >= 0.0f)
 		return true;
+	// The bounce, with a minimum impulse, then friction that ramps in with the slip.
 	float rn[3], t[3], u[3];
 	cross3(r, n, rn);
 	invInertiaWorld(b, rn, t);
@@ -757,9 +748,9 @@ static bool groundContact(SmkProp* p) {
 	return true;
 }
 
-// PORT: the walls, once a frame, as the cars meet them: a footprint the size
-// of the box seen from above carried from where the frame began to where it
-// ends, and the speed into the wall taken away with the wall's bounce.
+// PORT: the walls, once a frame, as cars meet them. A footprint the size of the box seen
+// from above is swept from `from` to where the prop is now, and its speed into the wall is
+// taken away with a little bounce.
 static void wallContact(const World* w, SmkProp* p, const float from[3]) {
 	CarSimProp* b = &p->b;
 	float rx = 0.0f, ry = 0.0f;
@@ -786,7 +777,7 @@ static void wallContact(const World* w, SmkProp* p, const float from[3]) {
 		b->P[0] += nrm[0] * j;
 		b->P[1] += nrm[1] * j;
 		velocities(b);
-		// At the box's side facing the wall, halfway up its band.
+		// Report it at the box's side facing the wall, halfway up the band.
 		const float J[3] = { nrm[0] * j, nrm[1] * j, 0.0f };
 		const float at[3] = { b->pos[0] - nrm[0] * rx, b->pos[1] - nrm[1] * ry,
 			(zLo + SMK_KERB + zHi) * 0.5f };
@@ -795,9 +786,9 @@ static void wallContact(const World* w, SmkProp* p, const float from[3]) {
 	p->colliding = true;
 }
 
-// Smokeable::Move (0x801D3EC0) for an awake prop: SmokeableMaximumTimeStep
-// substeps of IntegrateEuler, each followed by the ground and the
-// auxiliaries, then ConsiderSleeping.
+// One frame of an awake prop: probe the ground, integrate in substeps with the ground
+// contact after each, then the walls, then see whether it can sleep (Smokeable::Move,
+// 0x801D3EC0).
 static void move(Smokeables* s, const World* w, SmkProp* p, float dt) {
 	CarSimProp* b = &p->b;
 	const float from[3] = { b->pos[0], b->pos[1], b->pos[2] };
@@ -813,10 +804,9 @@ static void move(Smokeables* s, const World* w, SmkProp* p, float dt) {
 			memcpy(p->gn, gn, sizeof(p->gn));
 		}
 	}
-	// PORT (#329): retail's GJK backs a contact up to where it began; the
-	// plane test here pushes the box out by however deep a corner went, so
-	// the steps are cut short enough that no point of the box moves more
-	// than SMK_STEP_TRAVEL in one.
+	// PORT: the plane test pushes the box out by however deep a corner went (retail's GJK
+	// backs the contact up instead), so also cut the steps short enough that no point of the
+	// box moves more than SMK_STEP_TRAVEL in one.
 	int n = (int)(dt / SMK_MAX_STEP) + 1;
 	const float travel = (len3(b->vel) + len3(b->w) * p->radius) * dt;
 	const int nt = (int)ceilf(travel / SMK_STEP_TRAVEL);
@@ -835,10 +825,8 @@ static void move(Smokeables* s, const World* w, SmkProp* p, float dt) {
 			for (int k = 0; k < 3; k++) b->rot[a][k] += d[k] * h;
 		}
 		orthonormalise(b->rot);
-		// PORT (#329): IntegrateEuler's rotation, on a body as lopsided as a
-		// sign (1:11 inverse inertia), gains spin energy every step in the
-		// air -- 8 to 89 rad/s in a second. L is scaled back to the energy
-		// it had, so a free prop never spins up by itself.
+		// PORT: this Euler rotation gains spin energy every step on a body as lopsided as a
+		// sign. Scale L back to the energy it had, so a prop never spins up by itself.
 		velocities(b);
 		const float spin1 = dot3(b->L, b->w);
 		if (spin1 > spin0 && spin0 > 0.0f) {
@@ -854,6 +842,7 @@ static void move(Smokeables* s, const World* w, SmkProp* p, float dt) {
 		auxiliaries(s, p);
 	}
 	wallContact(w, p, from);
+	// ConsiderSleeping: still, on something, and no car for a moment.
 	if (s->clock - p->lastCar > SMK_CAR_SETTLE && p->colliding &&
 			s->clock - p->touchSince > SMK_SLEEP_TOUCH &&
 			len3(b->vel) < SMK_SLEEP_SPEED && len3(b->w) < SMK_SLEEP_SPEED) {
@@ -864,8 +853,8 @@ static void move(Smokeables* s, const World* w, SmkProp* p, float dt) {
 	}
 }
 
-// CheckTimers: one a touch converted without waking it turns back into a
-// virgin 2 s on; one with a lifetime goes when it is up. True if it went.
+// Reverts a prop that never woke after SMK_REVERT, and removes one whose lifetime is up.
+// True if it went (CheckTimers).
 static bool checkTimers(Smokeables* s, int k) {
 	SmkProp* p = &s->prop[k];
 	if (p->woke < 0.0f) {
@@ -896,11 +885,10 @@ static int countFree(const Smokeables* s) {
 	return n;
 }
 
-// DeleteFarAwaySmokeableCollisionBodies. The periodic pass first drops an
-// awake prop the ground has come up through, or that is off the topology
-// (DeleteFarAwayUseElevation is 1). Then, with the pool running short, a
-// sleeping one goes when it is beyond 300 m of the player (20 m when nearly
-// full), or beyond 120 m and woken more than 15 s ago.
+// Clears props away (DeleteFarAwaySmokeableCollisionBodies, 0x801D21F8). The periodic pass
+// first drops awake props that are under the ground or off the map. Then, if the pool is
+// running short, sleeping ones that are far from the player, or less far but woken a while
+// ago. `critical` skips the first part.
 static void deleteFarAway(Smokeables* s, const World* w, const float player[3], bool critical) {
 	if (!critical) {
 		for (int k = 0; k < SMK_POOL; k++) {
@@ -942,17 +930,16 @@ void smokeable_update(Smokeables* s, World* w, const float player[3], float dt) 
 		return;
 	s->clock += dt;
 	s->frame++;
-	// A prop whose section went out goes with it (PORT: its drawing is the
-	// section's); one that never woke is a virgin again when it comes back.
+	// PORT: a prop goes with its section, which draws it. One that never woke is a virgin
+	// again when the section returns.
 	for (int k = 0; k < SMK_POOL; k++) {
 		SmkProp* p = &s->prop[k];
 		if (!p->used)
 			continue;
 		SmkSpawner* sp = &s->sp[p->spawner];
 		if (world_section_serial(w, sp->section) != sp->serial) {
-			// Its model went with the old load: forget it before drop()
-			// would show the instance again through it (a write into freed
-			// memory). syncSpawners() below finds it in the new load.
+			// Its model was freed with the old load: forget it, or drop() would write to it.
+			// syncSpawners() below finds it in the new load.
 			sp->found = sp->hidden = false;
 			sp->model = NULL;
 			drop(s, k, p->woke < 0.0f);
@@ -974,7 +961,7 @@ void smokeable_update(Smokeables* s, World* w, const float player[3], float dt) 
 		if (!checkTimers(s, k))
 			p->touching = false;
 	}
-	// SmokeableThink.
+	// Clear away, at once if nearly full, else every 128 frames (SmokeableThink, 0x801D21A8).
 	if (countFree(s) < SMK_FREE_CRITICAL)
 		deleteFarAway(s, w, player, true);
 	else if (((s->frame + SMK_THINK_PHASE) & SMK_THINK_MASK) == 0)
@@ -988,8 +975,8 @@ void smokeable_car(Smokeables* s, World* w, CarSim* car, float dt) {
 		return;
 	float c[2], reach, zLo, zHi;
 	carsim_body_extent(car, c, &reach, &zLo, &zHi);
-	// The body's plan rectangle swept over the frame -- where it is and where
-	// it was -- as one rectangle along its own axes, and the box round that.
+	// The body's rectangle seen from above, stretched to cover this frame's movement, and
+	// the world-aligned box round it.
 	const float* v = car->rbVel;
 	float pc[2], ax[2][2], half[2];
 	carsim_plan_box(car, pc, ax, half);
@@ -1003,8 +990,8 @@ void smokeable_car(Smokeables* s, World* w, CarSim* car, float dt) {
 	float lo[3] = { pc[0] - ex, pc[1] - ey, zLo }, hi[3] = { pc[0] + ex, pc[1] + ey, zHi };
 	if (v[2] > 0.0f) lo[2] -= v[2] * dt;
 	else hi[2] -= v[2] * dt;
-	// The virgins it touched (a VirginSmokeable is a static box; the first
-	// contact converts it): the boxes' axes first, then the car's.
+	// Convert the virgins it touches: a box test, then a separating-axis test along the
+	// car's axes.
 	const int cx0 = (int)floorf((lo[0] - s->gx0) / SMK_CELL), cx1 = (int)floorf((hi[0] - s->gx0) / SMK_CELL);
 	const int cy0 = (int)floorf((lo[1] - s->gy0) / SMK_CELL), cy1 = (int)floorf((hi[1] - s->gy0) / SMK_CELL);
 	for (int cy = cy0 < 0 ? 0 : cy0; cy <= cy1 && cy < s->gny; cy++)
@@ -1045,7 +1032,7 @@ void smokeable_car(Smokeables* s, World* w, CarSim* car, float dt) {
 		p->touching = true;
 		p->colliding = true;
 		p->lastCar = s->clock;
-		// ConsiderImpulse's order: Awaken, then ActivateAnchorEmitters.
+		// Waking first, then the anchor, as ConsiderImpulse does.
 		if (p->b.woke)
 			awakenEmitters(s, p);
 		if (p->b.anchorGave) {
@@ -1055,7 +1042,7 @@ void smokeable_car(Smokeables* s, World* w, CarSim* car, float dt) {
 		if (p->b.woke) {
 			p->b.woke = false;
 			if (!wasAwake && p->woke < 0.0f) {
-				// Awaken: the time it woke, for CheckTimers and DeleteFarAway.
+				// The first time only: checkTimers() and deleteFarAway() count from here.
 				p->woke = s->clock;
 				p->touchSince = s->clock;
 				s->st.woken++;
@@ -1083,15 +1070,13 @@ void smokeable_draw(const World* w, const C3D_Mtx* vp, float ambient, float gain
 		const SmkSpawner* sp = &s->sp[p->spawner];
 		if (!sp->found)
 			continue;
-		// The section may have paged out (or in again) since the last
-		// smokeable_update() looked: a race restart's jump to the grid pages
-		// in the same frame it draws. sp->model is then freed; the update
-		// drops the prop next frame. (The 2026-11-05 tester crash: a data
-		// abort in model3d_draw_instance reading a freed model's insts.)
+		// The section may have unloaded since the last update (a race restart jumps to the
+		// grid and draws in the same frame). sp->model is then freed memory, so skip it;
+		// the update drops the prop next frame.
 		if (world_section_serial(w, sp->section) != sp->serial)
 			continue;
 		const CarSimProp* b = &p->b;
-		// A turns the baked axes onto the body's: A = R1^T R0 over the rows.
+		// D moves the instance from its baked pose to the body's: A = R1^T R0, then t.
 		float A[3][3], o1[3], t[3];
 		for (int i = 0; i < 3; i++)
 			for (int j = 0; j < 3; j++)

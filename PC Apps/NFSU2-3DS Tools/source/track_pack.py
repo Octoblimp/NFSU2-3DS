@@ -113,9 +113,11 @@ import world_anim  # noqa: E402
 from dxt_transcode import decode_dxt, decode_bgra  # noqa: E402
 from geometry_transcode import skip_alignment_padding, leaf_start  # noqa: E402
 
+# The section table in L<track>.BUN (record layout in the docstring above).
 SECTION_TABLE_TAG = 0x00034110
 SECTION_RECORD_SIZE = 0x50
 
+# Bytes per vertex: scenery (baked colour) and car (normal + colour) formats.
 SCENE_STRIDE = 24
 CAR_STRIDE = 36
 
@@ -130,24 +132,19 @@ SCENERY_INFO_STRIDE = 68
 SCENERY_INSTANCE_STRIDE = 64
 ROT_ONE = 8192.0  # the 3x3 is 1.13 fixed point
 
-# The .nfsc index pool is u16, so a section wider than this cannot be emitted as
-# one blob. Nothing in L4RA needs splitting at the moment; a section that does
-# is reported rather than silently truncated.
+# The .nfsc index pool is u16, so a section wider than this is split into
+# several blobs (see build_blobs).
 MAX_VERTS = 65535
 
-# Not every section in the table is a *place*. L4RA's 393 records split cleanly
-# at section number 2400: below it are the 335 world sections (A21 is 121, C21
-# is 321), and at or above it are the resource sections -- X0..X75 at 2400+ are
-# the shared model libraries, Y0..Y25 at 2500+ are the texture packs, Z0 is
-# 2600. Those carry geometry too, so they read as world sections and get
-# emitted as such, but their contents sit at authoring origins rather than in
-# the world: converted as places, X0 comes out claiming a 16 km bounding box
-# reaching 8 km into the sky, which the pager then reads as permanently nearby.
-# They are inputs to the conversion, not outputs of it.
+# Sections numbered from here up are not places but resources: X0..X75 (2400+)
+# are the shared model libraries, Y0..Y25 (2500+) the texture packs, Z0 is
+# 2600. They carry geometry too, but it sits at authoring origins, so packing
+# one as a place gives a kilometres-wide box the pager reads as always nearby.
+# They are inputs to the conversion, never outputs.
 FIRST_RESOURCE_SECTION = 2400
 
-# The runtime pager's index. See the docstring above for the layout, and
-# world.c's WORLD_MAGIC/WorldSection for the C side.
+# The runtime pager's index; world.c's WORLD_MAGIC/WorldSection are the C side.
+# The docstring above describes version 1: version 2 has longer records.
 INDEX_NAME = "WORLD.NFSX"
 INDEX_MAGIC = b"NFSW"
 INDEX_VERSION = 2
@@ -161,16 +158,14 @@ INDEX_NAME_LEN = 16
 CORE_TRIM = 0.02
 
 # A section whose core box is still this wide after trimming is not a city
-# tile: it is the skyline plate or a distant-LOD shell, and it is meant to be
-# visible from everywhere in the world rather than paged around the car. L4RA
-# has nine of them and they come to 3.0 MB between them against a 153 MB median
-# street tile set, so the runtime pins them instead of letting them compete for
-# the resident-section budget. See world.c's SECTION_FAR.
+# tile but the skyline plate or a distant-LOD shell, meant to be visible from
+# everywhere. The runtime pins those (world.c's SECTION_FAR) instead of letting
+# them compete for the resident-section budget. L4RA has nine, 3 MB in all.
 FAR_EXTENT = 1500.0
 SECTION_FAR = 1
-# The world animations' models (world_anim.py, TASKS.md #239): pinned like far
-# scenery, but never drawn as a section -- worldanim.c draws each model through
-# its entity's matrix.
+# The world animations' models (world_anim.py): pinned like far scenery, but
+# never drawn as a section -- worldanim.c draws each model through its entity's
+# matrix.
 SECTION_ANIM = 2
 
 # The shared texture bank. See TextureBank for why this exists and world.c's
@@ -184,7 +179,7 @@ SECTION_ANIM = 2
 #       +0x10  u32      payload offset from the start of the file
 #       +0x14  u32      payload bytes
 #       +0x18  char[8]  track code
-#       +0x20  u32      texture-animation table bytes, after the records (#326)
+#       +0x20  u32      texture-animation table bytes, after the records
 #       +0x24  u32[7]   reserved
 #
 #     one 0x20-byte record per distinct texture, sorted by hash so the runtime
@@ -197,27 +192,23 @@ SECTION_ANIM = 2
 #       +0x0c  u32      offset into the payload
 #       +0x10  u32      byte length there
 #       +0x14  u16      maxLevel (mip levels below level 0; 0 = no mip chain)
-#       +0x16  s16      scrollTimeStep  } the TPK record's UV scroll, copied as
-#       +0x18  s16      scrollSpeedS    } it is (see world_material); all zero
-#       +0x1a  s16      scrollSpeedT    } for a texture that does not scroll,
-#       +0x1c  s16      offsetS         } which is also what a bank written
-#       +0x1e  s16      offsetT         } before TASKS.md #269 holds there
+#       +0x16  s16      scrollTimeStep  } the TPK record's UV scroll, copied
+#       +0x18  s16      scrollSpeedS    } as it is (see world_material); all
+#       +0x1a  s16      scrollSpeedT    } zero for a texture that does not
+#       +0x1c  s16      offsetS         } scroll
+#       +0x1e  s16      offsetT         }
 BANK_NAME = "WORLD.NFSB"
 BANK_MAGIC = b"NFSB"
-# 2: the u16 at +0x0a carries the TPK material state instead of reading zero.
-# A version-1 bank has no material and would draw every neon barrier opaque,
-# so world.c rejects one rather than silently rendering the old way.
-# 3: the u16 at +0x14 carries maxLevel and `length` covers the whole mip chain
-# rather than just level 0. A v2 bank read as v3 would be fine (maxLevel reads
-# 0 from the reserved field), but a v3 bank read as v2 would upload a chain as
-# if it were one image, so world.c requires the exact version.
+# Version 2 added the material at +0x0a, version 3 maxLevel at +0x14 (with
+# `length` covering the whole mip chain). world.c requires the exact version:
+# misreading either would draw every neon barrier opaque, or upload a mip chain
+# as if it were one image.
 BANK_VERSION = 3
 BANK_HDR_SIZE = 0x40
 BANK_RECORD_SIZE = 0x20
-# The header's +0x20 (reserved, zero, in every bank before it) is the byte
-# length of the texture-animation table (TASKS.md #326), which sits between
-# the record table and the payload -- so a bank without one is laid out
-# exactly as before. world_archive.py copies it with the records.
+# The texture-animation table sits between the record table and the payload;
+# the header's +0x20 is its byte length, 0 when there is none.
+# world_archive.py copies it with the records.
 #   u32 count, then per animation:
 #     +0x00  u32  base hash (the TextureAnim record's, = frame 0)
 #     +0x04  u16  frames per second
@@ -262,15 +253,15 @@ MAT_BLEND_NORMAL = 1
 MAT_BLEND_ADDITIVE = 2
 
 # A world texture's material also says whether it scrolls: bits 8-9 are the
-# TPK record's scrollType (TASKS.md #269), and the five numbers that go with
-# it ride in the bank record (+0x16..+0x1f above), where the runtime reads
-# them once at load. Only world art takes this: car_pack's texture_material()
-# is shared with the cars and the shadow, none of which scroll.
+# TPK record's scrollType, and the five numbers that go with it ride in the
+# bank record (+0x16..+0x1f above). Only world art takes this; car_pack's
+# texture_material() is shared with the cars and the shadow, which never scroll.
 MAT_SCROLL_SHIFT = 8
 NO_SCROLL = (0, 0, 0, 0, 0)
 
 
 def world_material(t):
+    """The packed render state of TPK texture `t`, scroll type included."""
     st = t.get("scroll_type", 0)
     mat = texture_material(t)
     if st in (1, 2, 3):
@@ -279,13 +270,14 @@ def world_material(t):
 
 
 def world_scroll(t):
+    """The texture's five scroll numbers (bank record +0x16), or NO_SCROLL."""
     return tuple(t["scroll"]) if t.get("scroll_type", 0) in (1, 2, 3) else NO_SCROLL
 
 
 # SceneryInstance +0x1a flags. The low byte is what the scenery renderer reads:
 # ScenerySectionHeader::DrawAScenery (Speed.elf 0x80208fa4) skips an instance
 # when `(flags ^ 0x60) & mask` is non-zero, and SetupSceneryCullInfo
-# (0x800c3c9c) builds `mask` per view (TASKS.md #237):
+# (0x800c3c9c) builds `mask` per view:
 #
 #   0x0010  always in the mask: never drawn. This is the scenery-group bit --
 #           EnableGroup (0x80196bd8) clears it on every instance of a group it
@@ -301,7 +293,7 @@ def world_scroll(t):
 #   0x0020  inverted (the `^ 0x60`): the rear-view mirror's mask (view 3) has
 #           it, so only instances carrying it are drawn there.
 #   0x0040  inverted the same way, for the passes whose mask has 0x1800:
-#           the six env-map faces (views 0x10..0x15, TASKS.md #166), whose
+#           the six env-map faces (views 0x10..0x15), whose
 #           SetupSceneryCullInfo mask is 0x1000 | 0x40 | 0x10. So an instance
 #           is in a car's reflection only if it carries 0x40 and not 0x10;
 #           0x02 is not in that mask, so the traffic lights the player view
@@ -313,12 +305,11 @@ def world_scroll(t):
 # The port draws the player view and the env faces, so 0x20 and 0x01 never
 # decide anything here.
 #
-#   0x0200  carried by exactly 3 models, all track barriers --
-#           XO_TrackBarrier_Player_00 (3828), XO_TrackBarrierB_A_1a_00 (1680),
-#           XO_TrackBarrierB_B_1a_00 (114). The renderer does not read it; what
-#           hides a barrier is its 0x10 and its group. Free roam used to be
-#           packed by dropping this bit, which also dropped the barriers retail
-#           DOES draw there: the career stage's own (BARRIERS_CAREER<n>).
+#   0x0200  carried by exactly 3 models, all track barriers
+#           (XO_TrackBarrier_Player_00, XO_TrackBarrierB_A_1a_00 and _B_1a_00).
+#           The renderer does not read it; what hides a barrier is its 0x10 and
+#           its group. Do not drop instances on this bit: free roam does draw
+#           the career stage's own barriers (BARRIERS_CAREER<n>).
 INST_FLAG_NOT_PLAYER_VIEW = 0x0002
 INST_FLAG_STARTFIN_FW     = 0x0004
 INST_FLAG_STARTFIN_BW     = 0x0008
@@ -330,43 +321,24 @@ INST_FLAG_ENV_USE_B       = 0x0400
 
 # Street furniture you are meant to knock over rather than be stopped dead by.
 #
-# The port bakes every placed prop into the same merged geometry the collision
-# scans read, so a road sign is exactly as solid as a brick wall -- the user
-# drove into a signal-ahead sign and simply stopped (TASKS.md #183). Retail
-# NFSU2 knocks these over and takes almost no speed off the car. There is no
-# prop dynamics here to knock anything over WITH, so the closest honest
-# approximation is to stop the sign blocking the car at all: it stays standing
-# and the car drives through it. Wrong to look at, right to drive through, and
-# the alternative -- keeping it solid -- is wrong in the way the user actually
-# reported.
+# PORT: placed props are baked into the same merged geometry the collision
+# scans read, so a road sign would be as solid as a brick wall. Retail knocks
+# signs over for almost no speed; there are no prop dynamics here, so the sign
+# stays standing and the car drives through it.
 #
-# Picking WHICH props by the instance flags at +0x1a does not work, and this is
-# the thing that had to be checked before writing any rule: the sign that was
-# hit, XS_SignalAhead_1a_00, carries 0x0060, and so do guardrails, wall guards
-# and brick fences. Excluding on that bit would punch holes in every guardrail
-# in the city and undo #180. Picking by footprint does not work either -- a
-# 1.5 m cutoff catches the sign but also XW_Guardrail_A_1a_FWYEND_00 (0.92 m)
-# and the wall-guard end caps, i.e. the ends of continuous barrier runs.
+# The props are picked by EA's model-name prefix, because nothing else
+# separates them: guardrails and brick fences carry the same +0x1a flags as
+# signs, and a footprint limit also catches the end caps of barrier runs. `XS_`
+# is signage throughout (road signs, freeway gantry boards, shop signs), with
+# no walls, fences or barriers -- those are XW_, XO_ and TRN_.
 #
-# What does separate cleanly is EA's own model-name prefix. Tabulated over all
-# 48,257 instances in L4RA's 392 sections, `XS_` is 395 models and 1,505
-# instances (3.1%) and it is signage throughout: road signs (SignalAhead,
-# Speed35, WarnCurve, Chevron, NoParkAnytime), freeway gantry boards
-# (Freeway_Green_B and friends) and building signage (BestBuy, Cingular,
-# Pontiac). It contains no walls, no fences, no guardrails and no barriers --
-# those are XW_ (179 models, 12,971 instances), XO_ (380 / 17,846) and TRN_.
-#
-# This is deliberately narrow. Traffic cones, bins and parking meters live in
-# XO_ alongside bollards and lamp posts, which are NOT all knock-over props, so
-# XO_ is left solid until it has been measured to the same standard.
+# Cones, bins and parking meters are XO_, alongside bollards and lamp posts that
+# must stop the car, so XO_ stays solid.
 SOFT_NAME_PREFIX = "XS_"
 
 # The batch flag that says "draw this, never collide with it". The retail
-# sub-mesh flags field at +0x38 is carried through into the blob's batch
-# records untouched, so the bit borrowed here has to be one retail never sets:
-# over all 28,018 sub-meshes in L4RA it takes exactly four values -- 0x00000000
-# (22785), 0x00000040 (5090), 0x00004180 (141) and 0x00001000 (2) -- and not
-# one of them sets any bit above 16. Bit 31 is free.
+# sub-mesh flags (+0x38) go into the blob's batch records untouched, so this has
+# to be a bit retail never sets: no L4RA sub-mesh sets any bit from 16 up.
 BATCH_NO_COLLIDE = 0x80000000
 
 
@@ -375,15 +347,14 @@ def is_soft_model(name):
     return name.startswith(SOFT_NAME_PREFIX)
 
 
-# Retail's scenery groups (TASKS.md #237). Which race barriers, start/finish
-# lines and free-roam shop beams are on screen is decided at runtime, so the
-# instances that depend on it are baked like any other and tagged: a batch's
-# flags carry, in bits 16-27, the id of the "set" its instances share -- 0 for
-# always drawn -- and WORLD.NFSG lists what each set needs. The runtime
-# (source/scenery.c) turns sets on and off the way InitTopologyAndSceneryGroups
-# turns groups on. The bits are free for the same reason bit 31 is (see
-# BATCH_NO_COLLIDE); bits 24-28 mean a car's paint slot, but only on a lit
-# model, and a world section is baked.
+# Retail's scenery groups. Which race barriers, start/finish lines and free-roam
+# shop beams are on screen is decided at runtime, so the instances that depend
+# on it are baked like any other and tagged: a batch's flags carry, in bits
+# 16-27, the id of the "set" its instances share -- 0 for always drawn -- and
+# WORLD.NFSG lists what each set needs. The runtime (source/scenery.c) turns
+# sets on and off the way InitTopologyAndSceneryGroups turns groups on. The bits
+# are free for the same reason bit 31 is (see BATCH_NO_COLLIDE); bits 24-28 mean
+# a car's paint slot, but only on a lit model, and a world section is baked.
 #
 # The data, all in <track>.BUN:
 #   0x00034107  SceneryOverrideInfo, 8 bytes: i16 section number, i16 instance
@@ -419,8 +390,8 @@ class SceneryGroups(object):
 
     def __init__(self, bun_path):
         blob = open(bun_path, "rb").read()
-        self.overrides = []
-        self.names = []
+        self.overrides = []   # (section number, instance index, flags)
+        self.names = []       # group names, in file order
         self.members = {}   # override index -> group indices
         self.anims = world_anim.WorldAnims(bun_path)
         for tag, size, off in _top_chunks(blob):
@@ -438,6 +409,7 @@ class SceneryGroups(object):
                     self.names.append(name)
                     for oi in struct.unpack_from("<%dH" % n, blob, o + 0x34):
                         self.members.setdefault(oi, []).append(g)
+                    # Records are padded to 4 bytes: 0x34 of header, then the u16s.
                     o += (n * 2 + 0x37) & ~3
         self.sets = [(False, (), 0)]   # id 0: drawn whatever the groups
         self.set_ids = {self.sets[0]: 0}
@@ -450,12 +422,15 @@ class SceneryGroups(object):
                              % len(self.sets))
 
     def _register(self, key):
+        """The id of set `key`, adding it if it is new."""
         if key not in self.set_ids:
             self.set_ids[key] = len(self.sets)
             self.sets.append(key)
         return self.set_ids[key]
 
     def _key(self, oi, flags, register=False):
+        """An override's (hidden, groups, direction) set key; `register` also
+        gives it an id if it is one the runtime can switch."""
         hidden = bool(flags & INST_FLAG_GROUP_HIDDEN)
         groups = tuple(sorted(self.members.get(oi, ()))) if hidden else ()
         key = (hidden, groups, flags & (INST_FLAG_STARTFIN_FW | INST_FLAG_STARTFIN_BW))
@@ -475,6 +450,7 @@ class SceneryGroups(object):
         return None, inst["flags"]
 
     def flags_for(self, inst):
+        """The instance's flags, with its override's applied."""
         return self._effective(inst)[1]
 
     def set_for(self, inst, info, env=False):
@@ -487,17 +463,13 @@ class SceneryGroups(object):
         masks out whatever the game state: 0x02 (XO_TrafficLightC_1a_00 and
         XO_Banderolle_1a_00, 78 in L4RA), or 0x10 with no group to clear it.
 
-        The one exception is port-side. Most of the 0x10-without-a-group
-        instances are where a world animation's object stands -- the shop
-        doors, the elevated train, the cranes, the sweeping spotlights -- and
-        retail draws those through the animation system (CWorldAnimEntity,
-        drawing its own model), not the scenery renderer. The moving ones are
-        the port's worldanim.c now (TASKS.md #239, world_anim.py), and so are
-        the shop doors since the shop NIS (#408: a door tree holds frame 0
-        until a DOOR_POSITION event names its trigger zone), so all those
-        instances are left out like retail leaves them. The roots' models (ANM_DoorAnim_RB_00,
-        ANM_TowerCraneArm_1a_99xx) no entity draws (+20 == the node's name),
-        and are left out with the rest.
+        PORT: most of the 0x10-without-a-group instances stand where a world
+        animation's object does -- shop doors, elevated train, cranes, sweeping
+        spotlights. Retail draws those through the animation system
+        (CWorldAnimEntity), not the scenery renderer, and so does the port
+        (worldanim.c, world_anim.py), so they are left out here. The animation
+        trees' root models (ANM_DoorAnim_RB_00, ANM_TowerCraneArm_1a_99xx) are
+        drawn by nothing and go the same way.
         """
         oi, flags = self._effective(inst)
         if flags & INST_FLAG_NOT_PLAYER_VIEW and not env:
@@ -561,27 +533,21 @@ def _top_chunks(blob):
 PACK_MODES = ("retail", "all")
 
 
-# One packing for every texture's render state; car_pack.py owns it because
-# car textures carry it too (TASKS.md #205).
+# One packing for every texture's render state; car_pack.py owns it because car
+# textures carry it too.
 texture_material = car_pack.texture_material
 
 
 class TextureBank(object):
     """Every distinct world texture, encoded once, in a file of its own.
 
-    Embedding textures in each .nfsc is right for a car or a frontend room --
-    one file, one self-contained thing to load. It is badly wrong for a world:
-    L4RA places 1562 distinct textures but its sections between them reference
-    those 20286 times, so the same road, kerb and brick art gets encoded into
-    section after section. Whole-world that is a **13x** duplication -- roughly
-    400 MB of pixels to carry 31 MB of distinct ones.
-
-    It costs at runtime too, and that is the part that actually matters: with
-    the pixels inside the section, paging a section in re-uploads textures that
-    a neighbouring resident section already has sitting in VRAM. Hoisting them
-    into one bank and refcounting residency (world.c) means a shared road
-    texture is uploaded once for however many resident sections want it, and
-    freed when the last of them drops.
+    Embedding textures in each .nfsc suits a car or a frontend room, but in
+    a world the same road, kerb and brick art is referenced by section after
+    section: L4RA's 1562 distinct textures are referenced 20286 times, a 13x
+    duplication on disk. At runtime it would also re-upload textures that a
+    neighbouring resident section already holds. With one bank and refcounted
+    residency (world.c) a shared texture is uploaded once and freed when the
+    last section using it drops.
 
     Sections still carry their own texture *table* -- hash, dimensions, format
     -- so a batch's texture index stays a local slot number and nothing about
@@ -590,14 +556,14 @@ class TextureBank(object):
 
     def __init__(self, etc1=False):
         self.entries = {}   # hash -> (w, h, fmt, pixels, mat, maxlvl)
-        self.names = {}
+        self.names = {}     # hash -> texture name, for the log
         self.scroll = {}    # hash -> world_scroll(), for the ones that scroll
-        # --etc1 (TASKS.md #427): ETC1 / ETC1A4 instead of RGB565 / RGBA4444.
-        # The encodes are deferred to write(), where they run as one parallel
+        # --etc1: ETC1 / ETC1A4 instead of RGB565 / RGBA4444. The encodes are
+        # deferred to write(), where they run as one parallel
         # batch; `pending` holds their downscaled RGBA until then.
         self.etc1 = etc1
         self.pending = {}
-        self.anims = []     # (base, fps, timeBase, frames) -- TASKS.md #326
+        self.anims = []     # (base, fps, timeBase, frames)
 
     def add(self, th, name, w, h, rgba, maxdim, mat=0, scroll=NO_SCROLL):
         """Encode `th` if this is the first sight of it; return (w, h, fmt, mat)."""
@@ -607,9 +573,8 @@ class TextureBank(object):
         if scroll != NO_SCROLL:
             self.scroll[th] = scroll
         rgba, w, h = car_pack.box_downscale(rgba, w, h, maxdim)
-        # World art is the whole reason mipmapping exists in this port: it is
-        # the only thing drawn at every distance from under the bumper to the
-        # far end of a block, so it is where a single bilinear tap aliases.
+        # World art is drawn at every distance from under the bumper to the far
+        # end of a block, so it needs a mip chain or it aliases.
         if self.etc1:
             maxlvl = car_pack.mip_max_level(w, h)
             fmt = etc1_tex.pick_fmt(rgba)
@@ -622,6 +587,7 @@ class TextureBank(object):
         return w, h, fmt, mat
 
     def encode_pending(self):
+        """Run the deferred ETC1 encodes and fill in their entries' pixels."""
         if not self.pending:
             return
         keys = sorted(self.pending)
@@ -637,6 +603,7 @@ class TextureBank(object):
         self.pending = {}
 
     def write(self, out_dir, track):
+        """Write WORLD.NFSB (layout at BANK_NAME); returns the payload bytes."""
         self.encode_pending()
         order = sorted(self.entries)
         payload = bytearray()
@@ -679,6 +646,7 @@ class TextureBank(object):
 
 
 class Section(object):
+    """One record of the section table (layout in the module docstring)."""
     __slots__ = ("name", "number", "offset", "size", "resident", "ident", "hash")
 
     def __init__(self, rec):
@@ -712,6 +680,7 @@ def find_leaf(data, tag):
 
 
 def read_section_table(bun_path):
+    """Every non-empty Section in the track's .BUN, the "--" entry left out."""
     data = open(bun_path, "rb").read()
     hit = find_leaf(data, SECTION_TABLE_TAG)
     if not hit:
@@ -730,6 +699,7 @@ def read_section_table(bun_path):
 
 
 def read_section(stream, sec):
+    """The section's raw bChunk stream, read from the open STREAM file."""
     stream.seek(sec.offset)
     return stream.read(sec.size)
 
@@ -809,12 +779,10 @@ def _index_tpks(data, wanted, out, maxdim, label, verbose=False):
                     rgba = decode_dxt(px, t["width"], t["height"], t["fourcc"])
             except Exception:
                 continue
-            # The TPK record says outright whether this texture's alpha channel
-            # is coverage (alphaUsageType 1 = punchthrough, 2 = real alpha) or
-            # not used at all (0), so that replaces scene_pack.force_opaque()'s
-            # "is the max alpha 255?" guess for world art. A type-0 texture's
-            # alpha is a gloss/detail mask the retail renderer never blends
-            # with, so it is flattened; the other two keep their real alpha.
+            # The TPK record says whether the alpha channel is coverage
+            # (alphaUsageType 1 = punchthrough, 2 = real alpha) or unused (0).
+            # A type-0 texture's alpha is a gloss/detail mask retail never
+            # blends with, so it is flattened; the other two keep theirs.
             if t["alpha_usage"] == 0:
                 rgba = scene_pack.force_opaque(rgba, always=True)
             rgba, tw, th = car_pack.box_downscale(rgba, t["width"],
@@ -885,17 +853,16 @@ def read_texture_anims(stream, sections):
 
 def build_texture_index(stream, sections, wanted, maxdim, verbose=False,
                         global_dir=None):
-    """hash -> (name, w, h, rgba) for every wanted hash found in any section's
-    TPK, falling back to `GLOBAL/` for the ones no section carries.
+    """hash -> (name, w, h, rgba, material, scroll) for every wanted hash found
+    in any section's TPK, falling back to `GLOBAL/` for the ones no section
+    carries.
 
-    One pass over the whole stream file; only wanted hashes are decoded, which
-    keeps this to a few hundred textures out of the thousands the world ships.
+    One pass over the whole stream file; only wanted hashes are decoded, a few
+    hundred textures out of the thousands the world ships.
 
     The downscale to `maxdim` happens here rather than at pack time because a
-    whole-world run wants 1562 of these live at once: at retail resolution that
-    is well over a gigabyte of decoded RGBA held for the length of the run,
-    against about a hundred megabytes once they are cut to 128px -- and every
-    consumer downscales them to exactly this anyway.
+    whole-world run holds all of them at once, which at retail resolution is
+    well over a gigabyte of RGBA.
 
     The `GLOBAL/` pass runs only on what the stream could not resolve, so a
     run whose art all lives in the stream pays nothing for it.
@@ -980,6 +947,8 @@ def read_scenery_groups(data):
 
 
 def read_scenery_group(data, base, end):
+    """(infos, instances) of one 0x80034100 group, or None if it places nothing.
+    Record layouts are in read_scenery_groups()."""
     chunks = {}
     o = base
     while o + 8 <= end:
@@ -1025,7 +994,7 @@ def read_scenery_group(data, base, end):
         instances.append(inst)
         by_index[i] = inst
 
-    # The scenery-group overrides that name an instance here (TASKS.md #237).
+    # The scenery-group overrides that name an instance here.
     # LoaderScenery (Speed.elf 0x80207d50) reads the section number from the
     # header, which it finds at (chunk + 0x17) & ~0xf -- the same alignment
     # holds section-relative because every section sits 128-aligned in the
@@ -1043,17 +1012,10 @@ def read_scenery_group(data, base, end):
     return (infos, instances)
 
 
-# Which detail level a placement was baked at. The retail scenery info record
-# names the same model at three of them -- A (near), B (mid), Z (far), 0 where
-# a level is absent -- and EA authored the chain for the whole city: of L4RA's
-# 42,469 freeroam instances every single one ships a B and 68% ship a Z. This
-# converter used to take info["lods"][0] for all of them at every distance and
-# throw the other two away, so the port drew the entire world at maximum detail
-# from any range (TASKS.md #173). Measured over the whole world, the far pick
-# is 59.5% fewer triangles and 57.7% fewer vertices than the near one.
-#
-# Which of them retail draws is Speed.elf's DrawAScenery (0x80208fa4), decided
-# per instance per frame from the instance's size on screen (TASKS.md #247):
+# Which detail level a placement is baked at. The retail scenery info record
+# names the same model at three of them: A (near), B (mid) and Z (far), 0 where
+# a level is absent. Which one is drawn is decided per instance per frame from
+# the instance's size on screen (Speed.elf DrawAScenery, 0x80208fa4):
 #
 #     R = SceneryInfo +0x3c + 6.0
 #     d = |instance translation - camera|
@@ -1063,10 +1025,9 @@ def read_scenery_group(data, base, end):
 #     A if A.polys <= 39, or A.volume > 0 and P / max(A.density, 6) >= 9.5
 #     B otherwise, and nothing at all if the B slot is empty
 #
-# Z is never drawn in the player view; only the reflection and shadow views
-# (view flags 0x800/0x1000) take it. The old far tier here preferred Z, which
-# is the grey block-out the #247 flyover showed. The env faces (#166) are
-# the port's one view that does draw it -- see TIER_ENV.
+# Z is a grey block-out that is never drawn in the player view; only the
+# reflection and shadow views (view flags 0x800/0x1000) take it. The env faces
+# are the port's view that does -- see TIER_ENV.
 #
 # So a placement is baked at A, at B, or once for both:
 #
@@ -1080,7 +1041,7 @@ def read_scenery_group(data, base, end):
 # The rule's inputs ride along per instance (SCENERY_LOD_*, pack_instance_block)
 # and model3d.c evaluates it at runtime; nothing here decides a distance.
 #
-# And a fourth, for the car's reflection (TASKS.md #166):
+# And a fourth, for the car's reflection:
 #
 #   ENV   the model the six env-map faces draw -- Z, or B for a 0x400
 #         instance (INST_FLAG_ENV_*) -- when it is not already baked into the
@@ -1105,7 +1066,7 @@ ENV_REUSE = 1
 ENV_OWN = 2
 ENV_ONLY = 4
 
-# And how the reflection views (eViews 4 and 5, TASKS.md #296) draw it. Their
+# And how the reflection views (eViews 4 and 5) draw it. Their
 # SetupSceneryCullInfo mask (0x800 | 0x40 | 0x10) picks the same set as the env
 # faces', at the same Z model and P >= 32 (with the player camera's H), but
 # StuffScenery is called with 8 there, which leaves out every 0x400 instance --
@@ -1243,8 +1204,8 @@ def instance_placements(data, parts, groups, library, missing=None,
                 eset = scenery.set_for(inst, info, env=True)
                 flags = scenery.flags_for(inst)
             # The env faces' model: Z, or B under 0x400 (INST_FLAG_ENV_*).
-            # No fallback to another slot, as below; 2,292 of L4RA's env
-            # instances name no Z and are simply not in a reflection.
+            # No fallback to another slot: an instance that names no Z is
+            # simply not in a reflection.
             eh = 0
             if env and eset is not None and flags & INST_FLAG_ENV_VIEW:
                 eh = info["lods"][1] if flags & INST_FLAG_ENV_USE_B else info["lods"][2]
@@ -1362,12 +1323,7 @@ def build_model_library(stream, sections, wanted, seeded=()):
     first, then everything else.
 
     `seeded` is the (section_data, parts) of the sections this run has already
-    parsed -- they are searched for free rather than re-read. It replaces an
-    earlier `skip` parameter that *excluded* them from the search, which was
-    fine while a run converted a handful of sections and silently catastrophic
-    for a whole-world run: with all 360 geometry sections skipped there was
-    nothing left to search and every one of the 841 shared props went
-    unresolved, so the world came out as bare terrain.
+    parsed; they are searched too, without being read again.
     """
     lib = {}
     for data, parts in seeded:
@@ -1394,6 +1350,7 @@ def build_model_library(stream, sections, wanted, seeded=()):
 
 
 def parse_section_geometry(data):
+    """The section's geometry parts, or [] if it has none that parse."""
     try:
         return car_pack.parse_geometry(data)
     except SystemExit:
@@ -1430,11 +1387,10 @@ def build_blobs(placements, textures, maxdim, bank=None, verbose=False):
     # does not matter to the sort.
     #
     # Inside that, placements go in Morton order of where they stand. The
-    # runtime picks A, B or nothing per instance (#247) and draws each merged
-    # batch as the stretches of it whose instances are kept, one draw call per
-    # unbroken stretch -- and which instances are kept is a matter of where
-    # they are, so neighbours in the pool have to be neighbours in the world
-    # for the stretches to stay long. The retail file order is not that.
+    # runtime draws each merged batch as the unbroken stretches of it whose
+    # instances are kept, one draw call per stretch, and which are kept depends
+    # on where they are. So neighbours in the pool should be neighbours in the
+    # world; the retail file order is not that.
     placements = sorted(placements, key=lambda p: (p[4], p[5] and p[4] != TIER_FAR,
                                                    _spatial_key(p)))
 
@@ -1443,11 +1399,10 @@ def build_blobs(placements, textures, maxdim, bank=None, verbose=False):
         if not pv or not pi:
             continue
         # A placement whose matrix did not decode lands its vertices at
-        # 1e38-ish coordinates, and one such mesh poisons the whole section:
-        # the blob's bounding box -- which is what the runtime pager measures
-        # its load and drop radii against -- ends up spanning the float range,
-        # so the section is always "near" and never drops. L4RA's C28 is a real
-        # instance of this. Drop the placement rather than the section.
+        # 1e38-ish coordinates and wrecks the section's bounding box, which the
+        # pager measures its load and drop radii against: the section would
+        # always be "near" and never drop. L4RA's C28 has one. Drop the
+        # placement rather than the section.
         if not _placement_sane(pos, rot):
             continue
         if state["verts"] and len(state["verts"]) + len(pv) > MAX_VERTS:
@@ -1469,14 +1424,9 @@ def build_blobs(placements, textures, maxdim, bank=None, verbose=False):
                 if c > hi[i]: hi[i] = c
             # V negated for the PICA200's flipped texture V axis (see car_pack).
             wv.append((wx, wy, wz, cr, cg, cb, u, -v))
-        # The bounding box is checked *after* the transform, not just on the
-        # placement's own translation and rotation, because the garbage does
-        # not only come from the matrix -- L4RA's A37, C28, G23 and H33 each
+        # Checked again after the transform: L4RA's A37, C28, G23 and H33 each
         # place a mesh whose own vertices are already 1e34-ish, which a sane
-        # matrix faithfully carries into the world. One such mesh takes the
-        # section's box to the float range, and the pager measures its load and
-        # drop radii against exactly that box, so the section would read as
-        # permanently underfoot and never drop.
+        # matrix carries into the world with the same effect.
         if not _bbox_sane(lo, hi):
             continue
 
@@ -1510,13 +1460,9 @@ def build_blobs(placements, textures, maxdim, bank=None, verbose=False):
         state["indices"].extend(i + base for i in pi)
 
         for (first_index, index_count, tex_slot, flags) in psubs:
-            # A slot past the end of the part's list is a decode failure, not a
-            # texture the data is missing: the subset names a slot the part
-            # really ships, so an out-of-range one means the texture leaf was
-            # read short. Count those separately -- quietly folding them into
-            # hash 0 skipped the `elif th` below, so they were reported as
-            # nothing at all, and that is what hid the shifted 0x134012 leaves
-            # for as long as they shipped (TASKS.md #225).
+            # A slot past the end of the part's list is a decode failure (the
+            # texture leaf was read short), not a texture the data is missing,
+            # so it is counted and reported on its own.
             if tex_slot < len(part["textures"]):
                 th = part["textures"][tex_slot]
             else:
@@ -1553,6 +1499,7 @@ WORLD_SANE_LIMIT = 100000.0
 
 
 def _placement_sane(pos, rot):
+    """False for a translation or rotation that is NaN, infinite or absurd."""
     for v in tuple(pos) + tuple(rot):
         if v != v or v in (float("inf"), float("-inf")):
             return False
@@ -1560,6 +1507,7 @@ def _placement_sane(pos, rot):
 
 
 def _bbox_sane(lo, hi):
+    """False for a box that is NaN, infinite or outside WORLD_SANE_LIMIT."""
     for v in tuple(lo) + tuple(hi):
         if v != v or v in (float("inf"), float("-inf")):
             return False
@@ -1567,6 +1515,9 @@ def _bbox_sane(lo, hi):
 
 
 def _new_blob_state():
+    """An empty blob being built: pools, batches, local texture and instance
+    tables. "insts" entries are [lodrec, lo, hi], "inst_index" maps id(lodrec)
+    to its slot."""
     return {"verts": [], "indices": [], "batches": [], "tex_order": [],
             "tex_index": {}, "bbmin": [1e30] * 3, "bbmax": [-1e30] * 3,
             "insts": [], "inst_index": {}}
@@ -1629,16 +1580,15 @@ def merge_batches_runs(batches, indices):
     return out_batches, out_indices, runs
 
 
-# The instance block (TASKS.md #247): what model3d.c needs to run
-# DrawAScenery's pick per instance. It sits between the index pool and the
-# texture blob, which is where a reader that predates it already stops, so an
-# older build reads these blobs unchanged and simply draws without it.
+# The instance block: what model3d.c needs to run DrawAScenery's pick per
+# instance. It sits between the index pool and the texture blob, a gap that
+# readers without instance support skip.
 #
 #   0x00  char  magic[4]   "NFSI"
 #   0x04  u32   numInstances
 #   0x08  u32   numRuns
-#   0x0c  u32   envFirst + 1: the batch the env tier starts at (TASKS.md
-#               #166), 0 for a blob with no env model at all
+#   0x0c  u32   envFirst + 1: the batch the env tier starts at, 0 for a blob
+#               with no env model at all
 #         Instance[numInstances] {
 #             f32 lo[3], hi[3];  the scenery record's world box (+0x00), or the
 #                                placed geometry's when that did not decode
@@ -1650,8 +1600,7 @@ def merge_batches_runs(batches, indices):
 #         Run[numRuns] { u32 firstIndex; u16 triangles; u16 instance; }
 #                      in pool order, each inside one batch        // 8 bytes
 #
-# Then the reflection views' table (TASKS.md #296; mirror_row()), which a
-# build that predates it never reads -- it stops at the runs:
+# Then the reflection views' table (see mirror_row()):
 #
 #         char  magic[4]   "NFSR"
 #         u32   numRows
@@ -1673,11 +1622,10 @@ def pack_instance_block(insts, runs, env_first=None):
     recs = bytearray()
     rows = []
     for rec, glo, ghi in insts:
-        # The record's own box, grown to hold what the instance draws. Across
-        # L4RA 489 of 48,973 records do not hold their placed geometry -- by up
-        # to 35.8 m, mostly in the A21+ LOD sections -- and a frustum test
-        # against such a box drops geometry that is still on screen. Growing it
-        # can only draw more off screen, never less on it.
+        # The record's own box, grown to hold what the instance draws. About 1%
+        # of L4RA's records do not hold their placed geometry (by up to 36 m),
+        # and a frustum test against such a box would drop geometry that is
+        # still on screen.
         b = rec["box"]
         if _bbox_sane(b[:3], b[3:]):
             lo = [min(b[i], glo[i]) for i in range(3)]
@@ -1714,8 +1662,10 @@ def pack_instance_block(insts, runs, env_first=None):
 
 
 def _flush_blob(state, textures, maxdim, bank=None):
+    """Turn a finished blob state into (.nfsc bytes, info dict): build the
+    texture table, merge the batches tier by tier, append the instance block."""
     tex_entries, tex_blob = [], bytearray()
-    # Texture animations (#326): the other frames as extra table entries.
+    # Texture animations: the other frames as extra table entries.
     order = list(state["tex_order"])
     for th in state["tex_order"]:
         for fh in TEX_ANIM_FRAMES.get(th, ()):
@@ -1735,27 +1685,18 @@ def _flush_blob(state, textures, maxdim, bank=None):
         tex_entries.append((th, w, h, fmt, len(tex_blob), mat))
         tex_blob.extend(pixels)
 
-    # One draw call per texture instead of one per prop instance -- see
-    # car_pack.merge_batches. Without it a section is over a thousand draw
-    # calls and four resident sections overrun the GPU command buffer.
+    # One draw call per texture instead of one per prop instance (see
+    # car_pack.merge_batches); a section is over a thousand draw calls without
+    # it, and four resident sections overrun the GPU command buffer.
     #
-    # Merged per tier rather than over the whole blob, because a merge that
-    # spanned tiers would put near-LOD and far-LOD triangles in one draw call
-    # and there would be nothing left to select between. The cost is that a
-    # texture used by both tiers is two batches instead of one; the tiers are
-    # concatenated in order so each one stays a contiguous run.
+    # Merged per run rather than over the whole blob, so near-LOD and far-LOD
+    # triangles never share a draw call. The near tier is two runs, collidable
+    # then soft, so the physics cutoff can sit between them; one merge would
+    # return them interleaved.
     #
-    # Four runs, not three: the near one is split into its collidable batches
-    # and its soft ones (#183), so that the physics cutoff can sit between
-    # them. merge_batches() already keys on (texture, flags) and so would never
-    # have fused a soft batch with a hard one, but it returns them in
-    # first-appearance order, which is not good enough -- they have to be a
-    # contiguous run, hence a separate merge per run.
-    #
-    # The env tier (#166) goes last, past the physics cutoff at far_first; the
-    # player view never draws it, the env faces draw it and the base and far
-    # runs per instance (ENV_*). Its start rides in the instance block, since
-    # the header's lodSplit has no room for a third boundary.
+    # The env tier goes last, past the physics cutoff at far_first; the player
+    # view never draws it. Its start rides in the instance block, since the
+    # header's lodSplit has no room for a third boundary.
     batches, indices, runs = [], [], []
     near_first = far_first = 0
     env_first = None
@@ -1781,7 +1722,7 @@ def _flush_blob(state, textures, maxdim, bank=None):
     if env_first == len(batches):
         env_first = None
     # An env tier with no table to say which instances own it would be drawn
-    # by an old reader's far pass; there is always a table, but say so.
+    # as part of the far run. There is always a table, but say so.
     assert env_first is None or state["insts"]
 
     inst_block = pack_instance_block(state["insts"], runs, env_first)
@@ -1798,12 +1739,8 @@ def _flush_blob(state, textures, maxdim, bank=None):
         "lodsplit": lod_split,
         "instances": len(state["insts"]), "runs": len(runs),
         "instbytes": len(inst_block),
-        # Indices per tier, for the conversion summary -- the far run is the
-        # geometry a distant section draws *instead of* the near one, so the
-        # pair is the saving this whole exercise is for.
-        # Base / near / far. The near figure covers both of the near run's
-        # halves: a soft batch is still drawn, it is only not collided with,
-        # so it belongs in the near draw cost like any other near batch.
+        # Triangles in the base / near / far / env runs, for the summary.
+        # tiertris[1] stops at far_first, so it includes the soft near batches.
         "tiertris": tuple(
             sum(b[1] for b in batches[a:z]) // 3
             for a, z in ((0, near_first), (near_first, far_first),
@@ -1816,18 +1753,15 @@ def _flush_blob(state, textures, maxdim, bank=None):
 def core_bbox(path, hdr):
     """The box holding all but the outermost CORE_TRIM of a blob's vertices.
 
-    The pager's whole decision is "how far is the car from this section", and
-    measuring that against the section's true bounding box is wrong for the
-    sections that carry the skyline plate and the distant-LOD shells. L4RA's
-    A99 spans 9 km of X and A21 6.6 km; a car anywhere in Bayview is *inside*
-    those boxes, so they read as permanently underfoot, never drop, and sit on
-    the resident-section budget that the street tiles around the car need.
+    The pager asks "how far is the car from this section", and the true
+    bounding box is wrong for that in sections that carry the skyline plate or
+    distant-LOD shells: L4RA's A99 spans 9 km of X, so a car anywhere in
+    Bayview is inside it and the section would never drop.
 
-    Those shells are a handful of enormous triangles, though, and the section's
-    real content is the few hundred metres of city the rest of its vertices
-    describe. So the index carries both: the true box, which is what drawing
-    culls against (the skyline should be drawn from far away -- that is its
-    job), and this trimmed one, which is what paging measures.
+    Those shells are a handful of enormous triangles, so trimming the extreme
+    vertices leaves the few hundred metres of city the section is really about.
+    The index carries both: drawing culls against the true box, paging measures
+    against this one.
     """
     n_vert = struct.unpack_from("<I", hdr, 0x10)[0]
     n_tex = struct.unpack_from("<I", hdr, 0x08)[0]
@@ -1850,10 +1784,9 @@ def core_bbox(path, hdr):
 
 
 # .nfsc files that share the output directory with the sections but are NOT
-# places: the skydome and the car shadow, written there by tools/sky_pack.py and
-# tools/shadow_pack.py (TASKS.md #148). They are unit-sized models the renderer
-# positions itself, so indexing them would hand the pager two sections sitting
-# on the world origin -- and drag the world bbox back to it.
+# places: the skydome and the car shadow (tools/sky_pack.py, shadow_pack.py).
+# They are unit-sized models the renderer positions itself; indexed, they would
+# read as sections sitting on the world origin.
 NOT_SECTIONS = ("SKYDOME.NFSC", "SHADOW.NFSC")
 
 
@@ -2021,20 +1954,10 @@ def main():
         data = read_section(stream, sec)
         parts = parse_section_geometry(data)
         groups = [] if args.no_props else read_scenery_groups(data)
-        # A section with no geometry of its OWN is still a place. It can carry
-        # nothing but a scenery placement table, every entry of which points at
-        # a model authored in one of the shared X* library sections -- pass 2
-        # resolves those against `library` and does not care that the section
-        # contributed no parts.
-        #
-        # Skipping on `not parts` alone silently deleted 23 real city sections
-        # from L4RA: A98, C42, C44, C53, C57, C58, C66, C67, C69, C72, C73,
-        # C76, C80, C85, C86, C88, C89, D42, D43, D46, E49, G99 and M41. C88 is
-        # the one that made it obvious -- it holds XB_BodyShopA_1a_RB_00 and the
-        # ~35 spotlights and bulbs that light it, i.e. the entire body shop the
-        # career spawn point parks you in front of, and the user reported the
-        # shop, its glow and its interaction marker all missing from a spot
-        # where the retail game draws them.
+        # A section with no geometry of its own is still a place if it has a
+        # placement table: every entry can point at a model in the shared X*
+        # sections, which pass 2 resolves. 23 of L4RA's city sections are like
+        # that, C88 with the career spawn's body shop among them.
         if not parts and not groups:
             continue
         geo.append([sec, data, parts, groups, None])
@@ -2046,9 +1969,8 @@ def main():
             sec, data, parts, groups = entry[0], entry[1], entry[2], entry[3]
             hit = False
             # Placement-only sections have no vertices to test, so test where
-            # their instances sit instead. Terrain instances are the origin with
-            # an identity transform and say nothing about location, so skip
-            # those the same way the spawn survey does.
+            # their instances sit. Terrain instances have a zero translation
+            # and say nothing about location; skip those.
             for infos, instances in groups:
                 for inst in instances:
                     ix, iy, iz = inst["pos"]
@@ -2083,11 +2005,8 @@ def main():
     # Pass 2: resolve every placed model. Most props are authored once in a
     # shared X* section and instanced from all over the world, so a section's
     # own part list is only half the answer.
-    # Every level of the chain, not just the first that exists: with LOD
-    # selection on, a prop needs its far model resolved as well as its near
-    # one, and the two are usually authored in different library sections.
-    # (`break` after the first hash was right only while the far ones were
-    # being thrown away.)
+    # With LOD on, every level of the chain is needed, not just the first that
+    # exists; the levels are usually authored in different library sections.
     need = set()
     for sec, data, parts, groups, _ in geo:
         for infos, instances in groups:
@@ -2103,7 +2022,7 @@ def main():
     if scenery is not None:
         print("scenery groups: %d groups over %d overrides, %d sets"
               % (len(scenery.names), len(scenery.overrides), len(scenery.sets)))
-    # The moving world animations' models (#239): worldanim.c draws them out of
+    # The moving world animations' models: worldanim.c draws them out of
     # WANIM.nfsc. Retail's WorldModel takes the entity's +0c alone -- no LOD.
     anims = scenery.anims if scenery is not None and not args.no_props else None
     if anims is not None:
@@ -2137,6 +2056,7 @@ def main():
               % ((len(anims.moving), len(anims.moving_trees), len(anims.models)) +
                  anims.check_frame0()))
 
+    # Pass 3: place every instance, and collect the textures they use.
     missing_models = {}
     wanted = set()
     dropped_instances = {}
@@ -2192,7 +2112,7 @@ def main():
         print("unplaced models (%d distinct):" % len(missing_models))
         for n, c in sorted(missing_models.items(), key=lambda kv: -kv[1])[:10]:
             print("  %-32s x%d" % (n, c))
-    # Texture animations (#326): every frame of one a placement names.
+    # Texture animations: every frame of any one that a placement names.
     tex_anims = {h: a for h, a in read_texture_anims(stream, sections).items()
                  if any(f in wanted for f in a[3])}
     TEX_ANIM_FRAMES.clear()
@@ -2226,6 +2146,7 @@ def main():
     inst_all = [0, 0, 0]   # instances, runs, block bytes
     unresolved_all = {}
     badslots_all = 0
+    # Pass 4: bake each section into its .nfsc file(s).
     for sec, data, parts, groups, placements in geo:
         blobs = build_blobs(placements, textures, args.maxdim, bank,
                             args.verbose)

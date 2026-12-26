@@ -131,7 +131,7 @@ from fng_parse import b_string_hash  # noqa: E402
 NFSM_VERSION = 3
 NFSK_VERSION = 4
 NFSK_HDR = 0xA0
-NO_KIT = 0xFF
+NO_KIT = 0xFF                  # an Entry's kit index when no file has the model
 KIT_NAME_LEN = 32
 KIT_FLAG_WHEELS = 1
 
@@ -139,8 +139,8 @@ KIT_FLAG_WHEELS = 1
 CH_MODEL_TABLE = 0x0003460A    # CarPartModelTable, 36-byte records
 CH_CAR_TYPES = 0x0003460B      # u32 name hashes: the selector-1 base names
 MODEL_TABLE_STRIDE = 36
-NO_HASH = 0xFFFFFFFF
-NO_MODEL = 0xFFFF
+NO_HASH = 0xFFFFFFFF           # an empty model slot, and bStringHash's start value
+NO_MODEL = 0xFFFF              # a part that draws nothing; also "no string" in a model record
 
 # Part attributes (keys are bStringHash of the attribute name).
 ATTR_BASE_NAME = 0xebb03e66    # selector >= 2: the part's own base-name hash
@@ -150,9 +150,9 @@ ATTR_LIGHT_BASE = 0x10c98090   # headlight/brakelight parts: their texture base
 ATTR_SIZE = b_string_hash("SIZE")
 ATTR_SHAPE = b_string_hash("SHAPE")
 ATTR_NAME = b_string_hash("NAME")
-# A paint or window-tint part's light material (TASKS.md #166): the name hash
-# CarRenderInfo's constructor hands elGetLightMaterial for the body paint
-# (GC slot 0x3f), the window tint (0x99) and the eight component paints.
+# A paint or window-tint part's light material: the name hash CarRenderInfo's
+# constructor hands elGetLightMaterial for the body paint (GC slot 0x3f), the
+# window tint (0x99) and the eight component paints.
 ATTR_LIGHT_MATERIAL = 0x6ba02c05
 # A wheel part's rim size in inches (KEY_INNER_RADIUS): RenderTireMask
 # (SPEED2.EXE 0x620600) sizes the frontend's black disc behind each rim by the
@@ -162,11 +162,11 @@ ATTR_INNER_RADIUS = 0xeb0101e2
 # or art ships; the suffix is kept because retail checks for it.
 DECAL_SUFFIXES = ("_SQUARE", "_RECT", "_WIDE")
 DECAL_KIT = "DECALS"
-# The cracked panes (TASKS.md #324). UpdateCarReplacementTextures (Speed.elf
-# 0x802353FC, SPEED2.EXE 0x615280) points a window slot at
-# DamagedWindowHashes[level] (0x8037127C): WINDOW, then these three, all in
-# GLOBALB's Global\GlobalTextures.tpk. Only a car whose glass can break carries
-# them (carkit.c's carkit_glass), so they ship once, in their own kit.
+# The cracked panes. UpdateCarReplacementTextures (Speed.elf 0x802353FC,
+# SPEED2.EXE 0x615280) points a window slot at DamagedWindowHashes[level]
+# (0x8037127C): WINDOW, then these three, all in GLOBALB's
+# Global\GlobalTextures.tpk. Only a car whose glass can break carries them
+# (carkit.c's carkit_glass), so they ship once, in their own kit.
 GLASS_KIT = "GLASS"
 GLASS_TEXTURES = ("WINDOW_DAMAGE0", "WINDOW_DAMAGE1", "WINDOW_DAMAGE2")
 
@@ -208,7 +208,7 @@ SKIN_SIZE = cp.SKIN_SIZE
 # names geometry_files() finds. AUDIO is the trunk install's components (the
 # amps, LCDs, NOS bottles, crossovers, speakers and the EMPTY placeholders):
 # Render draws them on the frontend car and the player's car, open trunk or
-# not (TASKS.md #314; the world car takes the EMPTY ones).
+# not; the world car takes the EMPTY ones.
 DEFAULT_LIBS = ("SPOILER", "SPOILER_HATCH", "SPOILER_SUV", "ROOF", "MIRRORS_BODY",
                 "MIRRORS_POST", "MIRRORS_SUV", "MIRRORS_HUMMER", "EXHAUST", "PLATES",
                 "BRAKES", "WHEELS_*", "AUDIO")
@@ -218,8 +218,7 @@ AUDIO_KIT = "AUDIO"
 AUDIO_EMPTY = tuple("AUDIO_COMP_EMPTY_%s%s_A" % (s, p)
                     for s in ("SMALL", "MEDIUM", "LARGE") for p in ("", "_PAINT"))
 # The cars: all 31 a player can own, the same set car_pack.py makes a stock
-# CARS/<CAR>.nfsc of. A career car can be any of them, and the frontend's
-# DDAY_PLAYER_CAR preset is a 350Z (TASKS.md #206, #207).
+# CARS/<CAR>.nfsc of. A career car can be any of them.
 DEFAULT_CARS = ("240SX", "3000GT", "350Z", "A3", "CELICA", "CIVIC", "COROLLA", "CORSA",
                 "ECLIPSE", "ESCALADE", "FOCUS", "G35", "GOLF", "GTO", "HUMMER",
                 "IMPREZAWRX", "IS300", "LANCEREVO8", "MIATA", "MUSTANGGT", "NAVIGATOR",
@@ -296,10 +295,12 @@ class PartsDb:
             self.names.setdefault(h, name)
 
     def pstr(self, index4):
+        """The pool string a table refers to; the tables store offset / 4."""
         o = index4 * 4
         return self.pool[o:self.pool.index(b"\0", o)].decode("latin1")
 
     def level(self, ph):
+        """The part's upgrade level, 0 = stock."""
         return (self.records[ph][0] >> 8) >> 5
 
     def part_slot(self, ph):
@@ -385,6 +386,7 @@ def texture_sources(pc_root, kit, path, exe, globals_):
 
 
 def find_tex(sources, th):
+    """The (name, w, h, rgba) of texture `th` in the first source that has it."""
     for s in sources:
         if th in s:
             return s[th]
@@ -517,6 +519,7 @@ def build_decal_attrs(db, verbose=False):
 
 
 def pack_partmodels(entries, kits, decal_attrs):
+    """The PARTMODELS.nfsm bytes (layout in the module docstring)."""
     hdr = 0x20
     ents = b"".join(struct.pack("<IIIIBBBB6I", *e) for e in entries)
     names = b"".join(k.encode("ascii").ljust(KIT_NAME_LEN, b"\0") for k in kits)
@@ -591,7 +594,9 @@ def pack_kit(kit, path, wanted, pc_root, exe, globals_, light_bases, maxdim, ver
 
     # Textures: every slot's default, plus the light states carkit.c can swap
     # in and, for a car, the skin carskin.c composites.
-    texs = {}         # texHash -> (name, w, h, rgba, skin); rgba None = skin
+    # texHash -> (name, w, h, rgba, skin). rgba None = skin: only its size is
+    # packed, the pixels are made at runtime.
+    texs = {}
     slot_map = {}
     unresolved = set()
     for s in sorted(slots):
@@ -657,6 +662,8 @@ def encode_textures(texs, sources, maxdim, verbose):
 
 def nfsk_file(tex_entries, tex_blob, slot_map, part_recs, batches, marker_recs,
               verts, indices, wheels):
+    """The .nfsk bytes (layout in the module docstring). A texture-only kit
+    passes empty lists and wheels=None."""
     body = bytearray()
     for (th, w, h, fmt, mat, off) in tex_entries:
         body += struct.pack("<IHHHHI", th, w, h, fmt, mat, off)
@@ -733,6 +740,7 @@ def pack_glass(globals_, maxdim, verbose):
 
 
 def write_atomic(path, blob):
+    """Writes through a temp file, so a failed run never leaves half a file."""
     os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
     tmp = path + ".tmp"
     with open(tmp, "wb") as f:
@@ -750,8 +758,8 @@ def main():
     ap.add_argument("--libs", nargs="*", default=list(DEFAULT_LIBS),
                     help="library kits to pack (default: %s)" % " ".join(DEFAULT_LIBS))
     ap.add_argument("--exe", default=None, help="SPEED2.EXE, for HUFF textures")
-    # Same default and the same reasoning as car_pack.py's: the player's car
-    # is always a few metres from the camera, and 512 is the retail source.
+    # Same default as car_pack.py's: the player's car is always a few metres
+    # from the camera, and 512 is the retail source size.
     ap.add_argument("--max-texture", type=int, default=512)
     ap.add_argument("-v", "--verbose", action="count", default=0)
     args = ap.parse_args()
@@ -780,6 +788,7 @@ def main():
     out = os.path.join(args.out, "CARS", GLASS_KIT + ".nfsk")
     write_atomic(out, blob)
     print("%s: %d bytes" % (out, len(blob)))
+    # Then the car and library kits: --libs may hold wildcards.
     kit_list = []
     for k in [k.upper() for k in args.cars + args.libs]:
         hits = sorted(n for n in files if fnmatch.fnmatchcase(n, k)) if "*" in k else [k]
@@ -793,6 +802,7 @@ def main():
         if kit not in files:
             raise SystemExit("no geometry file for kit %s" % kit)
         wanted = set()
+        # Every model any part draws out of this file, at all four LODs.
         if kit in kits:
             kid = kits.index(kit)
             for e in entries:

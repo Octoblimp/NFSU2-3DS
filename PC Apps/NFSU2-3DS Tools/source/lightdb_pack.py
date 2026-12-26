@@ -83,6 +83,7 @@ def read_packs(stream_path, sections):
             blob = track_pack.read_section(f, sec)
 
             def walk(o, end, depth):
+                # Look for light packs, going into containers up to four deep.
                 while o + 8 <= end:
                     tag, size = struct.unpack_from("<II", blob, o)
                     if o + 8 + size > end:
@@ -103,6 +104,7 @@ def read_packs(stream_path, sections):
 
 
 def parse_pack(blob, base, kids, name):
+    """One light pack, checked: its section number, tree nodes (raw) and lights."""
     ho, hs = payload(blob, base, HEADER_TAG, kids)
     if hs < 0x20:
         raise SystemExit("%s: light pack header is %d bytes" % (name, hs))
@@ -121,6 +123,7 @@ def parse_pack(blob, base, kids, name):
         n = blob[to + 0x10 + i * NODE:to + 0x10 + (i + 1) * NODE]
         cnt = struct.unpack_from("<h", n, 0x0e)[0]
         idx = struct.unpack_from("<10h", n, 0x1c)
+        # Children for a parent node; for a leaf, minus its number of lights.
         k = abs(cnt)
         if k > 10:
             raise SystemExit("%s: node %d lists %d" % (name, i, k))
@@ -149,6 +152,7 @@ def parse_pack(blob, base, kids, name):
 
 
 def pack(packs):
+    """The WORLD.NFSL bytes: header, pack table, all the nodes, all the lights."""
     nodes = sum(len(p["tree"]) for p in packs)
     lights = sum(len(p["lights"]) for p in packs)
     po = 0x20
@@ -196,6 +200,7 @@ def main():
     print("%s: %d bytes, %d packs, %d nodes, %d lights" % (
         dst, len(blob), len(packs), sum(len(p["tree"]) for p in packs), nl))
     if args.verbose:
+        # How many lights share each type, state, radii and colour.
         kinds = {}
         for p in packs:
             for L in p["lights"]:

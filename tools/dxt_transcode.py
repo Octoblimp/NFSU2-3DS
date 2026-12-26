@@ -38,6 +38,7 @@ except ImportError:
 
 
 def _unpack565(c):
+    """RGB565 to 8 bits a channel, the top bits repeated in the low ones."""
     r = (c >> 11) & 0x1F
     g = (c >> 5) & 0x3F
     b = c & 0x1F
@@ -48,6 +49,7 @@ def _unpack565(c):
 
 
 def decode_dxt1_block(data, off):
+    """One 8-byte DXT1 block as 16 (r, g, b, a) texels, row by row."""
     c0, c1 = struct.unpack_from("<HH", data, off)
     bits = struct.unpack_from("<I", data, off + 4)[0]
     r0, g0, b0 = _unpack565(c0)
@@ -67,10 +69,10 @@ def decode_dxt1_block(data, off):
 
 
 def decode_dxt3_block(data, off):
-    # Standard DXT3 order: [8B 4-bit alpha][8B DXT1 colour]. If these ever
-    # decode as coherent-but-horizontally-wrapped images, the base offset is
-    # wrong by 8 bytes (half a block), not the half ordering -- see the note on
-    # decode_dxt3_block() in 3DS Files/source/texpack.c.
+    """One 16-byte DXT3 block as 16 (r, g, b, a) texels, row by row."""
+    # Order: 8 bytes of 4-bit alpha, then the DXT1 colour. If textures decode
+    # as coherent but horizontally wrapped images, the base offset is wrong by
+    # half a block; the order of the halves is not the problem.
     alpha_bits = struct.unpack_from("<Q", data, off)[0]
     rgb = decode_dxt1_block(data, off + 8)
     out = [None] * 16
@@ -83,6 +85,7 @@ def decode_dxt3_block(data, off):
 
 
 def decode_dxt(data, width, height, fourcc):
+    """A whole DXT1 or DXT3 image (`fourcc` in bytes) as RGBA8888."""
     if fourcc not in (b"DXT1", b"DXT3"):
         raise ValueError(f"unsupported DXT variant {fourcc!r}")
     block_size = 8 if fourcc == b"DXT1" else 16
@@ -110,6 +113,7 @@ def decode_dxt(data, width, height, fourcc):
 
 
 def decode_bgra(data, width, height):
+    """D3DFMT_A8R8G8B8 bytes as RGBA8888."""
     out = bytearray(width * height * 4)
     for i in range(width * height):
         b, g, r, a = data[i * 4:i * 4 + 4]
@@ -154,20 +158,15 @@ def _decode_block_trailer(out):
         return None
     trailer = out[-156:]
     name = trailer[12:32].split(b"\x00")[0].decode("ascii", "replace")
-    # Trailer fields, measured across all 9 records of
-    # GLOBAL/HUD_CustomTextures_00.bin: +48 is the pixel run's offset in the
-    # pack and +52 the palette's, +56 the total pixel byte count (base mip
-    # *plus* every smaller mip), +60 the palette size (1024 for P8, 0
-    # otherwise) and +64 the base mip alone -- +64 comes out as width*height
-    # for P8 and as the DXT block-byte count for DXT3, on every record.
+    # Trailer fields: +48 is the pixel run's offset in the pack and +52 the
+    # palette's, +56 the total pixel byte count (base mip plus every smaller
+    # one), +60 the palette size (1024 for P8, else 0) and +64 the base mip's
+    # byte count alone.
     #
     # The block starts with its pixels, and a palettised block's CLUT comes
-    # AFTER them: +52 - +48 is +56 rounded up to 128 bytes on all four P8
-    # records (TACH_FILL_CUSTOM_00's 87360 pixel bytes are followed by 64 of
-    # padding, then the CLUT). Reading the CLUT from in front of the pixels
-    # instead decodes pixel bytes as palette entries, which is how the needle
-    # once came out as one flat (75,75,75,75) texel -- its real art is a
-    # tapered bar in the lower half of the texture.
+    # AFTER them, at +52 - +48 from the start: the pixel size rounded up to
+    # 128 bytes. Taking it from in front of the pixels would decode pixel
+    # bytes as palette entries.
     pixel_data_size = struct.unpack_from("<I", trailer, 64)[0]
     pixels_off, palette_off = struct.unpack_from("<II", trailer, 48)
     palette_size = struct.unpack_from("<I", trailer, 60)[0]
@@ -203,20 +202,19 @@ def _decode_block_trailer(out):
 
 
 def iter_textures_with_hash(data, exe_path=None, huff_dec=None):
-    """Yield (hash, name, width, height, fourcc_or_d3dfmt, rgba_bytes) for every
-    JDLZ- or HUFF-compressed texture's base mip. Tries the authoritative
-    0x33310003 per-texture table first (see docs/formats/texture-tpk.md);
-    car/track TEXTURES.BIN files usually have this. Some track .BUN files
-    (no 0x33310003 table, e.g. TRACKS/*.BUN's embedded texture container)
-    instead pack their JDLZ/HUFF blocks back-to-back inside a single
-    0x33320002 leaf with no offset table, so as a fallback this also walks
-    every 0x33320002 leaf sequentially, using each block's own header
-    compressed_len to find the next one (JDLZ's compressed_len includes its
-    16-byte header; HUFF's excludes it -- see docs/formats/texture-tpk.md).
-    HUFF blocks are decoded via CPU emulation of the real decoder
-    (tools/huff.py); pass exe_path (path to SPEED2.EXE) or a pre-built
-    huff_dec (a huff.HuffDecompressor) to enable this -- if neither is given,
-    HUFF-compressed textures are skipped."""
+    """Yield (hash, name, width, height, format label, rgba bytes) for every
+    JDLZ- or HUFF-compressed texture's base mip.
+
+    Uses the 0x33310003 per-texture table when there is one, as car and track
+    TEXTURES.BIN files have (docs/formats/texture-tpk.md). Files without it
+    (e.g. the container inside TRACKS/*.BUN) pack their blocks back to back in
+    0x33320002 leaves, so those are walked block by block, each header's
+    compressed length giving the next one; JDLZ's length includes its 16-byte
+    header, HUFF's does not. The hash is None for those.
+
+    HUFF blocks need exe_path (SPEED2.EXE) or a ready huff.HuffDecompressor,
+    since the game's own decoder is emulated (tools/huff.py); without either
+    they are skipped."""
     if huff_dec is None and exe_path is not None:
         huff_dec = huff.HuffDecompressor(exe_path)
 
@@ -270,9 +268,8 @@ def iter_textures_with_hash(data, exe_path=None, huff_dec=None):
 
 
 def iter_textures(data, exe_path=None, huff_dec=None):
-    """iter_textures_with_hash() without the hash -- (name, width, height,
-    fourcc_or_d3dfmt, rgba_bytes), the long-standing tuple shape every existing
-    caller expects."""
+    """iter_textures_with_hash() without the hash: (name, width, height,
+    format label, rgba bytes)."""
     for rec in iter_textures_with_hash(data, exe_path=exe_path, huff_dec=huff_dec):
         yield rec[1:]
 

@@ -1,12 +1,11 @@
 #!/usr/bin/env python3
-"""Checks that every vertex shader writes each of its outputs once (TASKS.md #327).
+"""Checks that every vertex shader writes each of its outputs exactly once.
 
-The PICA200 freezes on a component of an output register it was told about
-that a vertex leaves unwritten or writes twice (3dbrew's GPU/Pitfalls). Azahar
-does not: scenehl.v.pica drew there and hung the 3DS's first world frame with
-outtc0.w and outtc2.zw never written. So every component of every `.out`
-register, including the ones its semantics leave unused, must be written
-exactly once on every path through main.
+The PICA200 freezes when a vertex leaves a component of a declared output
+register unwritten or writes it twice (3dbrew's GPU/Pitfalls). Azahar does not,
+so the mistake only shows on hardware. Every component of every `.out` register,
+including the ones its semantics leave unused, must therefore be written exactly
+once on every path through main.
 
 The walk follows picasso's structured flow: `call` takes the procedure's
 writes, an `ifu`/`ifc` block's branches must agree, and a write inside a `for`
@@ -28,6 +27,7 @@ import sys
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SOURCE = os.path.join(ROOT, "3DS Files", "source")
 COMPS = "xyzw"
+# Every swizzle letter (xyzw, rgba, stpq) as its xyzw component.
 MASK_LETTERS = {"x": "x", "y": "y", "z": "z", "w": "w",
                 "r": "x", "g": "y", "b": "z", "a": "w",
                 "s": "x", "t": "y", "p": "z", "q": "w"}
@@ -36,10 +36,12 @@ JUMPS = ("jmpc", "jmpu", "breakc", "break")
 
 
 class Unfollowable(Exception):
+    """The source uses flow this check can't follow; the file is skipped."""
     pass
 
 
 class ShaderError(Exception):
+    """The shader breaks the rule."""
     pass
 
 
@@ -62,7 +64,7 @@ def parse(path):
                 elif op == ".proc" and len(parts) >= 2:
                     cur = [("proc", parts[1], [])]
                 elif op == ".entry" and len(parts) >= 2:
-                    procs[".entry"] = parts[1]   # #352: the shared blob's mains
+                    procs[".entry"] = parts[1]   # the shared blob's mains
                 continue
             body = cur[-1][2]
             if op in OPENERS:
@@ -104,7 +106,7 @@ def dest_writes(parts, outs, aliases):
 
 
 def walk(path, stmts, outs, aliases, procs, depth=0):
-    """The writes along this statement list, each component counted."""
+    """(writes per output component along this statement list, whether it hit `end`)."""
     counts = {}
 
     def add(more):
@@ -151,7 +153,7 @@ def walk(path, stmts, outs, aliases, procs, depth=0):
 
 
 def check(path):
-    """None if the shader keeps the rule, else a list of what it breaks."""
+    """The rule breaks in one shader, as messages; empty if it keeps the rule."""
     outs, aliases, procs = parse(path)
     entry = procs.pop(".entry", "main")
     if entry not in procs:

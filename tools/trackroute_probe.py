@@ -1,10 +1,9 @@
 #!/usr/bin/env python3
 """Every posted road near a point, straight out of Routes<track><F|B>.bin.
 
-tools/ailine_dump.py prints the road the matcher *chose*. When that choice
-looks wrong there is no way to tell from its output whether a better road was
-there and lost, or whether no better road exists -- so this reads the file
-itself and lists all of them, with the fields the match is scored on.
+tools/ailine_dump.py prints the road the matcher *chose*. When that choice looks
+wrong, this shows whether a better road was there: it reads the file itself and
+lists every road near the point, with the fields the match is scored on.
 
     python tools/trackroute_probe.py <track> --at X Y [--reach 60] [--reverse]
     python tools/trackroute_probe.py <track> --widths
@@ -31,7 +30,9 @@ POINT_BYTES = 0x38
 
 
 def read_points(path):
-    """[(route, x, y, z, halfL, halfR, off0, off1, postF, postB)], file order."""
+    """([(route, x, y, z, halfL, halfR, off0, off1, postF, postB)], route count), in
+    file order. Lengths in metres; off0 / off1 are driving lines 0 and 1's lateral
+    offsets, postF / postB whether it is posted for racers forward / backward."""
     with open(path, "rb") as f:
         buf = f.read()
     pts = []
@@ -65,7 +66,8 @@ def read_points(path):
 
 
 def near(pts, px, py, reach):
-    """Segments whose closest point is within `reach` of (px, py)."""
+    """Segments whose closest point is within `reach` of (px, py), nearest first, as
+    (distance, first point's index, fraction along, closest x, y, segment length)."""
     out = []
     for i in range(len(pts) - 1):
         a, e = pts[i], pts[i + 1]
@@ -130,7 +132,7 @@ def main():
         a, e = pts[i], pts[i + 1]
         ex, ey = e[1] - a[1], e[2] - a[2]
         tx, ty = ex / seglen, ey / seglen
-        # lateral of the query point across the segment, right of its direction
+        # Lateral of the query point across the segment, right of its direction.
 
         lat = (px - a[1]) * ty - (py - a[2]) * tx
         hl = a[4] + (e[4] - a[4]) * u
@@ -143,8 +145,8 @@ def main():
         if args.dir:
             al = tx * dx + ty * dy
             up = al < 0.0
-            # where that road's racing line lands as a lateral across the
-            # race's own heading, the way ailine_build works it out
+            # Where that road's racing line lands as a lateral across the race's
+            # own heading, the way ailine_build works it out.
             nx, ny = dy, -dx
             rx, ry = ty, -tx
             off = -o1 if up else o0

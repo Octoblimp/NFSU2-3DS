@@ -94,9 +94,11 @@ RANDOM_VINYL_PAINT_JOBS = (
     ("VINYL_L1_COLOR02", "VINYL_L3_COLOR18", "VINYL_L3_COLOR19", "VINYL_L3_COLOR20"),
 )
 
+# Upgrade levels a ride has: one per physics path, the aero path last
 PATHS = 10
 OUTER_RADIUS = bstring_hash("OUTER_RADIUS")   # 0xCE7D8DB5
 INNER_RADIUS = bstring_hash("INNER_RADIUS")   # 0xEB0101E2
+# Byte offsets in a car's CarInfo record: the wheel radii that fit it
 CARINFO_OUTER = 0xDC
 CARINFO_INNER_MIN = 0xDD
 CARINFO_INNER_MAX = 0xDE
@@ -131,6 +133,8 @@ def random_level(rng, chances):
 
 
 class Ride:
+    """The parts fitted to one car, slot by slot (None = empty). `db` is
+    stockparts_pack's parts database, `data` the GLOBALB.BUN bytes."""
     def __init__(self, db, data, car):
         self.db, self.car = db, car
         self.name, self.stock_paint = db.cars[car]
@@ -146,6 +150,7 @@ class Ride:
         return self.db.get_part(self.hash, slot, part_hash, prev, level)
 
     def count(self, slot, level):
+        """How many parts fit the slot at this level."""
         n, p = 0, self.get(slot, level=level)
         while p is not None:
             n += 1
@@ -153,6 +158,7 @@ class Ride:
         return n
 
     def nth(self, slot, level, k):
+        """The k'th of those parts, in database order."""
         p = self.get(slot, level=level)
         for _ in range(k):
             p = self.get(slot, prev=p, level=level)
@@ -221,11 +227,11 @@ class Ride:
         mean = sum(levels) / 10.0
         for slot, stock, chances in RANDOM_PART_UPGRADES:
             if slot in (SPOILER, FRONT_BUMPER, ROOF):
-                lv = levels[9]
+                lv = levels[9]              # aero
             elif slot == EXHAUST:
-                lv = levels[3]
+                lv = levels[3]              # exhaust
             elif slot == FRONT_BRAKE:
-                lv = levels[6]
+                lv = levels[6]              # brakes
             else:
                 lv = int(mean)
             r = random_level(rng, chances[lv])

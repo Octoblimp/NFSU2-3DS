@@ -1,3 +1,4 @@
+// Loads the cars' collision hulls and finds them by car name. See carhull.h.
 #include "carhull.h"
 
 #include <stdio.h>
@@ -10,13 +11,14 @@
 #define CARHULL_VERSION 1u
 #define CARHULL_MAX     64
 
+// One hull: the hash of "<CAR>_CV", its vertex count and its positions (in s_data).
 typedef struct {
 	u32 hash;
 	int n;
 	const float* v;
 } Hull;
 
-static bool s_tried;
+static bool s_tried;      // the load was attempted; it is never retried
 static float* s_data;
 static Hull s_hull[CARHULL_MAX];
 static int s_count;
@@ -25,7 +27,7 @@ static u32 rd32(const u8* p) {
 	return (u32)p[0] | (u32)p[1] << 8 | (u32)p[2] << 16 | (u32)p[3] << 24;
 }
 
-// bStringHash, and its carry-on form bStringHash(s, h).
+// Retail's bStringHash, continued from `h`, so a name can be hashed in pieces.
 static u32 stringHash(const char* s, u32 h) {
 	for (; *s; s++) h = h * 33u + (u8)*s;
 	return h;
@@ -41,6 +43,7 @@ void carhull_load(const char* bunPath) {
 	memcpy(path, bunPath, (size_t)dir);
 	strcpy(path + dir, "CARHULLS.nfsg");
 
+	// Read the whole file into `all`; any failure leaves it NULL.
 	FILE* f = fopen(path, "rb");
 	if (!f) return;
 	u8* all = NULL;
@@ -57,8 +60,7 @@ void carhull_load(const char* bunPath) {
 		return;
 	}
 
-	// The floats are copied out to an aligned block: the file's are only
-	// 4-aligned by luck of the layout.
+	// The positions are copied out into one block that stays loaded; the file is freed.
 	const int count = (int)rd32(all + 8);
 	s_data = (float*)malloc((size_t)size);
 	if (!s_data) {

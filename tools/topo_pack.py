@@ -241,6 +241,7 @@ UNBOUNDED_Z = 2048.0
 WALLISH_NZ = 0.1
 GROUNDISH_NZ = 0.7
 
+# The packed record's own `kind` byte (see the module docstring).
 KIND_QUAD = 0x01
 KIND_WALL = 0x02
 KIND_GROUND = 0x04
@@ -337,10 +338,12 @@ def read_outlines(path):
 
 
 def section_name(number):
+    """121 -> "A21"."""
     return "%c%02d" % (chr(ord("A") + number // 100 - 1), number % 100)
 
 
 def group_name(table, i):
+    """The name in topology-group record i."""
     rec = table[i * GROUP_RECORD:(i + 1) * GROUP_RECORD]
     return rec[9:].split(b"\0")[0].decode("ascii", "replace")
 
@@ -382,13 +385,12 @@ def polygon_normal(verts):
 def pack_polygon(blob, rec, keep_dead=False):
     """One 32-byte runtime record plus its vertices, or None if it has no area.
 
-    With `keep_dead` a polygon with no area still gets a record, of kind 0,
-    and None for its vertices, so
-    a tree's indices stay retail's. Kind 0 is neither road nor wall, so no
-    query uses it, but its rflags are kept for the search's `flags & 0x0a`
-    stop. Retail could not use such a polygon either. With a zero normal,
-    GetAmountOutside comes out exactly 0 and the plane's z is not a number,
-    so it fails every test that would take it."""
+    With `keep_dead` a polygon with no area still gets a record, of kind 0, and
+    None for its vertices, so a tree's indices stay retail's. Kind 0 is neither
+    road nor wall, so no query uses it, but its rflags are kept for the search's
+    `flags & 0x0a` stop. Retail could not use such a polygon either: with a zero
+    normal, GetAmountOutside comes out exactly 0 and the plane's z is not a
+    number, so it fails every test that would take it."""
     rflags = blob[rec + 3]
     verts = polygon_vertices(blob, rec)
     normal = polygon_normal(verts)
@@ -455,7 +457,7 @@ def main():
     bun_path = os.path.join(args.tracks_dir, "%s.BUN" % args.track)
     group_table, group_count = read_group_table(bun_path)
     print("%s: %d topology groups" % (os.path.basename(bun_path), group_count))
-    per_group = [0] * 256  # polygons per group index, before degenerate drops
+    per_group = [0] * 256  # polygons per group index, degenerate ones included
 
     lod, outlines, outline_total = read_outlines(bun_path)
     print("%s: LOD offset %d, %d of %d section outlines drivable"
@@ -473,6 +475,8 @@ def main():
     tree_entries = bytearray()  # retail's {u16 polygon, u16 mask}, per tree
     tree_numbers = []
 
+    # Each container is one section's tree: copy its cells and entries as they
+    # are and convert its polygons.
     for parts in groups:
         if TOPO_HEADER_TAG not in parts or TOPO_POLY_TAG not in parts:
             continue
@@ -558,6 +562,7 @@ def main():
     no_outline = [section_name(n) for n in tree_numbers
                   if n - lod not in set(o[0] for o in outlines)]
 
+    # The drivable outlines, points in one shared array.
     outline_recs = bytearray()
     outline_pts = bytearray()
     for number, bbmin, bbmax, pts in outlines:
@@ -573,8 +578,8 @@ def main():
     miny = min(b[2] for b in live)
     maxy = max(b[3] for b in live)
 
-    # One world grid at retail's own cell, anchored on a multiple of it so the
-    # cell a point falls in is a floor() and nothing else.
+    # The merged grid, one for the whole world at retail's own cell size. It is
+    # anchored on a multiple of that so finding a point's cell is just a floor().
     ox = math.floor(minx / CELL_SIZE) * CELL_SIZE
     oy = math.floor(miny / CELL_SIZE) * CELL_SIZE
     gw = int(math.floor((maxx - ox) / CELL_SIZE)) + 1

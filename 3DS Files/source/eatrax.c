@@ -1,4 +1,4 @@
-// EA Trax -- see eatrax.h for the reverse-engineering notes.
+// EA Trax, the soundtrack player; see eatrax.h.
 
 #include "eatrax.h"
 #include "dbglog.h"
@@ -8,10 +8,7 @@
 #include <string.h>
 #include <time.h>
 
-// Hold is the port's own choice (the real chyron is up for as long as the
-// screen wants it). The two fade lengths are not: they are the authored
-// durations of Chyron_FE.fng's entry and exit animation scripts -- see
-// eatrax.h.
+// The hold is the port's own choice; the fades are Chyron_FE.fng's (eatrax.h).
 #define POPUP_HOLD_SECONDS  5.0f
 #define POPUP_IN_SECONDS   (EATRAX_POPUP_IN_MS  / 1000.0f)
 #define POPUP_OUT_SECONDS  (EATRAX_POPUP_OUT_MS / 1000.0f)
@@ -22,16 +19,16 @@ static int   s_count;
 static int   s_bySong[OPTIONS_TRAX_SONGS]; // song number -> s_tracks slot, -1 if absent
 static char  s_dir[512];
 
-// One context's rotation; see eatrax.h for the offsets.
+// One context's rotation. The masks have a bit per song number.
 typedef struct {
-	u32 all;
-	u32 left;
-	int position;
+	u32 all;        // every song it may play
+	u32 left;       // the ones not played yet this time round
+	int position;   // the table position last played, -1 none (sequential only)
 } Rotation;
 
-static OptTraxSong s_table[OPTIONS_TRAX_SONGS];
-static Rotation s_rot[2];
-static u32 s_order = 1;              // +0x9C
+static OptTraxSong s_table[OPTIONS_TRAX_SONGS];   // the profile's, in play order
+static Rotation s_rot[2];            // by EatraxContext
+static u32 s_order = 1;              // 0 sequential, 1 random
 
 static int   s_current = -1;         // the song playing, -1 for none
 static EatraxContext s_currentCtx = EATRAX_CTX_FE;
@@ -39,8 +36,7 @@ static EatraxContext s_currentCtx = EATRAX_CTX_FE;
 static float s_popupTimer;           // counts down from POPUP_TOTAL_SECONDS
 static int   s_popupSong = -1;
 
-// Whether the manifest carries `song`. (s_bySong is only meaningful once a
-// manifest has loaded.)
+// Whether the manifest carries `song`.
 static bool haveSong(u32 song)
 {
 	return s_count > 0 && song < OPTIONS_TRAX_SONGS && s_bySong[song] >= 0;
@@ -156,13 +152,14 @@ void eatraxSetSongs(const OptTraxSong table[OPTIONS_TRAX_SONGS], u32 playOrder)
 
 void eatraxTitleOpener(void)
 {
-	// 0x47AECB tests the first table entry's playability but sets bit 0, song
-	// 0's, whichever song that entry holds; both are ported as they stand.
+	// Retail tests the first table entry but always picks song 0, whichever song
+	// that entry holds (0x47AECB). Ported as it stands.
 	if ((s_table[0].play & OPTIONS_TRAX_MENU) && haveSong(0))
 		s_rot[EATRAX_CTX_FE].left = 1;
 }
 
-// 0x46B6F0: the next song in `ctx`, taken out of its `left`, or -1.
+// Picks the next song in `ctx` and takes it out of `left`, refilling that once it
+// runs dry. -1 when there is nothing to play (0x46B6F0).
 static int nextSong(EatraxContext ctx)
 {
 	Rotation* r = &s_rot[ctx];
@@ -184,6 +181,7 @@ static int nextSong(EatraxContext ctx)
 		return -1;
 	}
 
+	// Random: the pick-th of the songs left.
 	int n = 0;
 	for (int s = 0; s < OPTIONS_TRAX_SONGS; s++)
 		if (r->left & (1u << s)) n++;
@@ -205,6 +203,7 @@ static void raisePopup(int song)
 	s_popupTimer = POPUP_TOTAL_SECONDS;
 }
 
+// Starts `song` on the context's bus and raises the popup.
 static bool playSong(int song, EatraxContext ctx)
 {
 	const EatraxTrack* t = eatraxTrack(song);
@@ -213,7 +212,7 @@ static bool playSong(int song, EatraxContext ctx)
 	char path[700];
 	snprintf(path, sizeof(path), "%s/%s", s_dir, t->file);
 
-	// EA Trax songs never loop -- the rotation moves on when one drains.
+	// Songs never loop: eatraxUpdate moves on when one ends.
 	AudioBus bus = (ctx == EATRAX_CTX_IG) ? AUDIO_BUS_IG_MUSIC : AUDIO_BUS_FE_MUSIC;
 	if (!audioMusicPlay(AUDIO_MUSIC_A, path, bus, false)) {
 		s_current = -1;
@@ -262,9 +261,8 @@ void eatraxUpdate(float dt)
 		if (s_popupTimer < 0.0f) s_popupTimer = 0.0f;
 	}
 
-	// A drained stream means the song ended; the same context picks again.
-	// One that never opened (audioMusicPlay only asks, #342) ends the rotation,
-	// as a song that would not start always has.
+	// The song has ended: pick again in the same context. One that failed to open
+	// stops the music instead, so a bad set of files is not run through in a loop.
 	if (s_current >= 0 && audioMusicFinished(AUDIO_MUSIC_A)) {
 		if (audioMusicFailed(AUDIO_MUSIC_A)) {
 			char b[320];
@@ -305,10 +303,8 @@ EatraxPopupPhase eatraxPopupPhase(float* outMs)
 	return EATRAX_POPUP_PHASE_OUT;
 }
 
-// Kept as the coarse "is it on screen" ramp for anything that only wants one
-// number; the chyron renderer drives its elements off eatraxPopupPhase()
-// instead, because the authored scripts fade the plate, the end cap and the EA
-// badge on three different schedules inside the same window.
+// One overall fade for callers that only want a single number. The chyron's own
+// renderer uses eatraxPopupPhase(), as its parts fade on different schedules.
 float eatraxPopupAlpha(void)
 {
 	float ms = 0.0f;
@@ -323,14 +319,8 @@ const EatraxTrack* eatraxPopupTrack(void) { return eatraxTrack(s_popupSong); }
 
 void eatraxDismissPopup(void) { s_popupTimer = 0.0f; }
 
-// Pins a raised popup at the end of its hold window: the countdown may still
-// run the 800ms entry, but it is not allowed to fall into the 600ms exit while
-// the caller keeps asking. Called every frame by the title screen -- that is
-// the one screen in the boot flow that waits on the player instead of a timer,
-// so the chyron's fixed 5s hold would otherwise expire long before the player
-// reacts to "Please press START to begin" and the very first now-playing popup
-// of the session would be gone unseen. Stop calling it and the popup retracts
-// on its own from wherever the timer stands (see main.c's BOOT_TITLE leg).
+// The entry animation still runs; the timer is only stopped just short of the
+// exit. Once the calls stop, the popup retracts by itself.
 void eatraxHoldPopup(void)
 {
 	if (!eatraxPopupActive()) return;

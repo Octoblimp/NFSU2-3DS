@@ -136,6 +136,7 @@ def pack_car(car, textures):
 
 
 def describe(blob):
+    """One line on what a .nfss holds, for -v."""
     out = []
     for i, suffix in enumerate(SUFFIXES):
         w, h, fmt, lvl, _off, size, mat = ENTRY.unpack_from(blob, 0x10 + i * ENTRY.size)

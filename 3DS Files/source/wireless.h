@@ -1,37 +1,23 @@
-// wireless -- the local wireless link over UDS, the port's (TASKS #321a;
-// NFSHP2-3DS's TASKS 37a, brought over with this port's Comm ID and tag).
+// The local wireless link between consoles, over UDS (the 3DS's local wireless service).
 //
-// Up to six consoles, each with its own card, race each other over the
-// 3DS's local wireless: retail's grid is six cars (CalculateRacerPositions
-// (6, ...)), and the user asked for the grid's worth (2026-11-09: "Couldn't
-// you take up to six?"). The "37x" numbers below are NFSHP2-3DS's TASKS,
-// where this link was made. One console hosts
-// a UDS network of up to WIRELESS_MAX_CONSOLES nodes; the others scan for
-// it and join. The network is a star: each client talks to the host
-// alone, over one wlproto link (wlproto.h), and the host keeps one link
-// for each client, so what the race reads is already in order, once,
-// and checked. This file is only the glue: UDS up and down, the network
-// made, found, joined and left, each packet pulled into its sender's
-// link and each link's packets sent to its console's node.
+// PORT: up to six consoles race each other, as many as retail's grid has cars. One hosts a
+// UDS network; the others scan for it and join. The network is a star: a client talks only
+// to the host, over one wlproto link (wlproto.h), and the host has one link per client.
+// The links are what make messages arrive once, in order and intact. This file only runs
+// UDS and moves packets between it and the links.
 //
-// The host's network takes clients until wireless_set_open(0) closes it
-// (the lobby's start), or until it is full. A client that leaves, or
-// goes quiet, keeps its place in the host's list with `alive` 0, so the
-// race can tell who went; wireless_forget_lost clears those places.
-// While a race holds for one (37g-2, wireless_set_rejoin), it may come
-// back into its place: a client that lost its host finds it again by its
-// address (wireless_rejoin) and joins it anew.
+// The host takes clients until wireless_set_open(0), or until the network is full. A client
+// that leaves or goes quiet keeps its place in the host's list, with `alive` 0, until
+// wireless_forget_lost(). During a race it may be let back into that place
+// (wireless_set_rejoin on the host, wireless_rejoin on the client).
 //
-// The host's beacon carries a few bytes of its own (WIRELESS_APPDATA_MAX)
-// after the port's tag and wlproto's version, so a scan lists only hosts
-// of this port that speak the same protocol, and the lobby can say what
-// each one is hosting.
+// The host's beacon holds a tag, wlproto's version and a few bytes from the lobby, so a
+// scan lists only the port's hosts that speak the same protocol, and what each is hosting.
 //
-// Everything runs on the caller's thread: wireless_pump once a frame
-// pulls what came, ticks the links (which send) and reads the network's
-// status. wireless_scan blocks while the radio listens for beacons.
+// Everything runs on the caller's thread: call wireless_pump() once a frame.
+// wireless_scan() and wireless_rejoin() block while the radio listens for beacons.
 //
-// docs/formats/wireless.md has the beacon's and the packet's layout.
+// docs/formats/wireless.md has the layout of the beacon and the packets.
 
 #ifndef WIRELESS_H
 #define WIRELESS_H
@@ -69,90 +55,85 @@ typedef struct WirelessHost {
 
 typedef void (*WirelessLogFn)(const char *fmt, ...);
 
-// UDS up: 1, or 0 when there is no local wireless (the switch off, or no
-// nwm::UDS), which `log` is told.
+// Starts UDS. Returns 0, with the reason logged, when there is no local wireless (turned
+// off, or no nwm::UDS service).
 int  wireless_start(WirelessLogFn log, uint32_t nowMs);
 void wireless_stop(void);
 
-// Whether the console's wireless communication is turned off (the HOME
-// Menu's setting, or an Old 3DS's switch): the shared page's
-// NETWORK_STATE, 7 then (3dbrew, "Configuration Memory"). Read at any
-// time, UDS up or not. Azahar's is always 2, Internet.
+// Whether wireless is turned off in the console's settings, from the shared page's
+// NETWORK_STATE (3dbrew, "Configuration Memory"). Works with UDS up or not. Azahar always
+// reports it as on.
 int  wireless_radio_off(void);
 
-// A network for up to `consoles` consoles (this one among them, 2 to
-// WIRELESS_MAX_CONSOLES), its beacon carrying `appdata`. It is open.
+// Makes a network for `consoles` consoles, this one included (2 to WIRELESS_MAX_CONSOLES),
+// with `appdata` in its beacon. It starts open. Returns 0 on failure.
 int  wireless_host(int consoles, const void *appdata, size_t n);
 
-// The host lets more clients in (1) or no more (0).
+// Host only: whether new clients may join.
 void wireless_set_open(int open);
 
-// The host's, in a race (37g-2): while on, a console whose link was lost
-// may come back into its old place, its user name the same (and its
-// friend code seed, when both have one), with a new link, if `ok` says
-// the race still holds for that peer; any other that comes is sent away,
-// as once closed. Off, no one comes in.
+// Host only, for a race: while on, a console that was lost may take its old place again
+// with a new link, if its user name matches (and its friend code seed, when both have one)
+// and `ok` says the race still holds for that peer. Any other console is sent away.
 typedef int (*WirelessRejoinFn)(int peer);
 void wireless_set_rejoin(int on, WirelessRejoinFn ok);
 
-// A client's whose host was lost (WIRELESS_LOST), in a race (37g-2): off
-// the old network, the host found again by its address and joined anew,
-// the one peer as before: 1 when joined. Blocks while it scans.
+// Client only, once its host is lost (WIRELESS_LOST): leaves the old network, looks for the
+// same host by its MAC address and joins it again. Returns 1 when joined; otherwise try
+// again. Blocks while it scans.
 int  wireless_rejoin(void);
 
-// For the Azahar runs (WirelessTestDropFrame, 37g-2): from now for `ms`,
-// this console hears nothing and sends nothing, as one out of range,
-// so each end of each link finds it lost; and no rejoin until then.
+// For testing a dropout (the config's WirelessTestDropFrame): for `ms` this console hears
+// and sends nothing, as if out of range, so both ends lose the link. wireless_rejoin()
+// also waits until it is over.
 void wireless_test_deaf(uint32_t ms);
 
-// The hosts in range, up to `max`: how many, or -1 when the scan failed.
-// Full ones are left out. The list stays good until the next scan.
+// Lists the hosts in range that aren't full, up to `max`. Returns how many, or -1 when the
+// scan failed. Their scanIndex is good until the next scan.
 int  wireless_scan(WirelessHost *out, int max);
 
-// Joins the host the last scan listed as out[i] (its scanIndex).
+// Joins the host with this scanIndex from the last scan.
 int  wireless_join(int scanIndex);
 
-// Off the network, as host or as client.
+// Leaves the network, or as host closes it.
 void wireless_leave(void);
 
-// Once a frame: the packets that came into the links, the links' ticks
-// at `nowMs`, and the network's status.
+// Call once a frame: reads the network's status, hands the packets that came to their
+// links, and ticks the links at `nowMs`, which sends what they have queued.
 void wireless_pump(uint32_t nowMs);
 
 WirelessState wireless_state(void);
 int           wireless_is_host(void);
 
-// The peers: a client's one is the host; the host's are its clients, in
-// the order they came. A place stays when its console goes (alive 0).
+// The peers, by place: a client has one, the host; the host has its clients in the order
+// they came. A place stays when its console goes.
 int           wireless_peer_count(void);
 int           wireless_peer_alive(int i);
 uint16_t      wireless_peer_node(int i);
 const char   *wireless_peer_name(int i);
 
-// The link to peer i, for wl_link_send and wl_link_recv; NULL once it
-// has gone, or with no such peer.
+// Peer i's link, for wl_link_send and wl_link_recv; NULL once it has gone.
 WlLink       *wireless_peer_link(int i);
 
-// The host's: client i sent off the network, its place kept as one
-// lost's: a console the race gave up on as it loaded again (37g-3).
+// Host only: sends client i off the network. Its place stays, as if it had been lost. For a
+// console the race stops waiting for while it loads.
 void          wireless_drop(int i);
 
-// The host's: the places of the consoles that went, cleared.
+// Host only: clears the places of consoles that went, so the later ones move down.
 void          wireless_forget_lost(void);
 
-// How long a peer may be silent before its link is lost, for every link
-// now and to come, until wireless_start: 0 is wlproto's WL_TIMEOUT_MS.
-// The race's setup asks for longer while the consoles load (netrace.c).
+// How long a peer may be silent before it counts as lost, for every link now and later (0:
+// WL_TIMEOUT_MS). netrace.c asks for longer while the consoles load. wireless_start()
+// resets it.
 void          wireless_set_patience(uint32_t ms);
-// Peer i's link's alone (37g-3), until the next wireless_set_patience or
-// the link's take-back; 0 the link's own.
+// The same for peer i's link alone, until the next wireless_set_patience() or until the
+// peer comes back with a new link.
 void          wireless_set_peer_patience(int i, uint32_t ms);
 
-// This console's user name as the network has it (UTF-8), or "" when on
-// no network.
+// This console's user name as the network has it (UTF-8), "" off a network.
 const char   *wireless_self_name(void);
 
-// What went wrong at the UDS level, for the log.
+// Counts for the log, mostly of errors at the UDS level.
 typedef struct WirelessStats {
     uint32_t sendErrors;     // udsSendTo failed (not the ignorable one)
     uint32_t pullErrors;

@@ -2,7 +2,8 @@
 
 #include <math.h>
 
-// See draglane.h.
+// Drag race lanes: finding, checking and changing the traffic lane a car is held in.
+// draglane.h describes the parts.
 
 // How far ahead a racer's FuturePoints see a lane run (DoesDrivingLineExtend
 // AllTheWay). PORT: retail's span is however far its future points reach,
@@ -35,9 +36,10 @@
 #define DRAGLANE_SAME_Z     3.0f
 #define DRAGLANE_JOIN_AHEAD 30.0f
 
-// InvalidLaneChangesTrack4211/4212/4213 (0x80353360, 0x803534E0, 0x80353690):
-// no change from `from` to `to` between `start` and `end` metres into a race
-// run `dir`. Every entry ships flagged.
+// Stretches of the three drag tracks where a lane change is not allowed: none from `from`
+// to `to` between `start` and `end` metres into a race run `dir`. A flagged entry starts
+// sooner for AI drivers; every entry ships flagged.
+// (InvalidLaneChangesTrack4211/4212/4213, 0x80353360, 0x803534E0, 0x80353690)
 typedef struct {
 	s8 from, to;
 	s16 start, end;
@@ -67,7 +69,8 @@ static const LaneBan kBans4213[] = {
 	{ 2, 3, 1409, 1434, 1, 1 }, { 4, 3, 1409, 1434, 1, 1 }, { 4, 5, 1409, 1434, 1, 1 },
 };
 
-// InvalidLaneChange::IsValidLaneChange (0x8003B1D0).
+// False inside a banned stretch of the track's table; tracks without a table ban nothing
+// (InvalidLaneChange::IsValidLaneChange, 0x8003B1D0).
 static bool validLaneChange(const DragLanes* d, float raceDist, int from, int to, bool ai) {
 	const LaneBan* t;
 	int n;
@@ -87,6 +90,7 @@ static bool validLaneChange(const DragLanes* d, float raceDist, int from, int to
 	return true;
 }
 
+// Whether the road has `lane` at `dist`.
 static bool laneValid(const DragLanes* d, int lane, float dist) {
 	return trackroute_lane_at(d->lanes, lane, dist, NULL);
 }
@@ -102,6 +106,7 @@ static bool joinedAt(const DragLanes* d, int a, int b, float dist) {
 	return (rb.lat >= ra.lo && rb.lat <= ra.hi) || (ra.lat >= rb.lo && ra.lat <= rb.hi);
 }
 
+// Lanes `a` and `b` are on one road here and still will be when a change is done.
 static bool joined(const DragLanes* d, int a, int b, float dist) {
 	if (!joinedAt(d, a, b, dist)) return false;
 	// Past the lanes' end there is nothing to part from.
@@ -110,6 +115,8 @@ static bool joined(const DragLanes* d, int a, int b, float dist) {
 	return joinedAt(d, a, b, on);
 }
 
+// Lane nearest `lat`, leaving out exLo..exHi. `z` limits it to lanes at that height;
+// NULL takes any height.
 static int nearestAt(const DragLanes* d, float dist, float lat, const float* z, int exLo,
 		int exHi) {
 	const bool all = exLo == DRAGLANE_NONE || exHi == DRAGLANE_NONE;
@@ -170,6 +177,8 @@ float draglane_lateral_speed(float speed) {
 
 // ---------------------------------------------------------- DragController
 
+// Sets the range of lanes not to lock onto (SetLanesToNotLockOnto). It also raises
+// `changing`, which callers clear again when no change is under way.
 static void notLockOnto(DragController* c, int lo, int hi) {
 	c->exLo = lo;
 	c->changing = true;
@@ -188,7 +197,8 @@ void dragctl_init(DragController* c) {
 	c->rate = DRAG_RATE_SLOW;
 }
 
-// JoyHandler_ChangeLane for one event whose held state changed.
+// Handles one lane button changing state (JoyHandler_ChangeLane). Release goes back to
+// locked on; a press starts moving that way.
 static void changeLaneEvent(DragController* c, bool right, bool down) {
 	if (!down) {
 		c->rethrow = true;
@@ -215,8 +225,8 @@ void dragctl_input(DragController* c, bool left, bool right) {
 	}
 }
 
-// ChangeLaneNumber (0x8001EDB8): the choice up to `n` lanes over from the
-// nearest, as far as CanChangeDrivingLine allows each step. True when it moved.
+// Sets the choice up to `n` lanes over from the nearest (negative is left), stopping at
+// the first step that is not allowed. True when it moved (ChangeLaneNumber, 0x8001EDB8).
 static bool changeLaneNumber(DragController* c, const DragLanes* d, float dist, float lat,
 		float z, float speed, float raceDist, int n) {
 	const int near = draglane_nearest(d, dist, lat, z, DRAGLANE_NONE, DRAGLANE_NONE);
@@ -234,7 +244,8 @@ static bool changeLaneNumber(DragController* c, const DragLanes* d, float dist, 
 	return lane != near;
 }
 
-// LockOnToNearestTrafficLane (0x8001ECE8).
+// Chooses the nearest lane outside the exclusion, dropping the exclusion if that leaves
+// none (LockOnToNearestTrafficLane, 0x8001ECE8).
 static void lockOn(DragController* c, const DragLanes* d, float dist, float lat, float z,
 		float speed) {
 	int lane = draglane_nearest(d, dist, lat, z, c->exLo, c->exHi);
@@ -264,6 +275,8 @@ void dragctl_think(DragController* c, const DragLanes* d, float dist, float lat,
 			c->changing = false;
 		}
 	}
+	// A lane button is held: head that way, and on the first frame that moves, leave out
+	// the lanes from the current one back so that release doesn't return the car to them.
 	if (c->state == 1 || c->state == 0) {
 		const bool right = c->state == 1;
 		const bool moved = changeLaneNumber(c, d, dist, lat, z, speed, raceDist, right ? 4 : -4);

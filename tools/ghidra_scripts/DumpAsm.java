@@ -5,11 +5,12 @@ import ghidra.program.model.listing.InstructionIterator;
 import ghidra.program.model.listing.Function;
 import ghidra.program.model.mem.MemoryBlock;
 
+// Prints the disassembly of SPEED2.EXE's HUFF decoder (FUN_00573840), to settle its
+// calling convention, then the program's image base and memory blocks. The address is
+// fixed here; DecompileAddrs.java's DECOMPILE_ASM does the same for any address.
 public class DumpAsm extends GhidraScript {
     @Override
     public void run() throws Exception {
-        // Dump disassembly of FUN_005744c0 (HUFF entry / call site) and the first ~40
-        // instructions of FUN_00573840 (the real decoder), to nail down calling convention.
         long[] starts = { 0x00573840L };
         for (long s : starts) {
             Address addr = currentProgram.getAddressFactory().getDefaultAddressSpace().getAddress(s);
@@ -24,7 +25,7 @@ public class DumpAsm extends GhidraScript {
             }
         }
 
-        // Also dump the module's preferred image base and .text-ish section layout
+        // Also the preferred image base and the section layout.
         println("\n\n===== IMAGE BASE =====");
         println("image base: " + currentProgram.getImageBase());
         for (MemoryBlock b : currentProgram.getMemory().getBlocks()) {

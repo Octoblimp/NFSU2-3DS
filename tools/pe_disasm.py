@@ -13,6 +13,7 @@ import capstone
 PATH = "PC Files/SPEED2.EXE"
 
 class PE:
+    """SPEED2.EXE's bytes and section table, with address conversion."""
     def __init__(self, path=PATH):
         self.data = open(path, "rb").read()
         d = self.data
@@ -29,6 +30,7 @@ class PE:
             self.sections.append((name.rstrip(b"\0").decode(), vaddr, vsize, rawptr, rawsize))
 
     def v2f(self, va):
+        """Virtual address to file offset; None if the file has no byte there."""
         rva = va - self.imagebase
         for name, vaddr, vsize, rawptr, rawsize in self.sections:
             if vaddr <= rva < vaddr + max(vsize, rawsize):
@@ -38,12 +40,14 @@ class PE:
         return None
 
     def f2v(self, off):
+        """File offset to virtual address, or None."""
         for name, vaddr, vsize, rawptr, rawsize in self.sections:
             if rawptr <= off < rawptr + rawsize:
                 return self.imagebase + vaddr + (off - rawptr)
         return None
 
     def read_va(self, va, n):
+        """n bytes at a virtual address, or None."""
         f = self.v2f(va)
         return self.data[f:f+n] if f is not None else None
 

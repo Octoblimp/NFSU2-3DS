@@ -1,5 +1,5 @@
-// The world's light database (TASKS.md #166): the street lamps that light a
-// car, and the cars' own head- and tail-lights.
+// The world's light database: the street lamps that light a car, and the
+// query the cars' own head- and tail-lights go through too.
 //
 // Every streamed section of the city carries a light pack (STREAML4RA.BUN
 // chunk 0x80135000): its lamps and an AABB tree over them. LoaderLights
@@ -14,12 +14,13 @@
 #include <3ds.h>
 #include <stdbool.h>
 
-// retail's eLight, the fields the query and elSetupLights read (48 bytes,
-// as WORLD.NFSL holds them; the 0x60-byte original is in lightdb_pack.py).
+// One light: the fields of retail's eLight that the query and elSetupLights
+// read (48 bytes, as WORLD.NFSL holds them and read in place; the 0x60-byte
+// original is in lightdb_pack.py).
 typedef struct {
-	u32   hash;
-	u8    type;       // 0 ambient, 2 omni, 3 spot
-	u8    b5, b6;
+	u32   hash;       // light's name hash
+	u8    type;       // LIGHTDB_TYPE_*
+	u8    b5, b6;     // unused here
 	u8    state;      // 1 = on; QueryLightHelper skips any other
 	u32   colour;     // R | G << 8 | B << 16, as elSetupLights reads it
 	float pos[3];
@@ -33,7 +34,7 @@ typedef struct {
 #define LIGHTDB_TYPE_OMNI    2
 #define LIGHTDB_TYPE_SPOT    3
 
-// eLightQuery: the lights QueryLightHelper accepted and their weights.
+// The lights that reach one point, and their weights (retail eLightQuery).
 // Twenty-four is retail's cap; the static packs stop at ten of them.
 #define LIGHTDB_QUERY_MAX 24
 typedef struct {
@@ -51,16 +52,17 @@ void lightdb_close(LightDb* db);
 
 void lightdb_query_reset(LightDbQuery* q);
 
-// QueryLightDatabase's static half: for each pack whose section `loaded`
-// says is resident (by retail number, letter * 100 + n), the lights listed by
+// Adds the street lamps that reach `pos` (the static half of
+// QueryLightDatabase): for each pack whose section `loaded` says is resident
+// (by retail number, letter * 100 + n; NULL = all are), the lights listed by
 // the first leaf of its tree holding `pos`, until ten are taken.
 void lightdb_query_static(LightDbQuery* q, const LightDb* db, const float pos[3],
 	bool (*loaded)(int section, void* ud), void* ud);
 
-// QueryLightHelper for one light, which is how the dynamic half -- the cars'
-// head- and tail-lights -- goes in.
+// Adds one light if it reaches `pos` (QueryLightHelper). The dynamic half, the
+// cars' head- and tail-lights, goes in this way.
 void lightdb_query_light(LightDbQuery* q, const LightDbLight* L, const float pos[3]);
 
-// elSetupLights' colour for the query's light `i` seen from `pos`: its RGB
+// The RGB the query's light `i` puts on `pos`, for elSetupLights: its colour
 // times the weight, 0.75 and a spot's cone falloff, still in 0..255 units.
 void lightdb_hit_colour(const LightDbQuery* q, int i, const float pos[3], float rgb[3]);

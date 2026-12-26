@@ -1,5 +1,6 @@
 """Dump Speed.elf data: floats/words at addresses, and the symbol at/before an address.
-usage: gc_data.py f 0xADDR count | w 0xADDR count | s 0xADDR | find <substr>"""
+usage: gc_data.py f 0xADDR count | w 0xADDR count | s 0xADDR | find <substr>
+f and w print the same thing: each word as hex and as a float."""
 import os
 import struct
 import sys
@@ -13,6 +14,7 @@ byaddr = sorted((v, n) for n, (v, _s) in syms.items())
 
 
 def sym_at(va):
+    """(address, name) of the last symbol at or before `va`, or None."""
     best = None
     for v, n in byaddr:
         if v <= va:

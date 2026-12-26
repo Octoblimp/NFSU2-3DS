@@ -1,14 +1,13 @@
 #!/usr/bin/env python3
 """Checks the wireless link's protocol (`3DS Files/source/wlproto.c`).
 
-TASKS.md #321a (NFSHP2-3DS's 37a): two consoles race over UDS, which loses, repeats and reorders
-frames. wlproto is the layer above it: reliable messages acked and resent
-and delivered once, in order; unreliable ones for the next packet only; a
-keepalive, a timeout, and a CRC. Nothing of retail's is ported here (the
-PS2 shared one console), so there is no model to diff against. Instead
-tools/src/wlproto_test.c runs two links over a simulated channel and
-checks what each side reads against what the other sent (the harness's
-header has the list), scenario by scenario:
+Two consoles race over UDS, which loses, repeats and reorders frames. wlproto
+is the layer above it: reliable messages acked, resent and delivered once, in
+order; unreliable ones for the next packet only; a keepalive, a timeout, and a
+CRC. It is not a port of anything in retail, so there is no model to diff
+against. Instead tools/src/wlproto_test.c runs two links over a simulated
+channel and checks what each side reads against what the other sent (the
+harness's header has the list), scenario by scenario:
 
   - clean channels, at 0 to 40 ms of delay and 10 to 33 ms ticks, with
     messages of 0 to 240 bytes, packets that split, and a full queue;
@@ -18,7 +17,7 @@ header has the list), scenario by scenario:
     for up to ten seconds, so its inbox fills;
   - sequence numbers that wrap (over 32,768 messages a side);
   - traffic one way only, and none;
-  - and with each, a peek before each read (TASKS 37f), which must be the
+  - and with each, a peek before each read, which must be the
     message the read then takes.
 
 The harness prints "faults 0" when every property holds. A mutant is
@@ -44,6 +43,8 @@ WL = "3DS Files/source/wlproto.c"
 SOURCES = [HARNESS, WL]
 
 
+# One scenario: loss, repeats and damage per mille, the rest in ms (`cut` and
+# `stall` are from/to). Returned in the order the harness reads its line.
 def S(drop=0, dup=0, garbage=0, dmin=0, dmax=0, cut=(0, 0), tick=33,
       length=20000, rel=4, unrel=4, maxlen=240, stall=(0, 0), seed=1,
       senders=3):
@@ -112,6 +113,7 @@ def build_harness(tmp):
 
 
 def faults(lines):
+    """The count on the harness's "faults N" line, or -1 if it printed none."""
     for ln in reversed(lines):
         if ln.startswith("faults "):
             return int(ln.split()[1])
@@ -132,7 +134,9 @@ def diff(base, got, quiet=False):
 
 
 # ============================================================= mutations
-
+#
+# Each one breaks wlproto.c by replacing a piece of its text. `before` must
+# match the source exactly, comments included.
 def M(name, before, after):
     return (name, WL, before, after)
 
@@ -237,6 +241,7 @@ MUTATIONS = [
       "    l->timeout   = 10 * WL_TIMEOUT_MS;\n"),
 ]
 
+# Mutants the harness cannot catch, and why that is right.
 EQUIVALENT = {
     "wl-drain-seq":
         "A held message's number is from expect to expect + 31, so the "
@@ -254,6 +259,7 @@ def run_harness(exe, scen, out, timeout):
 
 
 def mutate_pass(only=None, jobs=None):
+    """Runs the harness on every mutant (or those in `only`); returns the exit code."""
     todo = [m for m in MUTATIONS if only is None or m[0] in only]
     if only:
         unknown = set(only) - {m[0] for m in MUTATIONS}

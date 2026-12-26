@@ -2,8 +2,8 @@
 #include <3ds.h>
 #include <stdbool.h>
 
-// Retail's ParameterMaps -- the per-area tables that make one part of the city
-// look different from the next (TASKS.md #253).
+// Retail's ParameterMaps: tables that give each part of the city its own fog,
+// screen tint, rain and wind.
 //
 // Where the data lives
 // --------------------
@@ -53,14 +53,13 @@ int parammaps_set_at(const ParamLayer* l, float x, float y);
 // One field of one set, as a float whatever its stored type.
 float parammaps_field(const ParamLayer* l, int set, int field);
 
-// ParameterAccessorBlendByDistance: the values the game actually uses, eased
-// from one set to the next as the car drives rather than switched at the cell
-// edge. CaptureData (Speed.elf) blends the buffer toward the set under (x, y)
-// by t = moved / blendDist, where `moved` is how far the point went since the
-// last capture -- so a parked car holds whatever it has, and the change
-// completes over about blendDist metres of driving at any frame rate. The
-// first capture, and one after a jump of blendDist or more, copy the set
-// outright. Int fields are rounded, as Blend::CaptureData does.
+// The values the game actually uses, eased from one set to the next as the car
+// drives rather than switched at the cell edge (retail
+// ParameterAccessorBlendByDistance::CaptureData, Speed.elf). Each capture blends
+// toward the set under (x, y) by moved / blendDist, `moved` being the distance since
+// the last capture. So a parked car keeps its values, and a change completes over
+// about blendDist metres of driving at any frame rate. The first capture, and one
+// after a jump of blendDist or more, copy the set outright. Int fields are rounded.
 #define PARAM_ACCESSOR_FIELDS 8
 
 typedef struct {

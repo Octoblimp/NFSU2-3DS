@@ -1,23 +1,16 @@
-// The props a car knocks over (TASKS.md #318): the highway's crash barrels,
-// the street signs, bins, bumpers and water barrels -- retail's Smokeables.
+// The props a car can knock over: crash barrels, street signs, bins, water barrels. The
+// game calls them Smokeables, and one not hit yet a "virgin".
 //
-// Retail draws each as an ordinary scenery instance with a VirginSmokeable on
-// it, a static collision box (Speed.elf 0x801D2BF0). The first car to touch
-// the box converts it (ConvertToSmokeable, 0x801D2ED8) into a Smokeable, a
-// RigidBody of the SmokeableInfo's mass and inertia that the car's contacts
-// push (carsim_prop_contact), and the scenery instance is hidden for the rest
-// of the session (SmokeableSpawnerDisabledBits, cleared only when the track
-// loads). The Smokeable falls, tumbles and settles (Smokeable::Move
-// 0x801D3EC0, ComputeAuxiliaries 0x801D5054), goes to sleep, and is cleared
-// away once it is far from the player and the pool runs short
-// (DeleteFarAwaySmokeableCollisionBodies 0x801D21F8). One converted by a
-// touch that did not wake it turns back into a virgin after 2 s
-// (CheckTimers 0x801D45A8).
+// A virgin is ordinary scenery with a static collision box. The first car to touch the box
+// converts it (ConvertToSmokeable, Speed.elf 0x801D2ED8): the scenery instance is hidden
+// and a rigid body takes its place, with the mass and inertia of its SmokeableInfo. Cars
+// push that body (carsim_prop_contact); it falls, tumbles, settles and goes to sleep. It is
+// cleared away once it is far from the player and the pool runs short, and its scenery stays
+// hidden until the world is loaded again. A prop that was touched but never woke turns back
+// into a virgin after 2 s.
 //
-// tools/smokeable_pack.py writes TRACKS/L4RA/WORLD.NFSK from the track's
-// SmokeableInfo table, collision volumes and the sections' spawner packs;
-// without the file nothing is converted and the cars drive through the props
-// as before.
+// The data is TRACKS/L4RA/WORLD.NFSK, written by tools/smokeable_pack.py. Without it cars
+// drive through the props.
 #pragma once
 
 #include <3ds.h>
@@ -30,34 +23,30 @@
 
 typedef struct Smokeables Smokeables;
 
-// NULL when the file is missing or malformed, which `log` is told; not fatal.
-// A fresh one per world load: every spawner enabled again, as SpawnSmokeables
-// clears the disabled bits.
+// Loads the props, all of them virgins; call once per world load. NULL, with a log line,
+// when the file is missing or malformed, which is not fatal.
 Smokeables* smokeable_open(const char* path, void (*log)(const char* msg));
 void        smokeable_close(Smokeables* s);
 
-// The particle system the props' emitters run in (the water out of a knocked
-// barrel), NULL for none: a card packed before #318 has no prop groups in
-// ACIDFX.nfsa and the props are knocked about dry. It must outlive `s`.
+// The particle system for the props' emitters (the water out of a knocked barrel), or NULL
+// for none. It must outlive `s`. Without prop groups in ACIDFX.nfsa there are no particles.
 void        smokeable_set_afx(Smokeables* s, Afx* a);
 
-// The frame's step, after the cars have moved and before their contacts: the
-// virgins follow their sections in and out, the loose props move, settle and
-// time out (Smokeable::Move), and SmokeableThink clears away the far ones.
-// `player` is where GetDistanceToClosestPlayer measures from.
+// One frame's step, after the cars have moved and before their contacts: virgins follow
+// their sections in and out, loose props move, settle and time out, and far ones are
+// cleared away. `player` is the point those distances are measured from.
 void smokeable_update(Smokeables* s, World* w, const float player[3], float dt);
 
-// One car against the props, once its pose for the frame is final: each
-// virgin its swept body touches is converted, then every loose prop within
-// reach goes through carsim_prop_contact.
+// Tests one car against the props, once its pose for the frame is final: converts each
+// virgin its swept body touches, then runs carsim_prop_contact() on the loose props in reach.
 void smokeable_car(Smokeables* s, World* w, CarSim* car, float dt);
 
-// The world_set_prop_draw() callback, `ud` the Smokeables: each loose prop's
-// scenery instance, moved from where it was baked to where the prop is.
+// Draws the loose props, each as its scenery instance moved to where the body now is. A
+// world_set_prop_draw() callback; `ud` is the Smokeables.
 void smokeable_draw(const World* w, const C3D_Mtx* vp, float ambient, float gain,
 	float invGamma, void* ud);
 
-// For the log: props loose now, and converted, woken and cleared away so far.
+// For the log. `active` is the props loose now; the rest count since the world opened.
 typedef struct {
 	int active, converted, woken, reverted, killed;
 } SmokeableStats;

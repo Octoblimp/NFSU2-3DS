@@ -1,13 +1,12 @@
 // LZ4 block decoding, shared by the world archive (world.c, WORLD.NFSZ) and
-// the topology (topology.c, a compressed WORLD.NFST; #270).
+// the topology (topology.c, a compressed WORLD.NFST).
 
 #include "lz4dec.h"
 
 #include <string.h>
 
-// LZ4's block format, with every length checked against both buffers: a bad
-// read off the card has to fail the load, not write past the end of a GPU
-// pool. True only for exactly `cap` bytes out.
+// Every length is checked against both buffers: a bad read off the card has to
+// fail the load, not write past the end of a GPU pool.
 bool lz4_decode(const u8* ip, u32 n, u8* op, u32 cap) {
 	const u8* const iend = ip + n;
 	u8* const base = op;

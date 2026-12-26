@@ -1,7 +1,7 @@
-// Races the AI field offline (TASKS.md #280): the shipping opponent.c,
-// aidriver.c, carsim.c, race.c, trackroute.c and topology.c, against the real
-// WORLD.NFST collision, on the grid the game puts them on, with no emulator.
-// Built and run by tools/airace_sim.py, which documents the usage.
+// Races the AI field offline: the shipping opponent.c, aidriver.c, carsim.c,
+// race.c, trackroute.c and topology.c, against the real WORLD.NFST collision, on
+// the grid the game puts them on, with no emulator. Built and run by
+// tools/airace_sim.py, which documents the usage.
 //
 // The game's own world queries are compiled in from world.c by marker (see
 // the .py), so the collision the cars meet here is the collision they meet on
@@ -31,8 +31,8 @@
 
 // ------------------------------------------------- world.c's queries, by marker
 //
-// The parts of World they read, and nothing else: with a topology loaded
-// neither function looks at the drawn sections.
+// Only the parts of World those functions read: with a topology loaded neither
+// looks at the drawn sections.
 typedef struct {
 	Model3D* model;
 	unsigned flags;
@@ -57,17 +57,20 @@ bool world_collide_coord(const World* w, int coord, const float from[3], float t
 // main.c's body band and footprint, by marker.
 #include "world_body.inc"
 
-// The cheat codes (cheats.c, #446) perfdb.c asks: none entered in a sim.
+// Cheat code queries (cheats.c) that perfdb.c calls: none are entered in a sim.
 bool cheats_perf_level(int level) { (void)level; return false; }
 bool cheats_contest_vinyls(void) { return false; }
 
 static World g_world;
+// Which topology coordinates (one per car) touched a wall this frame.
 static int g_verbose;
 static bool g_hit[TOPO_COORD_COUNT];
 
+// Log callback handed to the game modules; prints only when verbose.
 static void lg(const char* m) { if (g_verbose) printf("  | %s\n", m); }
 
-// main.c's aiProbeThunk / aiCollideThunk, less the profiler.
+// main.c's aiProbeThunk / aiCollideThunk, less the profiler. ctx is the car's
+// topology coordinate.
 static int probeThunk(void* ctx, const float* xy, int n, float zMax,
 	float* outZ, bool* outHit, float* outN, signed char* outTerrain)
 {
@@ -113,7 +116,7 @@ static int lineWallsThunk(void* ctx, float x, float y, float radius, float zLo,
 	return n;
 }
 
-// And main.c's aiLineGroundThunk.
+// main.c's aiLineGroundThunk: the road height under a point of the racing line.
 static bool lineGroundThunk(void* ctx, float x, float y, float zMax, float* outZ)
 {
 	(void)ctx;
@@ -136,16 +139,18 @@ static bool lineGroundThunk(void* ctx, float x, float y, float zMax, float* outZ
 #define START_GRACE_SEC  6.0f    // the launch is not a stall
 #define CLEAR_WARN_M     1.8f    // the line this near a wall: a car on it scrapes
 
+// Incident kinds; kIncName is in the same order.
 enum { I_WALL, I_OFFLINE, I_STALL, I_WRONG, I_AIR, I_RESET, I_UNSTUCK, I_HOP, I_COUNT };
 static const char* kIncName[I_COUNT] = {
 	"wall", "offline", "stall", "wrongway", "air", "reset", "unstuck", "hop"
 };
 
+// Everything measured about one car over the race.
 typedef struct {
 	float t[I_COUNT];        // how long each condition has held
 	bool  open[I_COUNT];     // reported, and not over yet
 	int   count[I_COUNT];
-	float wallSec, offSec, stallSec;
+	float wallSec, offSec, stallSec;   // total seconds in each condition
 	float fpSec, fpWallSec; // on FuturePoints, and against a wall on it
 	// The weave on straights (WEAVE_*): [0] driving the AiLine, [1] on
 	// FuturePoints -- seconds, yaw rate and steer squared over them, and the
@@ -160,8 +165,8 @@ typedef struct {
 	bool  prevCar;
 	float worstOff;
 	float progress;          // metres along the route, unwrapped
-	float lastDist;
-	float prevSinceReset;
+	float lastDist;          // route distance last frame
+	float prevSinceReset;    // last frame's values, to spot a reset or a blink starting
 	float prevBlink;
 	bool  prevUnstuck;
 	bool  finished;
@@ -178,7 +183,7 @@ typedef struct {
 	int   printed;
 } Watch;
 
-#define PRINT_MAX 12
+#define PRINT_MAX 12         // incidents printed per car
 // The weave measure: a straight is the line within WEAVE_DEG of its heading
 // from 30 m behind the car to 80 m ahead; a swing counts once the yaw rate has
 // passed WEAVE_FLIP_DEGS deg/s on one side before crossing to the other.
@@ -186,6 +191,8 @@ typedef struct {
 #define WEAVE_SPEED 20.0f
 #define WEAVE_FLIP_DEGS 1.5f
 
+// Counts an incident, and prints it with where the car is unless it has had
+// PRINT_MAX already.
 static void incident(const Opponent* o, Watch* m, int kind, float sec, const char* extra)
 {
 	m->count[kind]++;
@@ -233,7 +240,7 @@ int main(int argc, char** argv)
 	const int mode = atoi(argv[10]);
 	g_verbose = atoi(argv[11]);
 	float maxSec = argc > 12 ? (float)atof(argv[12]) : 0.0f;
-	// The route, the racing line and every car's path, for plotting.
+	// CSV of the route, the racing line and every car's path, for plotting.
 	FILE* trace = argc > 13 ? fopen(argv[13], "w") : NULL;
 	const char* steerDbg = getenv("AIRACE_STEER_DEBUG");
 	const char* thrDbg = getenv("AIRACE_THR_DEBUG");
@@ -242,7 +249,7 @@ int main(int argc, char** argv)
 	const float watchFrom = getenv("AIRACE_WATCH_FROM") ? (float)atof(getenv("AIRACE_WATCH_FROM")) : 0.0f;
 	const float watchTo = getenv("AIRACE_WATCH_TO") ? (float)atof(getenv("AIRACE_WATCH_TO")) : 1e9f;
 	const bool watchWheels = getenv("AIRACE_WATCH_WHEELS") != NULL;
-
+	// World, car table, difficulty and the player's car.
 	char path[1024];
 	g_noWalls = getenv("AIRACE_NOWALLS") && atoi(getenv("AIRACE_NOWALLS"));
 	topo_set_log(lg);
@@ -278,7 +285,7 @@ int main(int argc, char** argv)
 		if (tr) p2p = tr->pointToPoint != 0;
 		if (tr) raceTypeMask = tr->raceTypeMask;
 	}
-
+	// Route, grid markers and the field itself.
 	snprintf(path, sizeof(path), "%s/TRACKS/ROUTESL4RA/Paths%d.bin", pc, track);
 	RaceRoute* route = race_route_open(path, track, reverse, lg);
 	if (!route) { printf("FAIL no route\n"); return 1; }
@@ -345,12 +352,12 @@ int main(int argc, char** argv)
 	}
 	f.line = ailine_build(trs, route, grid[2], gridXY, nGrid, g_noWalls ? NULL : &walls,
 		g_verbose ? lg : NULL);
-	// As main.c: the field keeps the route points (the drive target, TASKS.md #549).
+	// As main.c: the field keeps the route points (the drive target).
 	f.routes = trs;
 	for (int k = 0; k < f.count; k++) f.car[k].sim.controlMode = mode;
 	// As main.c's race start: a Quick Race is never Street X.
 	f.mellowMu = carsim_mellow_mu(false, raceTypeMask);
-	// AIRACE_TYREGRIP=1: plan the profiles on carsim's tyres, as before #398 (bisecting).
+	// AIRACE_TYREGRIP=1: plan the speed profiles on carsim's tyres (bisecting).
 	if (getenv("AIRACE_TYREGRIP")) f.physicsMover = true;
 	opponent_start_driving(&f, &cars, route, lg);
 	if (getenv("AIRACE_TYREGRIP")) f.physicsMover = false;
@@ -607,6 +614,7 @@ int main(int argc, char** argv)
 				}
 			}
 		}
+		// Car against car, every pair once.
 		bool touching[OPPONENT_MAX] = { false };
 		int touchWho[OPPONENT_MAX];
 		for (int k = 0; k < f.count; k++) {
@@ -625,7 +633,7 @@ int main(int argc, char** argv)
 			}
 		}
 		if (!racing) continue;
-
+		// Watch each car: progress and finish, debug output, then the incidents.
 		bool all = true;
 		for (int k = 0; k < f.count; k++) {
 			Opponent* o = &f.car[k];
@@ -776,6 +784,8 @@ int main(int argc, char** argv)
 		if (all) break;
 	}
 
+	// One RESULT and one WEAVE line per car. Exit code 3 if any car did not
+	// finish, was reset, stalled or went the wrong way.
 	int bad = 0;
 	for (int k = 0; k < f.count; k++) {
 		const Opponent* o = &f.car[k];

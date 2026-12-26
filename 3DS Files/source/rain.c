@@ -1,5 +1,6 @@
-// The weather (TASKS.md #315). See rain.h for the retail functions; the
-// comments here name the Rain fields (GameCube offsets) each piece keeps.
+// The weather: rain streaks around the car, wind, the wet road, haze and rain fog, and the
+// drops on the camera lens. See rain.h for the retail functions; the +0x offsets here are
+// fields of the GameCube's Rain class.
 #include "rain.h"
 
 #include <math.h>
@@ -11,10 +12,11 @@
 #include "texpack.h"
 
 #define RAIN_POINTS 400        // Init: +0x4080
-#define RAIN_TYPES  6          // 0 rain, 1-3 other kinds, 4, 5 idle
-#define RAIN_JITTER 10
+#define RAIN_TYPES  6          // 0 rain, 1-3 other kinds (unused), 4, 5 idle
+#define RAIN_JITTER 10         // different fall vectors shared between the drops
 
-// The r13 tunables, as shipped.
+// Retail's tunables, as shipped. Lengths are metres in the car's frame (x forward, y left,
+// z up); the per-tick ones are for a 60 Hz tick.
 static const float kBoundX = 20.0f, kBoundY = 7.0f, kBoundZ = 6.0f;   // precipBound
 static const float kAheadX = 8.0f, kAheadY = 0.0f, kAheadZ = 0.0f;    // precipAhead
 static const float kRainX = 0.02f, kRainY = 0.02f, kRainZ = 0.03f;    // RAINX/Y/Z
@@ -39,14 +41,15 @@ typedef struct {
 	u8 lit;            // +0x227: in the headlights
 } Drop;
 
+// One vertex for the particle shader, used by the streaks and the lens drops.
 typedef struct {
 	float pos[3];
 	u8 rgba[4];
 	float uv[2];
 } RainVert;
 
-// OnScreenRain (#406): the drops on the lens, in screen fractions (x right,
-// y down), GameCube ctor 0x80252F78 / Update 0x8025303C.
+// The drops on the lens, in screen fractions: x right, y down (retail OnScreenRain,
+// GameCube ctor 0x80252F78, Update 0x8025303C).
 #define LENS_DROPS 20
 #define LENS_GRID  8                                   // cells a side (PORT)
 #define LENS_GV    ((LENS_GRID + 1) * (LENS_GRID + 1)) // vertices a drop
@@ -57,6 +60,7 @@ static const float kDropSize = 0.12f;    // FUN_005C7AB0: r4 * 0.12
 static const float kDropAspect = 0.8f;   // PORT: PC's 4:3 drop on the 5:3 panel
 
 typedef struct {
+	// Position, seconds left and in all, size (0..1 of kDropSize), how fast it runs down.
 	float x, y, life, lifeMax, r4, drip;
 } LensDrop;
 
@@ -68,24 +72,24 @@ static struct {
 	const ParamLayer* fogLayer;
 	const ParamLayer* normalFogLayer;
 	const ParamLayer* blendDistLayer;
-	// CalculateFogInfo's accessors (#407): FogAccessor (Normal Fog) and
-	// NightRainFogAccessor, both ParameterAccessorBlendByDistance.
+	// The Normal Fog and Night Raining Fog values at the car, blended as it moves
+	// (CalculateFogInfo's FogAccessor and NightRainFogAccessor).
 	ParamAccessor normalFog, rainFog;
 	const TrackPaths* paths;
 
 	Drop drop[RAIN_POINTS];
 	int cur, prev;                 // +0x1F8, +0x1FC
-	int count[RAIN_TYPES];         // +0x4084
-	int target[RAIN_TYPES];        // +0x409C
-	int active;                    // +0x1F4
+	int count[RAIN_TYPES];         // +0x4084, drops of each type now
+	int target[RAIN_TYPES];        // +0x409C, and how many there should be
+	int active;                    // +0x1F4, drops that should be falling
 	float jitter[RAIN_JITTER][3];  // +0x4458
 
-	float intensity;               // +0x1F0
+	float intensity;               // +0x1F0, 0..1, eased toward `desired`
 	float desired;                 // +0x43E0
 	float dampTarget;              // +0x43E4
-	float damp;                    // +0x43E8
+	float damp;                    // +0x43E8, how wet the road is, 0..1
 	float wave;                    // IsRainingAt's last, for the log
-	int   rainSet;
+	int   rainSet;                 // the Rain layer's set at the car, -1 none
 
 	float inv[3][3];               // +0x439C: world to the car's frame
 	u16   yaw;                     // the render matrix's RotZ
@@ -93,8 +97,8 @@ static struct {
 	bool  haveYaw;
 	float carPos[3];
 	float vel[3];                  // this tick's camera term, car frame
-	float stretch;                 // +0x43DC
-	bool  coverCar, coverAhead;    // +0x1E4, +0x1E8
+	float stretch;                 // +0x43DC, extra streak length from speed, 0..1
+	bool  coverCar, coverAhead;    // +0x1E4, +0x1E8: under a roof here / 9.5 m ahead
 	float camLocal[3];             // Render's camera direction, car frame
 	float prevEye[3];
 	bool  haveEye;
@@ -103,19 +107,19 @@ static struct {
 	float wind[3];                 // +0x421C
 	float windTarget[3];           // +0x422C
 	float windWait, windChange;    // +0x4240, +0x423C
-	int   windState;               // r13-0x5CA4
+	int   windState;               // r13-0x5CA4: 0 waiting, 1 easing in, 2 pick a gust
 	float windLerp;                // r13-0x5CA0
 
 	C3D_Tex tex;
 	Tex3DS_SubTexture sub;
 	bool texOk;
-	RainVert* vbuf[2];
+	RainVert* vbuf[2];             // one per frame in flight
 	u16* ibuf;
 	int frame;
 	int lastQuads;
 	u32 seed;
 
-	// The lens drops (#406).
+	// The lens drops.
 	LensDrop lens[LENS_DROPS];
 	int lensCount;                 // 20 while it rains on the car, else 0
 	float camSpeed;                // |camera velocity|, cam +0x1E0
@@ -128,6 +132,7 @@ static struct {
 	bool lensHeld;                 // DbgLensHold: OverRide's freeze
 } s;
 
+// The particle shader, shared by both draws and set up on first use.
 static DVLE_s*         s_dvle;
 static shaderProgram_s s_prog;
 static int             s_uMvp = -1;
@@ -147,7 +152,7 @@ static void rlog(const char* fmt, ...) {
 	s.log(b);
 }
 
-// bRandom(f): [0, f).
+// A random number in [0, f) (retail bRandom).
 static float rnd(float f) {
 	s.seed = s.seed * 1664525u + 1013904223u;
 	return (float)(s.seed >> 8) * (1.0f / 16777216.0f) * f;
@@ -170,7 +175,7 @@ static bool initProg(void) {
 	return true;
 }
 
-// Rain::Init(type): every drop of `type`, spread through the box.
+// Starts over with every drop of one `type`, spread through the box (retail Rain::Init).
 static void rainInit(int type) {
 	memset(s.count, 0, sizeof(s.count));
 	memset(s.target, 0, sizeof(s.target));
@@ -201,7 +206,7 @@ static void rainInit(int type) {
 	s.windLerp = 0.0f;
 }
 
-// OnScreenRain's ctor.
+// Resets the lens drops (retail OnScreenRain's ctor).
 static void lensInit(void) {
 	for (int i = 0; i < LENS_DROPS; i++) {
 		LensDrop* d = &s.lens[i];
@@ -214,11 +219,10 @@ static void lensInit(void) {
 	s.camSpeed = 0.0f;
 }
 
-// RAINDROPPC (bStringHash 0xD13A0471, GlobalTexturesPC.tpk), 16x16: G and B
-// the refracted screen position across the drop, A its round mask. The PICA
-// has no dependent reads, so rain_drop.efx's lookup is done here once, at
-// each vertex of the drop's grid: bilinear, clamped, D3D's v (0 = the image's
-// top row) running up the quad from its bottom edge.
+// Loads RAINDROPPC (bStringHash 0xD13A0471, GlobalTexturesPC.tpk), 16x16: G and B are the
+// refracted screen position across the drop, A its round mask. The PICA has no dependent
+// texture reads, so rain_drop.efx's lookup is done here once per vertex of the drop's grid:
+// bilinear, clamped, with v = 0 (the image's top row) at the quad's bottom edge.
 static void lensLoad(const TexPack* pack) {
 	s.lensOk = false;
 	const TexPackEntry* ent = texpack_find(pack, 0xD13A0471u);
@@ -251,6 +255,7 @@ static void lensLoad(const TexPack* pack) {
 	s.lensOk = true;
 }
 
+// Allocates the lens drops' vertex buffers and fills their fixed index buffer.
 static bool lensBuffers(void) {
 	for (int f = 0; f < 2; f++)
 		for (int e = 0; e < 2; e++) {
@@ -300,7 +305,7 @@ bool rain_open(const char* globalBunPath, const ParamMaps* pm, const TrackPaths*
 	paramaccessor_init(&s.normalFog, s.normalFogLayer);
 	paramaccessor_init(&s.rainFog, s.fogLayer);
 	s.paths = paths;
-	// SetRainBase: the road starts wet, every drop idle.
+	// The road starts wet with every drop idle (retail SetRainBase).
 	s.damp = 1.0f;
 	s.dampTarget = 0.0f;
 	s.intensity = s.desired = 0.0f;
@@ -369,7 +374,8 @@ void rain_close(void) {
 	s.open = false;
 }
 
-// IsRainingAt: y is not used.
+// Whether the rain front is over world x, as a 0..1 wave that moves with the world clock.
+// Rain falls where it is under the set's threshold. y is not used (retail IsRainingAt).
 static float isRainingAt(float x, float worldTime) {
 	const float deg = x / 50.0f + worldTime;
 	const u16 a = (u16)(((int)(deg * 65536.0f)) / 360);
@@ -377,6 +383,8 @@ static float isRainingAt(float x, float worldTime) {
 	return fabsf(c * 0.5f + 0.5f);
 }
 
+// The rain intensity wanted at a point: the Rain layer's, or 0 where the front has not
+// reached (retail GetDesiredRainIntensity).
 static float desiredAt(float x, float y, float worldTime) {
 	s.wave = isRainingAt(x, worldTime);
 	if (!s.rainLayer)
@@ -388,8 +396,9 @@ static float desiredAt(float x, float y, float worldTime) {
 	return 0.0f;
 }
 
-// SetIntensity and Update's Change calls: idle drops to type 5, the rest to
-// type 0 (Change(1, 0), Change(0, 1.0), Change(4, 0)).
+// Sets the intensity and how many drops should be falling (type 0) and idle (type 5); the
+// drops change over in rainStep() as they land (retail SetIntensity and Update's Change
+// calls).
 static void setIntensity(float I) {
 	s.intensity = I;
 	int idle = (int)((1.0f - I) * 400.0f);
@@ -401,6 +410,7 @@ static void setIntensity(float I) {
 	s.target[0] = s.active;
 }
 
+// World direction to the car's frame. `out` may be `v`.
 static inline void toLocal(float out[3], const float v[3]) {
 	float t[3];
 	for (int r = 0; r < 3; r++)
@@ -408,8 +418,9 @@ static inline void toLocal(float out[3], const float v[3]) {
 	memcpy(out, t, sizeof(t));
 }
 
-// Rain::Wind: the prevailing wind from the Wind layer (field 1 its heading,
-// degrees), into the car's frame; then a gust every 1-6 s, eased in for 1 s.
+// Updates the wind on the drops: the Wind layer's prevailing direction (field 1, degrees)
+// in the car's frame, plus a random gust every 1-6 s that eases in over a second (retail
+// Rain::Wind).
 static void wind(float dt) {
 	if (s.windLayer) {
 		const int set = parammaps_set_at(s.windLayer, s.carPos[0], s.carPos[1]);
@@ -445,20 +456,22 @@ static void wind(float dt) {
 	}
 }
 
-// FindZone's bitmask overload goes on from `after` through the one list,
-// which is sorted by type: a later type's zone leaves no earlier type to find.
+// The next zone of `type` over (x, y) after `after`. Retail's FindZone walks one list
+// sorted by type, so once past a later type there is no earlier one left to find.
 static const TrackPathZone* coverFind(float x, float y, u32 type, const TrackPathZone* after) {
 	if (after && after->type > type)
 		return NULL;
 	return trackpath_find(s.paths, x, y, type, after && after->type == type ? after : NULL);
 }
 
+// Puts a landed drop back at the top of the box.
 static void seed(Drop* d) {
 	d->pos[s.cur][2] = kAheadZ + kBoundZ;
 	memcpy(d->pos[s.prev], d->pos[s.cur], sizeof(d->pos[0]));
 }
 
-// Rain::Update.
+// Moves every drop by one tick; `k` is the tick's length in 60ths of a second (retail
+// Rain::Update).
 static void rainStep(float dt, const RainInput* in, float k) {
 	// The car's matrix, translation zeroed and inverted: world to car frame.
 	for (int r = 0; r < 3; r++)
@@ -508,6 +521,7 @@ static void rainStep(float dt, const RainInput* in, float k) {
 	if (fwd[1] < 0.0f)
 		yaw = (s16)(-0x44C - yaw);   // retail's own, not the mirror image
 	s.yaw = (u16)yaw;
+	// How far the car turned since the last tick, limited, so the drops can swing with it.
 	float dyaw = 0.0f;
 	if (s.haveYaw) {
 		dyaw = (float)(u16)(s.prevYaw - yaw);
@@ -520,6 +534,7 @@ static void rainStep(float dt, const RainInput* in, float k) {
 	s.prevYaw = yaw;
 	s.haveYaw = true;
 
+	// Swap the position buffers: last tick's become the streaks' tails.
 	const int t = s.prev;
 	s.prev = s.cur;
 	s.cur = t;
@@ -582,6 +597,7 @@ static void rainStep(float dt, const RainInput* in, float k) {
 					d->lit = 1;
 			}
 		} else if (d->state < 3) {
+			// A drop that landed may take a type that is short, then falls again.
 			if (!match) {
 				for (int ty = 0; ty < RAIN_TYPES; ty++) {
 					if (ty != d->type && s.count[ty] < s.target[ty]) {
@@ -599,6 +615,7 @@ static void rainStep(float dt, const RainInput* in, float k) {
 				d->state = 0;
 			}
 		}
+		// Drops that come under cover are taken out.
 		if ((s.coverAhead && d->pos[s.cur][0] > kCoverAhead) ||
 		    (s.coverCar && d->pos[s.cur][0] <= kCoverAhead)) {
 			s.count[d->type]--;
@@ -609,14 +626,10 @@ static void rainStep(float dt, const RainInput* in, float k) {
 	}
 }
 
-// CalculateFogInfo's captures (PC 0x614300; GameCube 0x80253660), at the
-// view's car (GetXYviewCar). The fog layers are blended by distance over 50 m
-// (0x42480000); the rain fog's over the Fog Blend Distance layer's field 0
-// (50 everywhere in L4RA, and 50 without the layer), and only while it rains.
-// PC weights Normal Fog by GetSunPercent (0x60FA80), which is 1 outside the
-// horizon change (0x8A1C88 = 0, 0x8A1C90 = 0), so Night Normal Fog takes no
-// part in play. (The GameCube's GetSunPercent is 0 and takes Night Normal Fog,
-// but there the result only reaches eClearHorizon, never the world.)
+// Samples the fog layers at the car (retail CalculateFogInfo, PC 0x614300, GameCube
+// 0x80253660). They blend by distance over 50 m; the rain fog's blend distance comes from
+// the Fog Blend Distance layer when there is one, and it is only sampled while it rains.
+// Night Normal Fog is never used: PC weights by GetSunPercent (0x60FA80), always 1 in play.
 static void fogCapture(float x, float y) {
 	paramaccessor_capture(&s.normalFog, x, y, 50.0f);
 	if (s.intensity > 0.0f) {
@@ -627,10 +640,9 @@ static void fogCapture(float x, float y) {
 	}
 }
 
-// OnScreenRain::Update, at the head of UpdateAndRender: last frame's cover and
-// intensity, the world clock's step. A drop out of life starts again
-// somewhere new; a live one drips down and slides out from the middle with the
-// camera's speed (per tick, as the streaks).
+// Updates the drops on the lens, using last frame's cover and intensity. A dead drop starts
+// again somewhere new; a live one drips down and slides away from the middle with the
+// camera's speed (retail OnScreenRain::Update, run at the head of UpdateAndRender).
 static void lensUpdate(float dt, float k) {
 	s.lensCount = (!s.coverCar && s.intensity != 0.0f) ? LENS_DROPS : 0;
 	for (int i = 0; i < s.lensCount && !s.lensHeld; i++) {
@@ -777,17 +789,18 @@ bool rain_lens_active(void) {
 	return false;
 }
 
-// Screen pixel (400x240, y down) to the top target's clip space, as smear.c's
-// toClip (Mtx_OrthoTilt's map).
+// Screen pixel (400x240, y down) to the top target's clip space, as smear.c's toClip. The
+// panel is mounted sideways, so x and y swap.
 static inline void lensClip(float sx, float sy, float* cx, float* cy) {
 	*cx = 1.0f - sy / 120.0f;
 	*cy = 1.0f - sx / 200.0f;
 }
 
-// FUN_005C7AB0 with rain_drop.efx. Per drop: alpha 3 * life / lifeMax, size
-// s = r4 * 0.12; the quad from (x, y) right s / 2 and up s / 2 of the screen;
-// at each texel d of RAINDROPPC it shows the frame at (x - s / 4 + d.g s,
-// y + s / 4 - d.b s), times 1.2, at alpha d.a times the drop's.
+// PORT: retail's per-pixel refraction is done per grid vertex instead. Each drop is a quad
+// from (x, y) going right and up by s / 2 of the screen (s = r4 * 0.12), at alpha
+// 3 * life / lifeMax. A point where RAINDROPPC reads d shows the frame at
+// (x - s / 4 + d.g s, y + s / 4 - d.b s), times 1.2, with d.a scaling the alpha
+// (PC FUN_005C7AB0 with rain_drop.efx).
 void rain_lens_draw(const C3D_Tex* frame, int eye) {
 	s.lensDrawn = 0;
 	if (!frame || !rain_lens_active() || !s_progReady)

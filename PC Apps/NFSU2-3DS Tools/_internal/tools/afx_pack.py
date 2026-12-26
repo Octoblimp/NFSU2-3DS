@@ -82,7 +82,7 @@ EMITTER_SIZE = 0xD0
 DATA_VERSION = 4
 DATA_SIZE = 0x220
 DATA_RUNTIME = 0x180            # everything before the name strings
-STATE_TEMPLATE = 3
+STATE_TEMPLATE = 3              # an emitter that only serves as a copy source
 
 # SPEED2.EXE 0x802300: { category, zone type, group name } x 12, in slot order.
 # afx.c and main.c index the slots by this order.
@@ -92,10 +92,10 @@ TRIGGER_GROUPS = [
     "XEE_WORLD_CHALLENGE", "XEE_EVENT_SUV", "XEE_DVD", "XEE_GAME_TIP",
     "XEE_BANK",
 ]
-GROUP_MAX = 4
+GROUP_MAX = 4                   # emitters a group record has room for
 
 NO_TEX = 0xFFFF
-PIX_ALIGN = 128
+PIX_ALIGN = 128                 # texture data alignment in the file, bytes
 
 
 def walk(d, start, end):
@@ -147,12 +147,15 @@ def load_data(paths):
 
 
 def load_emitters(path):
+    """Every AcidEmitter record in the bundle at `path`."""
     with open(path, "rb") as fh:
         d = fh.read()
     return list(chunk_records(d, EMITTER_CHUNK, EMITTER_VERSION, EMITTER_SIZE))
 
 
 def emitter_fields(e):
+    """The fields of an AcidEmitter record that the pack uses. `m` is the row-
+    major world matrix with the translation at [12:15]."""
     name_hash, data_hash, state = struct.unpack_from("<3I", e, 8)
     hold = struct.unpack_from("<h", e, 0x28)[0]
     cond = struct.unpack_from("<I", e, 0x2C)[0]
@@ -164,8 +167,8 @@ def emitter_fields(e):
 
 
 def find_textures(paths, wanted):
-    """{texture hash: (name, w, h, rgba, alphaBlendType)} for each hash in
-    `wanted`, from the .tpk containers inside the given bundles."""
+    """{texture hash: (name, w, h, rgba, alphaBlendType, fourcc)} for each hash
+    in `wanted`, from the .tpk containers inside the given bundles."""
     found = {}
     for p in paths:
         with open(p, "rb") as fh:
@@ -217,6 +220,8 @@ def main():
     templates = []          # data records, in slot order
 
     def template(data_hash):
+        """The template slot for a data hash, added on first use; None if no
+        bundle defines it."""
         if data_hash not in data:
             return None
         if data_hash not in tmpl_index:
@@ -311,6 +316,7 @@ def main():
         print("  tex %-26s %3dx%-3d %s fmt %d mips %d blend %d %6d B"
               % (name, w, hgt, fourcc.decode(), fmt, maxlvl, blend, len(blob)))
 
+    # Lay out the tables (see the docstring) and write the file.
     tmpl_blob = bytearray()
     for r in templates:
         th = struct.unpack_from("<I", r, 0x0C)[0]

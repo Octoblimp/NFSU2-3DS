@@ -1,25 +1,20 @@
 /*
  * mvd_player.h -- plays a boot/cutscene movie through the New 3DS's hardware
- * H.264 decoder (the `mvd:STD` service) instead of the software VP6 decoder.
+ * H.264 decoder (the `mvd:STD` service), sparing the CPU the VP6 decode.
  *
- * Input is <GameDir>/video/<name>.mvd, written by tools/fmv_mvd_pack.py from
- * the real MOVIES/<name>.vp6: the same frames, re-encoded as baseline H.264
- * with an index. The decode block writes each frame as linear RGB565 straight
- * into a buffer in linear memory, and the GPU's transfer engine tiles that
- * into a texture -- no ARM11 work per pixel at all, where the VP6 path spends
- * a whole core on bitstream decode plus a YUV->RGB+swizzle pass.
+ * Input is <GameDir>/video/<name>.mvd, written by tools/fmv_mvd_pack.py from the
+ * real MOVIES/<name>.vp6: the same frames as baseline H.264, with an index. The
+ * decoder writes each frame as linear RGB565 and the GPU's transfer engine tiles
+ * it into a texture.
  *
- * The decoder runs on its own thread (core 2), up to MVD_SLOTS frames ahead
- * of the screen; the main thread only picks the newest frame that is due and
- * queues its copy into a texture (TASKS.md #440).
+ * Decoding runs on its own thread (core 2), a few frames ahead of the screen;
+ * the main thread only picks the newest frame that is due and queues its copy.
  *
- * New 3DS only. mvd_player_open() refuses (and logs why) on an Old 3DS, when
- * the MVD sysmodule is not running, when the .mvd is missing, or when the
- * decoder does not produce the clip's first frame -- the caller then plays the
- * .vp6 instead (see movie.c). Azahar registers an MVD service but has no H.264
- * decoder behind it, so on the emulator this always falls back; config
- * HwVideoSelfTest=1 runs a test card through the same slots, thread and
- * transfer instead.
+ * mvd_player_open() refuses, and logs why, when the decoder or the file is not
+ * there or no first frame comes out; the caller then plays the .vp6 (movie.c).
+ * That is always so on an emulator: Azahar registers the service but has no
+ * decoder behind it. Config HwVideoSelfTest=1 runs a test card through the same
+ * slots, thread and transfer instead.
  */
 #ifndef MVD_PLAYER_H
 #define MVD_PLAYER_H
@@ -37,10 +32,10 @@ typedef struct MvdPlayer {
     FILE    *f;
     u32     *index;          /* frameCount x {file offset, size} */
     u32      frameCount;
-    u32      maxAu;
+    u32      maxAu;          /* largest access unit (one frame's data), bytes */
     u32      nextAu;         /* next access unit to feed the decoder */
 
-    u16      codedW, codedH; /* decoder output == texture size (512x256) */
+    u16      codedW, codedH; /* decoder output == texture size, powers of two */
     u16      picX, picY, picW, picH; /* the real picture inside it */
     u8       levelIdc;
 
@@ -54,25 +49,26 @@ typedef struct MvdPlayer {
                                 any pending output before feeding more */
 
     /* Slots, shared with the decode thread under 'lock'. */
-    u8       slotState[MVD_SLOTS];
-    u32      slotFrame[MVD_SLOTS];
+    u8       slotState[MVD_SLOTS]; /* SLOT_* in the .c */
+    u32      slotFrame[MVD_SLOTS]; /* the frame number each one holds */
     u32      produced;       /* frames decoded so far (the next one's number) */
     bool     ended;          /* the thread has stopped: end of clip or error */
     bool     failed;         /* ... because of a decoder error */
     volatile bool stop;      /* close asked the thread to stop */
     LightLock      lock;
-    LightSemaphore freeSlots;
+    LightSemaphore freeSlots; /* wakes the decode thread */
     Thread   thread;         /* NULL: decoded on the main thread instead */
 
+    /* Two, so the one on screen is never the one being written. */
     C3D_Tex           tex[2];
     Tex3DS_SubTexture subtex;
     C2D_Image         image[2];
-    int      dispTex;
+    int      dispTex;        /* the one on screen */
     bool     tex_ready;
 
     double   fps;
-    unsigned nb_frames;
-    unsigned frames_decoded; /* frames handed to the screen, same meaning as
+    unsigned nb_frames;      /* the clip's length */
+    unsigned frames_decoded; /* number of the frame on screen + 1, as
                                 Vp6Player.frames_decoded */
 
     /* diagnostics, logged at close */
@@ -81,6 +77,8 @@ typedef struct MvdPlayer {
     u64      statDecodeTicks, statMaxDecodeTicks;
 } MvdPlayer;
 
+/* Opens the clip and decodes its first frame. False (with the reason in the
+ * log) when it cannot be played in hardware; p is then empty. */
 bool mvd_player_open(MvdPlayer *p, const char *path, bool selfTest);
 
 /* Shows the newest decoded frame numbered below frames_decoded + count (the
@@ -88,6 +86,7 @@ bool mvd_player_open(MvdPlayer *p, const char *path, bool selfTest);
  * C3D_FrameBegin() and the draw. false = the clip is over. */
 bool mvd_player_advance(MvdPlayer *p, unsigned count);
 
+/* Stretches the current frame over the box, top-left at (boxX, boxY). */
 void mvd_player_draw(MvdPlayer *p, float boxX, float boxY, float boxW, float boxH);
 
 void mvd_player_close(MvdPlayer *p);

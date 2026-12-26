@@ -11,7 +11,7 @@
     is read first here; the real HKLM key is the fallback.
 
     The 3DS port keeps the same values per profile, in <save>.display beside the
-    profile's save (3DS Files/source/display.h, TASKS.md #326). This writes
+    profile's save (3DS Files/source/display.h). This writes
     that file from the registry so the PC's settings carry over as they are.
     The port clamps each value to what it draws when it loads the file, as the
     PC clamps to what its card can do; the file keeps the PC's values.
@@ -53,6 +53,7 @@ $names = @(
     'g_VSyncOn'
 )
 
+# Where the settings can be: the per-user VirtualStore copy first, then the real key.
 $keys = @(
     'HKCU:\Software\Classes\VirtualStore\MACHINE\SOFTWARE\WOW6432Node\EA GAMES\Need for Speed Underground 2',
     'HKLM:\SOFTWARE\WOW6432Node\EA GAMES\Need for Speed Underground 2',
@@ -90,6 +91,7 @@ foreach ($n in $names) {
     $lines.Add(('{0}={1}' -f $n, [uint32]$prop.Value))
 }
 
+# Keep the 3DS-only stereo lines of the file being replaced.
 $stereo = @()
 if (Test-Path -LiteralPath $out) {
     $stereo = @(Get-Content -LiteralPath $out | Where-Object { $_ -match '^\s*Stereo3D' })

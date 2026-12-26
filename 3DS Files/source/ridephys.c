@@ -2,9 +2,24 @@
 #include <math.h>
 #include <string.h>
 
-// See ridephys.h for what this is and where each piece comes from. Offsets are
-// the decompile's own, relative to the CarPhysicsInfo (P) and to the
-// CompleatCarPhysicsInfo (C); docs/retail_car_physics.md names the CPI ones.
+// Builds a car's physics and ratings; see ridephys.h. The blocks are read and written by raw
+// byte offset, as in the decompile: P is the CarPhysicsInfo being built, C the car's
+// CompleatCarPhysicsInfo. docs/retail_car_physics.md has the full layout; the P offsets most
+// used here:
+//
+//   0x000         centre of gravity, height at 0x008
+//   0x010         four wheels, 0x30 each (+0x08 height, +0x10 radius)
+//   0x0D0 0x0F0   front and rear tyres
+//   0x110         mass, then the body's size, inertia tensor and Izz scale (0x160)
+//   0x170 0x190   front and rear suspension
+//   0x1B0         drivetrain: final drives 0x1B8 / 0x1BC, drive split 0x1C0 (0 front, 1 rear),
+//                 gear count 0x1C8, ratios 0x1D0 (reverse, neutral, first...)
+//   0x1F0         engine: idle, redline, limiter, inertia, torque curve 0x200, turbo boost
+//                 curve 0x224, engine braking 0x248
+//   0x260         aero: drag, front and rear downforce
+//   0x270         steer scale, brake, handbrake, brake bias
+//   0x290         speed governor, mph (0 for none)
+//   0x2A0 0x2AC   nitrous capacity and torque
 
 static float rd(const u8* b, int off) {
 	float v;
@@ -22,14 +37,11 @@ static int rdi(const u8* b, int off) {
 	return v;
 }
 
-// (target - v) * t + v, the lerp every builder writes out longhand.
+// Moves `v` the fraction `t` of the way to `target`.
 static float lerp(float v, float target, float t) {
 	return (target - v) * t + v;
 }
 
-// Table::GetValue (0x801A4EC8) over `n` samples spread evenly across
-// [lo, hi] (CalcIndexMultiplier 0x80302950): linear between samples, the end
-// samples beyond them.
 float ridephys_table_get(const float* data, int n, float lo, float hi, float x) {
 	if (n <= 0)
 		return 0.0f;
@@ -48,9 +60,10 @@ float ridephys_table_get(const float* data, int n, float lo, float hi, float x) 
 }
 
 // ---------------------------------------------------------------------------
-// BuildCarPhysicsInfo's package builders (0x801C5254 .. 0x801C5B6C). Each
-// takes ComputeUpgradeLevel's average `lvl` (0..1) and its components, and
-// does nothing at 0 -- except the turbo, which always runs.
+// The upgrade paths' changes (BuildCarPhysicsInfo's builders, 0x801C5254 .. 0x801C5B6C). Each
+// takes the path's level `lvl` (0..1), some its components too, and does nothing at level 0,
+// except the turbo and the ECU's governor. The "- 0.0f" and "+ 0.0f" are the original's
+// arithmetic, written out as it does it.
 // ---------------------------------------------------------------------------
 
 static void build_weight(const u8* C, u8* P, float lvl) {
@@ -61,9 +74,8 @@ static void build_weight(const u8* C, u8* P, float lvl) {
 	wr(P, 0x110, rd(P, 0x110) * ((rd(C, 0x340) - 1.0f) * lvl + 1.0f));
 }
 
-// The third component picks one of three whole drivetrain blocks (C +0x350,
-// +0x390, +0x3D0): final drives, split, shift point, the eight ratios and the
-// gear count, the non-zero ratios from the first forward one (at most six).
+// The third component picks one of three whole drivetrains (final drives, split, shift point,
+// ratios); the gear count is the number of non-zero forward ratios, six at most.
 static void build_drivetrain(const u8* C, u8* P, float lvl, const float* comp) {
 	if (lvl == 0.0f)
 		return;
@@ -102,9 +114,8 @@ static void build_engine(const u8* C, u8* P, float lvl) {
 		wr(P, 0x248 + 4 * k, rd(P, 0x248 + 4 * k) + ((rd(C, 0x444 + 4 * k) - 0.0f) * lvl + 0.0f));
 }
 
-// No level gate: the boost curve is lerped towards the turbo kit's and folded
-// into the torque curve every build, so a stock turbo car's torque is its base
-// curve plus its stock boost.
+// Runs at level 0 too: the boost curve, moved towards the turbo kit's, is added to the torque
+// curve on every build, so a stock turbo car gets its stock boost.
 static void build_turbo(const u8* C, u8* P, float lvl) {
 	for (int k = 0; k < 9; k++) {
 		const float boost = lerp(rd(P, 0x224 + 4 * k), rd(C, 0x510 + 4 * k), lvl);
@@ -113,9 +124,8 @@ static void build_turbo(const u8* C, u8* P, float lvl) {
 	}
 }
 
-// Front then rear SuspensionInfo (P +0x170 / +0x190) towards C +0x5C0 /
-// +0x5E0, then the ride height: the wheels' z (front pair, rear pair) up and
-// the CG down.
+// Springs and dampers front and rear, then the ride height: the wheels up and the centre of
+// gravity down.
 static void build_suspension(const u8* C, u8* P, float lvl, const float* comp) {
 	if (lvl == 0.0f)
 		return;
@@ -147,9 +157,8 @@ static void build_brakes(const u8* C, u8* P, float lvl) {
 	wr(P, 0x274, lerp(rd(P, 0x274), rd(C, 0x5B0), lvl));
 }
 
-// Parts 0x2D, 0x2E and 0x33 take the speed governor off whatever the level.
-// The rounded level then picks one of three idle / redline / limiter offsets
-// (C +0x450, +0x490, +0x4D0).
+// Parts 0x2D, 0x2E and 0x33 take the speed governor off whatever the level. The rounded level
+// then picks one of three sets of idle / redline / limiter offsets.
 static void build_ecu(const u8* C, u8* P, float lvl, float level7, const u8* installed) {
 	if (installed && (installed[0x2D] || installed[0x2E] || installed[0x33]))
 		wr(P, 0x290, 0.0f);
@@ -168,7 +177,7 @@ static void build_ecu(const u8* C, u8* P, float lvl, float level7, const u8* ins
 		wr(P, 0x248 + 4 * k, rd(P, 0x248 + 4 * k) + ((rd(C, 0x504 + 4 * k) - 0.0f) * lvl + 0.0f));
 }
 
-// Front then rear TireInfo (P +0xD0 / +0xF0) towards C +0x540 / +0x560.
+// The front tyres, then the rear.
 static void build_tires(const u8* C, u8* P, float lvl) {
 	if (lvl == 0.0f)
 		return;
@@ -183,8 +192,7 @@ static void build_tires(const u8* C, u8* P, float lvl) {
 	}
 }
 
-// BuildAeroInfo: the aero path's two components, each adding the two aero
-// kits' sum.
+// Adds the two aero kits' downforce, front and rear.
 static void build_aero(const u8* C, u8* P, float lvl, const float* comp) {
 	if (lvl == 0.0f)
 		return;
@@ -193,8 +201,8 @@ static void build_aero(const u8* C, u8* P, float lvl, const float* comp) {
 	wr(P, 0x26C, rd(P, 0x26C) + (((rd(C, 0x5A8) + rd(C, 0x598)) - 0.0f) * lvl + 0.0f));
 }
 
-// RigidBodyInfo::BuildInertiaTensor (0x801C98F8): a box of the body's length,
-// width and height (RB +4/+8/+0xC) and mass, on an identity matrix at +0x10.
+// The inertia tensor of a solid box of the body's size and mass (BuildInertiaTensor
+// 0x801C98F8).
 static void build_inertia(u8* P) {
 	const int rb = 0x110;
 	const float m = rd(P, rb), l = rd(P, rb + 4), w = rd(P, rb + 8), h = rd(P, rb + 0xC);
@@ -205,8 +213,7 @@ static void build_inertia(u8* P) {
 	wr(P, rb + 0x38, ((l * l + w * w) * m) / 12.0f);
 }
 
-// ApplyJunkmanUpgrades (0x801C4F30): one adjustment per junkman flag, out of
-// C +0x2B0..+0x33C.
+// Flags 0 mass, 1 drive split, 2 nitrous, 3 engine, 4 turbo, 6 brakes, 7 ECU, 8 tyres.
 void ridephys_apply_junkman(const u8* C, u8* P, const int* jm) {
 	if (jm[0])
 		wr(P, 0x110, rd(P, 0x110) * (1.0f - rd(C, 0x2B0)));
@@ -222,8 +229,7 @@ void ridephys_apply_junkman(const u8* C, u8* P, const int* jm) {
 			wr(P, 0xE0 + a * 0x20, rd(P, 0xE0 + a * 0x20) + rd(C, 0x2C8 + 4 * a));
 		}
 	}
-	// The engine (+0x2D0), ECU (+0x2F4) and turbo (+0x318) torque curves; the
-	// turbo's goes into the boost curve as well.
+	// The engine, ECU and turbo torque curves; the turbo's goes into the boost curve as well.
 	for (int k = 0; k < 9; k++) {
 		const int t = 0x200 + 4 * k;
 		wr(P, t, rd(P, t) + (jm[3] ? rd(C, 0x2D0 + 4 * k) : 0.0f));
@@ -233,9 +239,7 @@ void ridephys_apply_junkman(const u8* C, u8* P, const int* jm) {
 	}
 }
 
-// RemoveJunkmanUpgrades (0x801C50CC): ApplyJunkmanUpgrades backwards, the mass
-// divided back and every sum taken off again -- except flag 1's drive split,
-// which stays.
+// Undoes the above, all but flag 1's drive split.
 void ridephys_remove_junkman(const u8* C, u8* P, const int* jm) {
 	if (jm[0])
 		wr(P, 0x110, rd(P, 0x110) / (1.0f - rd(C, 0x2B0)));
@@ -265,11 +269,11 @@ void ridephys_remove_junkman(const u8* C, u8* P, const int* jm) {
 #define STEP_3MPH  1.34108f  // 0x80332CAC: 3 mph in m/s
 #define RAD_TO_RPM 9.5493f   // 0x80332CB8
 #define MPH100     44.7027f  // 0x80332C14
-#define NACCEL     0x5C
+#define NACCEL     0x5C      // steps in the run up through the gears
 
-// CalculateShiftPoints (0x801C99C8) with GearShiftMethod 0, as shipped: first
-// gear at the DriveTrainInfo's fraction of the rev range, every other upshift
-// 100 below the redline, the top gear's at the limiter + 500.
+// The upshift revs by gear index (1 = neutral, 2 = first): neutral's at a fraction of the rev
+// range, the others 100 below the redline, the top gear's out of reach above the limiter
+// (CalculateShiftPoints 0x801C99C8, shift method 0 as shipped).
 static void shift_points(const u8* P, float up[10]) {
 	const int gears = rdi(P, 0x1C8);
 	const float idle = rd(P, 0x1F0), redline = rd(P, 0x1F4), limiter = rd(P, 0x1F8);
@@ -282,11 +286,10 @@ static void shift_points(const u8* P, float up[10]) {
 	up[g] = limiter + 500.0f;
 }
 
-// MakeAccelerationTable (0x801C940C): from rest, 3 mph a step, the wheel
-// force the torque curve gives through the current gear over the mass,
-// changing up at each shift point, until the top gear runs out. The last
-// sample taken is zeroed, and the run is resampled to 64 entries over the
-// speed reached.
+// Fills the acceleration table: from rest, 3 mph a step, the engine's force through the
+// current gear over the mass, changing up at each shift point until the top gear runs out.
+// The last sample is zeroed, and the run is resampled over the speed reached
+// (MakeAccelerationTable 0x801C940C).
 static void make_accel_table(RidePhys* r) {
 	const u8* P = r->cpi;
 	const float split = rd(P, 0x1C0), mass = rd(P, 0x110);
@@ -324,19 +327,20 @@ static void make_accel_table(RidePhys* r) {
 	r->accelMax = v;
 }
 
+// The table's acceleration at speed `v`, m/s^2.
 static float accel_at(const RidePhys* r, float v) {
 	return ridephys_table_get(r->accel, RIDEPHYS_ACCEL_SAMPLES, r->accelMin, r->accelMax, v);
 }
 
-// v^2 * Cd / mass: the aero drag every integral below is against.
+// The aero drag at speed `v`, as a deceleration.
 static float drag_at(const RidePhys* r, float v) {
 	return (v * v * rd(r->cpi, 0x260)) / rd(r->cpi, 0x110);
 }
 
 // ---------------------------------------------------------------------------
 
-// RebuildPhysicsInfo (0x801C89A8) up to the class. `spec`, when given, is
-// bound to the car and, with `tunings`, carries RebuildCustomTunings.
+// The whole build; ridephys.h has the stages. `spec`, when given, is bound to the car and
+// carries the custom tunings.
 static void build(RidePhys* out, CustTune* spec, const u8* compleat, const PerfDb* pdb,
 		const u8* installed, const int* junkman, const u8* tunings) {
 	memset(out, 0, sizeof(*out));
@@ -346,8 +350,7 @@ static void build(RidePhys* out, CustTune* spec, const u8* compleat, const PerfD
 		return;
 	const u8* C = compleat;
 	u8* P = out->cpi;
-	// BuildCarPhysicsInfo(.., rebuild = 1): no InstallAllPerfParts, every
-	// level zeroed and then set again by its own builder's ComputeUpgradeLevel.
+	// Start from the stock block, and get each upgrade path's level from the fitted parts.
 	memcpy(P, C, RIDEPHYS_CPI_SIZE);
 	float comp[RIDEPHYS_PATHS][PERFDB_UPGRADE_COMPONENTS];
 	float lvl[RIDEPHYS_PATHS];
@@ -370,23 +373,21 @@ static void build(RidePhys* out, CustTune* spec, const u8* compleat, const PerfD
 	build_brakes(C, P, lvl[PERF_PKG_BRAKES]);
 	build_ecu(C, P, lvl[PERF_PKG_ECU], out->level[PERF_PKG_ECU], parts ? installed : NULL);
 	build_tires(C, P, lvl[PERF_PKG_TIRES]);
-	// MatchUpgradeLevel's aero step is skipped: HookupVisualAeroPartsToPhysics
-	// (0x8046E490) ships as 1.
+	// Retail would match the aero level to the other paths here, but skips it as shipped
+	// (HookupVisualAeroPartsToPhysics 0x8046E490 is 1).
 	build_aero(C, P, lvl[PERF_PKG_JUNKMAN], comp[PERF_PKG_JUNKMAN]);
 	build_inertia(P);
 	if (junkman)
 		ridephys_apply_junkman(C, P, junkman);
-	// The custom tunings, over the car with its junkman parts on: the
-	// CustomPhysicsSpec at RidePhysicsInfo +0x368, on this car and its
-	// PhysicsUpgradeSpecification, with the RideInfo's tuning block.
+	// The custom tunings go over the car with its junkman parts on.
 	if (spec) {
 		custtune_init(spec, C, P, parts ? installed : NULL, junkman, tunings);
 		if (custtune_num_active(spec) > 0)
 			custtune_rebuild(spec);
 	}
 	make_accel_table(out);
-	// RebuildPhysicsInfo's own integral: the acceleration left over the drag,
-	// 3 mph a step, until the drag wins.
+	// The performance measure: the acceleration left over the drag, summed in 3 mph steps
+	// until the drag wins.
 	float m = 0.0f;
 	for (float v = out->accelMin; v <= out->accelMax; ) {
 		const float a = accel_at(out, v), d = drag_at(out, v);
@@ -445,13 +446,14 @@ float ridephys_accel_measure(const RidePhys* r) {
 	return m;
 }
 
-// OverallNOSEffect (0x80470960): how much of the accel and top-speed ratings
-// the nitrous carries.
+// How much of the acceleration and top-speed ratings the nitrous counts for
+// (OverallNOSEffect 0x80470960).
 static const float kNosEffect[2] = { 0.1f, 0.085f };
 // HandlingVariableWeights (0x80333648), one per handling term below.
 static const float kHandlingWeight[9] = { 0.14f, 0.1f, 0.15f, 0.15f, 0.1f, 0.15f, 0.15f, 0.08f,
 	0.08f };
 
+// Where `v` lies between the extrema pair at e[lo], 0..1 inside it.
 static float norm(float v, const float* e, int lo) {
 	return (v - e[lo]) / (e[lo + 1] - e[lo]);
 }
@@ -462,7 +464,7 @@ static float clamp_rating(float v) {
 	return v;
 }
 
-// The nitrous's share: its strength times its capacity, over Extrema [8]/[9].
+// The nitrous's part of a rating: its capacity times its torque, over the fleet's range.
 static float nos_term(const RidePhys* r, const float* e) {
 	return norm(rd(r->cpi, 0x2A0) * (rd(r->cpi, 0x2AC) + 0.0f), e, 8);
 }
@@ -471,19 +473,19 @@ float ridephys_rating(const RidePhys* r, const float* e, int which) {
 	const u8* P = r->cpi;
 	switch (which) {
 	case RIDEPHYS_RATING_TOP_SPEED:
-		// GetTopSpeedRating: the theoretical top speed over Extrema [0]/[1].
+		// The theoretical top speed, plus the nitrous's share.
 		return clamp_rating(kNosEffect[1] * nos_term(r, e) +
 			(1.0f - kNosEffect[1]) * norm(ridephys_top_speed(r), e, 0));
 	case RIDEPHYS_RATING_ACCEL: {
-		// GetAccelRating: the 0-100 mph measure over Extrema [2]/[3], plus a
-		// share for the transmission's upgrade level.
+		// The 0-100 mph measure, plus shares for the nitrous and the transmission's level.
 		const int gearbox = (int)(r->level[PERF_PKG_TRANSMISSION] + 0.5f);
 		return clamp_rating(((float)gearbox / 3.0f) * 0.08f + kNosEffect[0] * nos_term(r, e) +
 			(1.0f - (kNosEffect[0] + 0.08f)) * norm(ridephys_accel_measure(r), e, 2));
 	}
 	case RIDEPHYS_RATING_HANDLING: {
-		// GetHandlingRating: nine terms, each a CarPhysicsInfo figure over its
-		// Extrema range, weighted.
+		// Nine weighted terms: tyre grip, brakes and springs for the mass, the mass, the
+		// drive split (best at 0.6 to the rear), the height of the centre of gravity, the
+		// Izz scale, and front and rear downforce.
 		const float mass = rd(P, 0x110);
 		float t[9];
 		t[0] = norm(((((rd(P, 0xDC) + 0.0f) + rd(P, 0xE0)) + 0.0f) * 0.5f +
@@ -513,12 +515,9 @@ void ridephys_ratings(const RidePhys* r, const float* extrema, float out[RIDEPHY
 		out[k] = ridephys_rating(r, extrema, k);
 }
 
-// The sweep GetMaxTorque and GetMaxHP share: the torque curve -- nine samples
-// from idle (+0x1F0) to the limiter (+0x1F8), at +0x200 -- read from idle in
-// 50 rpm steps while below the limiter, the first highest value kept. Power is
-// each sample * 1000 * rpm * (1 / 9550), SPEED2.EXE's constant 0x79BEF8 (Speed.elf
-// divides by 9550). With `e`, PC's normalising tail: the peak clamped to
-// e[lo]..e[lo + 1], then its share of that range.
+// The peak of the torque curve, or of the power worked out from it, sampled every 50 rpm from
+// idle to the limiter. With `e`, it is clamped to e[lo]..e[lo + 1] and returned as a share of
+// that range. The power constant is SPEED2.EXE's 1 / 9550.
 static float engine_peak(const RidePhys* r, bool power, float* rpm, const float* e, int lo) {
 	const u8* P = r->cpi;
 	const float idle = rd(P, 0x1F0), limit = rd(P, 0x1F8);
@@ -553,10 +552,9 @@ float ridephys_max_hp(const RidePhys* r, float* rpm, const float* extrema) {
 	return engine_peak(r, true, rpm, extrema, 6);
 }
 
-// A performance-config table row: the measure at +0x00, the part bits from
-// +0x05 (ridephys.h).
+// The size of a performance-config row: the measure, then the part bits from +0x05.
 #define PACKED_ROW 0x10
-// MatchPerformance's handling weight (0x80332CA0).
+// How much the measure moves for a handling rating 1 off the one wanted (0x80332CA0).
 #define MATCH_HANDLING_WEIGHT 150.0f
 
 void ridephys_unpack_row(const u8* row, u8* installed) {
@@ -573,6 +571,7 @@ void ridephys_match_performance(RidePhys* out, u8* installed, const u8* compleat
 		return;
 	bool again = handling >= 0.0f && extrema;
 	for (;;) {
+	// Picks the closest row and builds the car; goes round once more if handling is wanted.
 		const u8* pick = rows;
 		if (nrows > 1) {
 			int i = 0;
@@ -593,7 +592,7 @@ void ridephys_match_performance(RidePhys* out, u8* installed, const u8* compleat
 }
 
 // ---------------------------------------------------------------------------
-// The drag (#268 D)
+// The car's class, and the retunes for a race type
 
 int ridephys_car_class(const RidePhys* r) {
 	static const float kClassRange[4] = { 0.0f, 273.0f, 401.0f, 500.0f };
@@ -605,22 +604,22 @@ int ridephys_car_class(const RidePhys* r) {
 	return 3;
 }
 
-// SpecialModeTunings: [0..10] at level 0 and [11..21] at the top. [0] adds
-// to the brake bias +0x27C (brakes path), [1] to the drive split +0x1C0
-// (transmission), [2]/[3] scale the aero's front and rear downforce areas
-// +0x264/+0x268 (junkman), [4] the Izz scale +0x160 and [5] the mass
-// (weight), [6] comes off the centre of gravity's height +8 (suspension),
-// [7..10] scale each TireInfo's +0xC/+0x10 (tyres).
+// A race type's tunings (SpecialModeTunings): [0..10] for upgrade level 0 and [11..21] for the
+// top level, mixed by the level of the path in brackets:
+//   [0]     added to the brake bias (brakes)
+//   [1]     added to the drive split (transmission)
+//   [2,3]   scale the front and rear downforce (aero)
+//   [4,5]   scale the Izz scale and the mass (weight)
+//   [6]     taken off the height of the centre of gravity (suspension)
+//   [7..10] scale two values of the front and rear tyres (tyres)
+// The drag's are the same for every car.
 static const float kDragTunings[22] = {
 	0.0f, 0.0f, 1.2f, 1.2f, 0.9f, 0.95f, 0.0f, 1.0f, 1.0f, 1.0f, 1.0f,
 	0.0f, 0.0f, 1.4f, 1.4f, 0.9f, 0.95f, 0.0f, 1.0f, 1.0f, 1.0f, 1.0f
 };
 
-// The drift's SpecialModeTunings, TheMiscCarTunings +0x3C, which differ by
-// record (GetMiscCarTunings by the drive split +0x1C0: [0] under 0.2, front
-// drive; [2] over 0.8, rear drive; [1] between): a front-drive car gets 0.15
-// more rear drive and tyres down to 0.9 at the top tyre level, a rear-drive
-// car 0.15 less, an all-wheel-drive car's tyres' +0x10 up to 1.1.
+// The drift's, by misc_record(): front, all and rear wheel drive. The front-drive car is given
+// more drive at the rear, the rear-drive car more at the front.
 static const float kDriftTunings[3][22] = {
 	{ 0.0f, 0.15f, 1.0f, 1.0f, 0.95f, 1.0f, 0.0f, 0.95f, 0.95f, 1.0f, 1.0f,
 	  0.0f, 0.15f, 1.0f, 1.0f, 0.95f, 1.0f, 0.0f, 0.9f, 0.9f, 0.9f, 0.9f },
@@ -630,13 +629,8 @@ static const float kDriftTunings[3][22] = {
 	  0.0f, -0.15f, 1.0f, 1.0f, 0.95f, 1.0f, 0.0f, 1.0f, 1.0f, 1.0f, 1.0f },
 };
 
-// Street X's SpecialModeTunings, TheMiscCarTunings +0x94, by the same record
-// (SPEED2.EXE's copy of the table, at file offset 0x3FC33C, holds the same
-// floats). Each record raises the downforce, more at the rear and more at the
-// top junkman level. It lowers the Izz scale and the centre of gravity (0.02 m
-// at level 0) and puts 6 to 35 per cent more on the tyres. The all-wheel-drive
-// record also takes 0.015 off the brake bias (0.01 at the top) and 1.5 to
-// 5 per cent off the mass.
+// Street X's, by misc_record() again: more downforce and tyre grip, a lower Izz scale and
+// centre of gravity.
 static const float kShortTrackTunings[3][22] = {
 	{ 0.0f, 0.0f, 1.1f, 1.1f, 0.92f, 1.0f, 0.02f, 1.08f, 1.1f, 1.1f, 1.09f,
 	  0.0f, 0.0f, 1.12f, 1.4f, 0.88f, 0.95f, 0.02f, 1.1f, 1.12f, 1.15f, 1.1f },
@@ -646,14 +640,15 @@ static const float kShortTrackTunings[3][22] = {
 	  0.0f, 0.0f, 1.3f, 1.6f, 0.8f, 0.9f, 0.0f, 1.15f, 1.15f, 1.14f, 1.1f },
 };
 
-// GetMiscCarTunings (CarPhysicsInfo): TheMiscCarTunings' record by the drive
-// split +0x1C0, read before any tuning moves it.
+// Which of the tables above a car uses: 0 front, 1 all, 2 rear wheel drive. Read it before a
+// tuning moves the drive split (GetMiscCarTunings).
 static int misc_record(const RidePhys* r) {
 	const float split = rd(r->cpi, 0x1C0);
 	return split < 0.2f ? 0 : (split > 0.8f ? 2 : 1);
 }
 
-// ApplySpecialTunings (0x801C5C34) over r->cpi, the inertia rebuilt after.
+// Applies one set of the tunings above to the built car, then rebuilds its inertia
+// (ApplySpecialTunings 0x801C5C34).
 static void apply_special_tunings(RidePhys* r, const float* t) {
 	u8* P = r->cpi;
 	float n = r->level[PERF_PKG_JUNKMAN] / 3.0f;
@@ -672,7 +667,7 @@ static void apply_special_tunings(RidePhys* r, const float* t) {
 	}
 	n = r->level[PERF_PKG_BRAKES] / 3.0f;
 	wr(P, 0x27C, rd(P, 0x27C) + lerp(t[0], t[11], n));
-	float nos = rd(P, 0x27C);
+	float nos = rd(P, 0x27C);   // the brake bias, despite the name; clamped to 0..1
 	nos = nos < 0.0f ? 0.0f : (nos > 1.0f ? 1.0f : nos);
 	n = r->level[PERF_PKG_TRANSMISSION] / 3.0f;
 	wr(P, 0x1C0, rd(P, 0x1C0) + lerp(t[1], t[12], n));
@@ -695,23 +690,12 @@ void ridephys_tune_for_drift(RidePhys* r) {
 
 void ridephys_tune_for_short_track(RidePhys* r) {
 	apply_special_tunings(r, kShortTrackTunings[misc_record(r)]);
-	wr(r->cpi, 0x2A0, 0.0f);   // DAT_80332BA8: no nitrous in Street X
+	wr(r->cpi, 0x2A0, 0.0f);   // no nitrous in Street X
 	make_accel_table(r);
 }
 
-// ComputeMiscStats (Speed.elf 0x801C8BF8), what the dyno's results screen
-// shows (#417 E): from rest, a 1/60 s step, the torque curve through the
-// current gear over the mass less the aero drag, changing up at each shift
-// point less ShiftPoint offset 100 (r13-0x694C, -100) with the clutch out at
-// ClutchSpeed[0] (-3 a second) and back in at [2] (1.5), no drive while it
-// moves. 0-60 and 0-100 mph are the times taken times the car's
-// TimingStatsKludgeFactor060 / 0100 (0x8035FC1C / 0x8035FCD4, by car type);
-// the quarter mile (400.5 m) its time and speed. The constants are
-// 0x80332C64..0x80332C84. As retail, the shift test is skipped on the step
-// after a clutch step, so a change alternates clutch and drive steps.
-// PORT: GetValue's argument is lost in the decompile; it is taken as the
-// engine speed the shift test computes. A gear past the top one never
-// changes up (retail reads past the shift table there).
+// The factors retail's displayed 0-60 and 0-100 mph times are multiplied by, per car type
+// (TimingStatsKludgeFactor060 0x8035FC1C, TimingStatsKludgeFactor0100 0x8035FCD4).
 static const float kKludge060[31] = {
 	1.02f, 1.164f, 1.056f, 1.32f, 1.152f, 1.068f, 1.248f, 1.044f, 1.224f, 1.08f,
 	1.08f, 1.056f, 1.164f, 1.272f, 1.296f, 1.14f, 1.092f, 1.212f, 1.14f, 1.092f,
@@ -723,6 +707,13 @@ static const float kKludge0100[31] = {
 	1.0f, 1.28f, 1.18f, 1.17f, 1.26f, 1.06f, 1.15f, 1.11f, 1.1f, 1.21f,
 	1.0f };
 
+// Runs the car from rest in 1/60 s steps: engine force through the current gear, less the
+// drag. A change up starts 100 rpm before the shift point; the clutch goes out and back in,
+// with no drive while it moves. As in retail, the shift test is skipped on the step after a
+// clutch step, so a change alternates clutch and drive steps.
+//
+// PORT: the torque curve's argument is lost in the decompile and taken to be the engine speed
+// the shift test uses. The top gear never changes up, where retail reads past its table.
 void ridephys_misc_stats(const RidePhys* r, int carType, float* t60, float* t100,
 		float* qmTime, float* qmSpeed) {
 	const u8* P = r->cpi;
@@ -777,7 +768,7 @@ void ridephys_misc_stats(const RidePhys* r, int carType, float* t60, float* t100
 			*t60 = t * k60;
 		if (*t100 == 0.0f && 100.0f <= v * 2.237f)
 			*t100 = t * k100;
-		if (*qmTime == 0.0f && 400.5f <= x) {
+		if (*qmTime == 0.0f && 400.5f <= x) {   // the quarter mile, as retail has it
 			*qmTime = t;
 			*qmSpeed = v;
 		}

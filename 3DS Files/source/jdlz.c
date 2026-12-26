@@ -1,3 +1,7 @@
+// JDLZ decoder, see jdlz.h. The payload is an LZ stream driven by two bit queues, each
+// refilled a byte at a time, lowest bit first: flags1 says literal (0) or match (1), and
+// flags2 which of the two match encodings follows. The 0x100 set on a refill is a
+// sentinel, so a queue that has shifted down to 1 is empty.
 #include "jdlz.h"
 #include <stdlib.h>
 #include <string.h>
@@ -26,7 +30,7 @@ bool jdlz_decompress(const u8* data, size_t dataLen, size_t offset,
 	u32 uncompressedLen, compressedLen;
 	if (!jdlz_read_header(data, dataLen, offset, &uncompressedLen, &compressedLen))
 		return false;
-	if (compressedLen < JDLZ_HEADER_SIZE || offset + compressedLen > dataLen)
+	if (compressedLen < JDLZ_HEADER_SIZE || compressedLen > dataLen - offset)
 		return false;
 
 	u8* out = (u8*)malloc(uncompressedLen ? uncompressedLen : 1);
@@ -65,8 +69,7 @@ bool jdlz_decompress(const u8* data, size_t dataLen, size_t offset,
 			inPos += 2;
 
 			if (t > outPos || outPos + length > uncompressedLen) {
-				// Malformed/truncated input (shouldn't happen against real
-				// game data) -- bail rather than read/write out of bounds.
+				// Malformed or truncated input: bail rather than go out of bounds.
 				free(out);
 				return false;
 			}
@@ -81,12 +84,17 @@ bool jdlz_decompress(const u8* data, size_t dataLen, size_t offset,
 		flags1 >>= 1;
 	}
 
+	// A stream that ends early leaves the rest zero rather than heap garbage.
+	memset(out + outPos, 0, uncompressedLen - outPos);
+
 	*outBuf = out;
 	*outLen = uncompressedLen;
 	*consumed = compressedLen;
 	return true;
 }
 
+// The same loop as jdlz_decompress(), stopped at outCap. A back-reference only ever points
+// into output already produced, so the prefix is byte for byte what the full pass gives.
 u32 jdlz_decompress_prefix(const u8* data, size_t dataLen, size_t offset,
                             u8* out, u32 outCap) {
 	u32 uncompressedLen, compressedLen;
@@ -94,14 +102,10 @@ u32 jdlz_decompress_prefix(const u8* data, size_t dataLen, size_t offset,
 		return 0;
 	if (!jdlz_read_header(data, dataLen, offset, &uncompressedLen, &compressedLen))
 		return 0;
-	if (compressedLen < JDLZ_HEADER_SIZE || offset + compressedLen > dataLen)
+	if (compressedLen < JDLZ_HEADER_SIZE || compressedLen > dataLen - offset)
 		return 0;
 
-	// The cap is the only difference from jdlz_decompress(): a back-reference
-	// always points into output this pass has already produced (the format has
-	// no window that predates offset 0), so a truncated prefix decodes exactly
-	// the same bytes the full pass would -- it just stops early. A match that
-	// would straddle the cap is copied up to the cap and then ends the pass.
+	// A match that would straddle the cap is copied up to it and ends the pass.
 	const u32 limit = (uncompressedLen < outCap) ? uncompressedLen : outCap;
 
 	size_t inPos = offset + JDLZ_HEADER_SIZE;

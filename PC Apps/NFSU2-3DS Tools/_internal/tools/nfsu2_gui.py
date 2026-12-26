@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-The windows of the port's two PC apps (TASKS.md #320, #472), over the same
+The windows of the port's two PC apps, over the same
 engine (tools/stage.py). Each app is its own program:
 
   nfsu2_mods.pyw     NFSU2-3DS Mod Packer: a PC mod's folder in, its 3DS
@@ -30,9 +30,9 @@ import toolbin  # noqa: E402
 import tkinter as tk  # noqa: E402
 from tkinter import filedialog, messagebox, ttk  # noqa: E402
 
-SETTINGS = os.path.join(os.path.expanduser("~"), ".nfsu2_3ds_tool.json")
+SETTINGS = os.path.join(os.path.expanduser("~"), ".nfsu2_3ds_tool.json")   # last folders picked
 TITLES = {"mods": "NFSU2-3DS Mod Packer", "setup": "NFSU2-3DS Data Setup"}
-TITLE = "NFSU2-3DS"
+TITLE = "NFSU2-3DS"     # the running app's title, set by App
 
 
 def load_settings():
@@ -52,6 +52,9 @@ def save_settings(d):
 
 
 class App:
+    """One app's window; `mode` is "mods" or "setup". Jobs run on a worker
+    thread that must not touch Tk: it posts (kind, args) to self.q, and pump()
+    handles them on the window's thread."""
     def __init__(self, root, mode):
         global TITLE
         TITLE = TITLES[mode]
@@ -90,6 +93,7 @@ class App:
         root.after(100, self.pump)
 
     def _mods_frame(self, root, pad):
+        """The Mod Packer's part of the window: pick, name, installed list."""
         m = ttk.LabelFrame(root, text="Pack a mod", padding=8)
         m.pack(fill="x", **pad)
         m.columnconfigure(1, weight=1)
@@ -119,6 +123,7 @@ class App:
         ttk.Button(side, text="Remove", command=self.remove_mod).pack(fill="x", pady=(4, 0))
 
     def _setup_frame(self, root, pad):
+        """The Data Setup's part of the window: check and set up buttons."""
         s = ttk.LabelFrame(root, text="Set up game data", padding=8)
         s.pack(fill="x", **pad)
         ttk.Label(s, wraplength=600, justify="left", text=(
@@ -154,6 +159,7 @@ class App:
 
     # ------------------------------------------------------------ widgets
     def _folder_row(self, parent, r, label, var, hint, on_pick=None):
+        """A label, path entry and Browse button on grid row r, hint below."""
         ttk.Label(parent, text=label).grid(row=r, column=0, sticky="w")
         ttk.Entry(parent, textvariable=var).grid(row=r, column=1, sticky="ew")
 
@@ -171,6 +177,7 @@ class App:
             self.mod_name.set(os.path.basename(self.mod.get().rstrip("\\/")))
 
     def _check_pc(self):
+        """True if the PC folder looks like an NFSU2 install; else says why."""
         p = self.pc.get()
         if not p:
             self.pc_state.config(text="Pick the PC install.")
@@ -210,6 +217,7 @@ class App:
         self.log.configure(state="disabled")
 
     def pump(self):
+        """Handles what the worker thread has posted, then books itself again."""
         try:
             while True:
                 kind, a = self.q.get_nowait()
@@ -240,6 +248,8 @@ class App:
         self.stop_btn.configure(state="normal" if on else "disabled")
 
     def _start(self, fn, label):
+        """Save the settings and run fn(log, prog) on the worker thread; the
+        string it returns becomes the status line."""
         if self.worker and self.worker.is_alive():
             return
         if not self._check_pc():
@@ -248,7 +258,7 @@ class App:
         self.cfg.update(pc=self.pc.get(), gamedir=self.gd.get())
         if hasattr(self, "mod"):
             self.cfg.update(mod=self.mod.get(), mod_name=self.mod_name.get())
-        self.cfg.pop("video", None)     # the movies are always made now
+        self.cfg.pop("video", None)     # drop an old setting no longer used
         save_settings(self.cfg)
         self.stop_flag = False
         self._busy(True)

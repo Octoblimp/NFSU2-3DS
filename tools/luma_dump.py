@@ -1,6 +1,6 @@
 # Prints a Luma3DS exception dump (crash_dump_*.dmp): the header, the
 # registers, the code words before PC and the stack, plus the addr2line of PC
-# and LR when the .elf is given (#306).
+# and LR when the .elf is given.
 #
 # Usage: python tools/luma_dump.py "3DS Files/crash_dump_00000000.dmp" ["3DS Files/NFSU2-3DS.elf"]
 #
@@ -8,6 +8,7 @@
 # here against `arm-none-eabi-objdump -d` at PC before trusting the lines.
 import os, shutil, struct, subprocess, sys
 
+# Header: magic, version, processor and core, then the size of each part.
 d = open(sys.argv[1], 'rb').read()
 magic = struct.unpack_from('<II', d, 0)
 vmin, vmaj, proc, core = struct.unpack_from('<HHHH', d, 8)

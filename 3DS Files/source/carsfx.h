@@ -1,13 +1,12 @@
-// The cars' sound effects: retail's CARSFX controllers (EAXSound's per-car
-// SFX objects, Speed.elf 0x80097DEC..0x800A4CC4), which watch the car every
-// frame and feed the AEMS graphs (aems.h) their member data. TASKS.md #298.
-// The player's engine, shift, backfire, turbo, nitrous, skids, road, wind
-// and weather wind noise, landings and bottom-outs, tunnels and their
-// drive-by wooshes, the roadside and passing-car wooshes (carsfxWoosh*), the
-// opponents' engines, turbos, nitrous, skids and stereos (carsfxAi*, below),
-// and the traffic's engines, wooshes, horns and stereos (carsfxTraffic*,
-// below), so far:
+// Every sound a car makes, apart from collisions. Each effect watches the car
+// once a frame and feeds the AEMS graphs (aems.h) the member data they play from.
 //
+// Covers the player's car (engine, shift, backfire, turbo, nitrous, skids, road
+// and wind noise, landings, tunnels), the wooshes of things passing by
+// (carsfxWoosh*), the opponents (carsfxAi*) and the traffic (carsfxTraffic*).
+//
+// These are ports of retail's CARSFX classes (EAXSound's per-car SFX objects,
+// Speed.elf 0x80097DEC..0x800A4CC4). Where each one comes from:
 //   CARSFX_PlayerEngine  ctor 0x8009FDA0, RegisterData 0x800A00AC,
 //                        InitializeEngine 0x800A0208,
 //                        SetGinsuParamsSingleMix 0x800A03D0,
@@ -54,10 +53,9 @@
 //   Car::IsBlowOff       0x802242A4
 //   SFX_Base::AdjustPitch 0x80097EC8
 //
-// The engine's revs, torque and levels come from its SFXCTL controllers
-// (enginectl.h). Every SFX's volume and azimuth come off the mix map
-// (mixmap.h), which carsfxSetup loads. Each frame the caller runs
-// carsfxPreMix (the controllers), mixmapUpdate, then carsfxUpdate (the SFX).
+// Three steps per frame, in this order: carsfxPreMix runs the controllers (revs,
+// torque and levels, enginectl.h), mixmapUpdate turns their outputs into volumes
+// and azimuths (mixmap.h, loaded by carsfxSetup), carsfxUpdate plays the SFX.
 #pragma once
 
 #include "enginectl.h"
@@ -65,7 +63,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 
-// What CarPreSetup and the SFX setups read off the car, once.
+// What the sounds need to know about the player's car and race, read once at setup.
 typedef struct {
 	int   nosUpgrade;   // GetUpgradeLevel(NITROUS)
 	int   carType;      // DriverInfo +8: the car type, GetCarTypeMapping's key
@@ -79,11 +77,11 @@ typedef struct {
 	uint32_t* rng;      // bRandom's state
 } CarSfxSetup;
 
+// The player's car this frame. The offsets are retail's fields.
 typedef struct {
 	int   nosLevel;   // CarState::IsNitrousOn: the level while the bottle burns, 0 shut
-	// CARSFX_Hydraulics' (#313): Car_GetHydraulicState per corner (0 down, 1
-	// up, 2 rising, 3 lowering) and CarState +0x3CC, the corners a bounce
-	// kicked this frame.
+	// Hydraulics, per corner: Car_GetHydraulicState (0 down, 1 up, 2 rising,
+	// 3 lowering), and whether a bounce kicked it this frame (CarState +0x3CC).
 	int   hydState[4];
 	bool  hydFired[4];
 	float throttle;   // CarDriver +0x1F0 (SetThrottle): the pedal the car is given
@@ -127,55 +125,55 @@ typedef struct {
 	const struct EmEvent* const* events;
 	int   nEvents;
 
-	// What CARSFX_Rain reads (TASKS.md #315): view 1's Rain +0x1F0 (rain.h's
-	// rain_intensity), IsWorldDataStreaming(0), and QueueWeatherStream's gate:
-	// the race coordinator not in CameraFlyby, PreRace or PostRace (states 2,
-	// 3, 7) -- the port's countdown and a finished race.
+	// What CARSFX_Rain reads: the rain's intensity (rain_intensity), whether
+	// the world is still streaming in, and whether the weather stream may play at
+	// all (not during the countdown or after the finish: retail's coordinator
+	// states 2, 3 and 7).
 	float rain;
 	bool  worldStreaming;
 	bool  weatherStreamOk;
 } CarSfxIn;
 
-// SetupSFX + SetupLoadData for the player's car. Nitrous: levels 2 and 3 load
-// Nitrous_01_MB, anything else Nitrous_00_MB. The engine: the car type's
-// AEMS CAR bank and Ginsu recordings, by its engine and gearbox levels. The
-// shift: the gearbox's GEAR bank and the engine's SWTN_CAR bank. The turbo:
-// the turbo level's TURBO bank, silent without a boost curve. The skids: a
-// car's or a truck's SKIDS bank (the drift ones only in a drift race). Road
-// and wind noise: IG_GLOBAL's ROADNOISE_00_MB and WIND_00_MB. The
-// opponents' stereos: IG_GLOBAL's ENV_COMMON_MB (SFX_Common's).
-// `audioDir` is the game's audio/ directory, with its trailing slash. A
-// missing bank leaves that sound silent, nothing else.
+// Loads the player's banks and sets every effect up. `audioDir` is the game's
+// audio/ directory, with its trailing slash. A missing bank only silences its
+// own sound. The banks:
+//   engine    the car type's AEMS CAR bank and Ginsu recordings, by engine and
+//             gearbox level
+//   shift     the gearbox's GEAR bank and the engine's SWTN_CAR bank
+//   turbo     the turbo level's TURBO bank; silent without a boost curve
+//   nitrous   Nitrous_01_MB for levels 2 and 3, else Nitrous_00_MB
+//   skids     a car's or a truck's SKIDS bank (the drift ones only in a drift race)
+//   road/wind ROADNOISE_00_MB and WIND_00_MB, from IG_GLOBAL
+//   stereos   ENV_COMMON_MB, from IG_GLOBAL (the opponents')
 void carsfxSetup(const char* audioDir, const CarSfxSetup* s);
-// The PlayerCar state's controllers, before mixmapUpdate.
+// Runs the player's controllers. Call before mixmapUpdate.
 void carsfxPreMix(const CarSfxIn* in, float dt);
-// UpdateParams then ProcessUpdate, once a frame while the world is up --
-// under the pause screen and the Cingular windows too, so a sound already
-// going winds down rather than hangs.
+// Updates and plays the player's effects. Call every frame the world is up, also
+// under the pause screen and the Cingular windows, so that a sound already going
+// winds down rather than hangs.
 void carsfxUpdate(const CarSfxIn* in, float dt);
 // Lets go of every instance and unloads the banks (leaving the world), the
 // opponents' too.
 void carsfxShutdown(void);
-// The DriveBy state (6): CSTATEMGR_DriveBy's four one-shots, an SFXObj_Woosh
-// each, set off by the sound spheres carsfxPreMix is handed and by an
-// opponent passing close (carsfxAiPreMix). Their UpdateParams after the
-// Collision states' (colsfxPreMix), before mixmapUpdate; their ProcessUpdate
-// after colsfxUpdate.
+// The wooshes of objects and opponents passing close: four one-shots, set off by
+// the triggers given to carsfxPreMix and by carsfxAiPreMix (retail
+// CSTATEMGR_DriveBy's SFXObj_Woosh). Call PreMix after colsfxPreMix and before
+// mixmapUpdate, Update after colsfxUpdate.
 void carsfxWooshPreMix(void);
 void carsfxWooshUpdate(void);
 
-// The opponents: CSTATEMGR_AICar (EnterWorld 0x800AA0BC,
-// ResolveEngineBankLoading 0x800AA3B4) and each car's AICar state. Its SFX 0
-// is a CARSFX_AIEngine (ctor 0x8009F76C, InitializeEngine 0x8009FBE0,
-// SetEngineParams 0x8009F92C, SetupLoadData 0x800AF27C), which plays the
-// AEMS CAR graph alone (no Ginsu); the race's opponents share at most three
-// engine banks, picked by each car type's engine group. Its SFX 2, 3 and 5
-// are the player's CARSFX_Turbo, CARSFX_Nitrous and CARSFX_Skids (CreateSFX
-// 0x800A913C), on its own mix-map copies and the player's banks -- the
-// skids with one voice, the nitrous without a purge the map lets through.
+// ---- The opponents (CSTATEMGR_AICar: EnterWorld 0x800AA0BC,
+// ResolveEngineBankLoading 0x800AA3B4).
 //
-// What EAXAITunerCar::CarPreSetup (0x8007ECD4) and the SFX setups read off an
-// opponent, once.
+// An opponent's engine plays the AEMS CAR graph alone, with no Ginsu
+// (CARSFX_AIEngine: ctor 0x8009F76C, InitializeEngine 0x8009FBE0, SetEngineParams
+// 0x8009F92C, SetupLoadData 0x800AF27C). The whole field shares at most three
+// engine banks, picked by each car type's engine group. Turbo, nitrous and skids
+// are the player's own classes on the player's banks, each with its own mix-map
+// copy; the skids have one voice, and the map mutes the nitrous purge.
+//
+// What an opponent's sounds read off its car, once at setup (EAXAITunerCar::
+// CarPreSetup 0x8007ECD4).
 typedef struct {
 	int   carType;      // DriverInfo +8
 	int   engLevel;     // CSTATE +0x90, 0..3
@@ -200,17 +198,18 @@ typedef struct {
 // `shortTrack` are the race's kind. n 0 tears them down.
 void carsfxAiSetup(const char* audioDir, const CarSfxAiCar* cars, int n, bool drift,
 	bool shortTrack, uint32_t* rng);
-// Their controllers and 3DCarPos positions, before mixmapUpdate (beside
-// carsfxPreMix), then their SFX after it (after carsfxUpdate, whose pause
-// flag the turbo reads).
+// PreMix runs the opponents' controllers and 3D positions: call it beside
+// carsfxPreMix, before mixmapUpdate. Update plays their effects: call it after
+// carsfxUpdate, whose pause flag the turbo reads.
 void carsfxAiPreMix(const CarSfxAiIn* in, int n, float dt);
 void carsfxAiUpdate(const CarSfxAiIn* in, int n, float dt);
 void carsfxAiShutdown(void);
 
-// The traffic: CSTATEMGR_TrafficCar (EnterWorld 0x800A9D20, UpdateParams
-// 0x800A9E48, ConnectCar 0x800A9FAC, DisconnectCar 0x800A9F80) and its six
-// Traffic states, which carsfxSetup makes. A state goes to a traffic car
-// within 70 m of the player and leaves it when it drives out of that. Each
+// ---- The traffic (CSTATEMGR_TrafficCar: EnterWorld 0x800A9D20, UpdateParams
+// 0x800A9E48, ConnectCar 0x800A9FAC, DisconnectCar 0x800A9F80).
+//
+// Six sound slots, made by carsfxSetup. A slot goes to a traffic car that comes
+// within 70 m of the player and is freed when the car leaves that range. Each
 // plays the car's
 //
 //   CARSFX_TrafficEngine  NewAttachment 0x800A43E0, InitEngine 0x800A4290,
@@ -236,7 +235,7 @@ typedef struct {
 	int   carType;   // +0x10's: types 0x1F and 0x22 never get a stereo
 } CarSfxTrafficCar;
 
-// The player's car as they read it (GetClosestPlayerCar).
+// The player's car as the traffic's sounds read it (GetClosestPlayerCar).
 typedef struct {
 	float pos[3];    // +0x58
 	float vel[3];    // +0x68
@@ -245,26 +244,23 @@ typedef struct {
 	bool  paused;    // the pause menu is up
 } CarSfxTrafficPlayer;
 
-// The manager and each state's UpdateParams, before mixmapUpdate (after
-// carsfxAiPreMix); `n` cars, car k the traffic's car k (0 when there is no
-// traffic: every state lets go). Then their ProcessUpdate after it (after
-// carsfxAiUpdate). carsfxShutdown ends them.
+// PreMix hands the slots out and updates their parameters: call it after
+// carsfxAiPreMix, before mixmapUpdate. `cars` is indexed by traffic car; n is 0
+// when there is no traffic, and every slot lets go. Update plays them: call it
+// after carsfxAiUpdate. carsfxShutdown ends them.
 void carsfxTrafficPreMix(const CarSfxTrafficCar* cars, int n, const CarSfxTrafficPlayer* pl, float dt);
 void carsfxTrafficUpdate(float dt);
 
 // ---------------------------------------------------------------- frontend purge
-// EAXFrontEnd::PlayPurge / StopPurge / Update (SpeedPS 0x8007DE44,
-// 0x8007DF6C, 0x8007E194): the specialties shop's Nitrous Purge preview,
-// Y held on the purge list (IcePartsBrowser 0xC519BFC0 / 0xD871B0A4).
-// PlayPurge releases any purge still held and makes a new FX_PURGE, its four
-// fields 0; StopPurge sets the stop flag (+0xC, field 2); Update gives it
-// volume (field 0, the FE object's GetQ15Output(5)), azimuth 0 and pitch
-// 0x1000 each frame and lets go once its graphs are done (refcount < 2).
-// The class is the NOS banks' (CARSFX_Nitrous::SetupLoadData's g_NOS pick:
-// levels 2 and 3 Nitrous_01_MB, else Nitrous_00_MB), which the frontend
-// holds for the car in the garage; carsfxFePurgeOpen loads it.
+// The specialties shop's Nitrous Purge preview, heard while Y is held on the purge
+// list (retail EAXFrontEnd::PlayPurge / StopPurge / Update, SpeedPS 0x8007DE44,
+// 0x8007DF6C, 0x8007E194).
+//
+// Open loads the nitrous bank for the car's upgrade level, false if it is missing.
+// Play starts a new purge, dropping any still held; Stop lets it fade out; Update
+// runs each frame and frees it once its graphs are done.
 // PORT: the port plays the frontend's clicks (output 1) at full scale, so the
-// purge plays at output 5 over output 1 (2.75 dB under a click, #517).
+// purge plays at output 5 over output 1 to keep retail's balance between them.
 bool carsfxFePurgeOpen(const char* audioDir, int nosUpgrade);
 void carsfxFePurgePlay(void);
 void carsfxFePurgeStop(void);

@@ -1,3 +1,5 @@
+// Style points: the moments, the detectors that trigger them, and the nitrous they earn.
+// See style.h.
 #include "style.h"
 #include "bunidx.h"
 #include "dbglog.h"
@@ -10,14 +12,15 @@
 #define M_PI 3.14159265358979323846
 #endif
 
-// StyleMomentsInfo (LoaderStyleMomentsInfo 0x8018D960): 39 records of 0x30
-// bytes from the chunk's 16-byte aligned payload. Little-endian on the PC.
+// StyleMomentsInfo, in GLOBALB.BUN: 0x30-byte records from the chunk's 16-byte aligned
+// payload (retail LoaderStyleMomentsInfo, 0x8018D960).
 #define STYLE_CHUNK_TYPE 0x00034A07u
 #define STYLE_RECORD     0x30
 
-#define TICKS_PER_SEC 4000.0f
+#define TICKS_PER_SEC 4000.0f   // the WorldTimer's
 #define SEC_PER_TICK  0.00025f
 
+// One moment's tuning record.
 typedef struct {
 	u32   nameHash;     // +0x00, the moment's name in English.bin
 	u8    type;         // +0x04
@@ -32,110 +35,108 @@ typedef struct {
 	float multStep;     // +0x1C
 	float rate;         // +0x28, points a second (or per award)
 	s8    maxCount;     // +0x2C, -1 unlimited
-	char  name[24];
+	char  name[24];     // from the language file, "#index" without one
 } StyleInfo;
 
-// eStyleMomentState.
+// The STYLE_STATE_* values, shorter.
 enum { ST_ACTIVE, ST_ACTIVATING, ST_INACTIVE, ST_DONE, ST_ABORTED };
 
-// StyleMoment (0x58 bytes), its fields at retail's offsets.
+// One moment as it runs (retail StyleMoment, 0x58 bytes, with its field offsets).
 typedef struct {
 	const StyleInfo* info;  // +0x08
 	bool  made;             // the accumulator's slot is filled (and +0x10)
 	int   state;            // +0x14
-	int   counts;           // +0x18, banked points count to the total
+	int   counts;           // +0x18, its banked points count to the total
 	float mult;             // +0x1C
-	int   count;            // +0x20
-	float points;           // +0x24
-	float intensity;        // +0x28
-	float banked;           // +0x2C
-	int   flag;             // +0x30
-	s32   lastTrig;         // +0x34
-	s32   startTime;        // +0x38
-	float raw;              // +0x3C
-	float maxDur, maxPts;   // +0x40 / +0x44
-	float startVal, curVal; // +0x48 / +0x4C
+	int   count;            // +0x20, checked against info->maxCount
+	float points;           // +0x24, what the one running has built up
+	float intensity;        // +0x28, scales the points, 1 for normal
+	float banked;           // +0x2C, every finished one's points
+	int   flag;             // +0x30, hold a finished one back from the HUD's list for a frame
+	s32   lastTrig;         // +0x34, ticks
+	s32   startTime;        // +0x38, ticks
+	float raw;              // +0x3C, points without the multiplier, for the threshold
+	float maxDur, maxPts;   // +0x40 / +0x44, the longest (s) and the biggest so far
+	float startVal, curVal; // +0x48 / +0x4C, the trigger's value at the start and now
 	float maxDelta;         // +0x50
 	float maxIntensity;     // +0x54
 } StyleMoment;
 
-// The collisions the style listens to, Collision's fields: +0x08 when it
-// began, +0x0C its last impulse, +0x48 every impulse's size summed. Done
-// 0.3 s past its last impulse (Collision::Update), as colsfx.c keeps them.
+// A collision in progress. Impulses between the same two bodies are summed into one until
+// COLL_LIFE has gone by without another, as retail's Collision keeps them.
 #define COLL_MAX 8
 #define COLL_LIFE 0.3f
 typedef struct {
 	bool used;
 	const CarSim* a;
-	const CarSim* b;
+	const CarSim* b;          // the other car, NULL for a wall, the ground or a prop
 	const CarSimProp* prop;   // a knocked prop's (smokeable.c)
-	u32 serial;
+	u32 serial;               // that prop's, as its slot may be reused
 	bool ground;
-	s32 start, last;
-	float mag;
+	s32 start, last;          // ticks, of the first and last impulse
+	float mag;                // every impulse's size, summed
 } StyleColl;
 
-#define SHORTCUT_MAX 64
+#define SHORTCUT_MAX 64       // shortcut zones remembered as taken
 
 static StyleInfo s_info[STYLE_TYPE_COUNT];
 static bool s_loaded;
 
-static bool s_on;
+static bool s_on;           // between style_begin and style_end
 static const CarSim* s_player;
-static s32 s_now;
+static s32 s_now;           // this frame's WorldTimer, ticks
 static s32 s_begin;         // style_begin's WorldTimer, free roam's race clock
 static float s_raceSec;     // this frame's Race +0x14, seconds
-static float s_lastPts;     // RacingCar [0x65], the points the bottle has had
-static float s_dist;        // Car +0x420, metres driven while racing
-static float s_burn;        // RacingCarStats [10]: -1, armed 0, or the distance
-static bool s_hadLap;       // LapCounter +0x68
+static float s_lastPts;     // the banked points already turned into nitrous
+static float s_dist;        // metres driven while racing (Car +0x420)
+static float s_burn;        // the burnout: -1 none yet, 0 armed, else the distance at its award
+static bool s_hadLap;       // a lap has ended, so there is a best to beat
 static StyleColl s_coll[COLL_MAX];
-// The last frame's traffic cars (StyleFrame.traffic): Car::GetDriverInfo's
-// type 3 for RegisterCollisionImpulse, which runs inside the car's step.
+// The last frame's traffic cars. Collisions are reported while the car steps, before this
+// frame's list is in.
 #define STYLE_TRAFFIC_MAX 24
 static const CarSim* s_traffic[STYLE_TRAFFIC_MAX];
 static int s_trafficN;
-static bool s_finished;     // the last frame's RacingCar::IsFinishedRacing
-static StyleUp s_up[STYLE_TYPE_COUNT];   // Update's list for FEUpdateStylePoints
+static bool s_finished;     // the last frame's StyleFrame.finished
+static StyleUp s_up[STYLE_TYPE_COUNT];   // the frame's moments, for style_take_up()
 static int s_upN;
-static const TrackPathZone* s_shortcut[SHORTCUT_MAX];
+static const TrackPathZone* s_shortcut[SHORTCUT_MAX]; // the ones already awarded
 static int s_shortcutN;
 
-// MiscStyleManager (0x4C bytes), its fields at retail's word index.
+// The detectors' state for one car (retail MiscStyleManager, with its word indices).
 typedef struct {
-	int   cleanSection;   // [2]
-	int   cleanLap;       // [3]
+	int   cleanSection;   // [2], no hard knock since the last section line
+	int   cleanLap;       // [3], nor since the last lap
 	int   clean4;         // [4]
-	bool  progEdge;       // [5]
-	bool  lapEdge;        // [6]
-	int   lastPos;        // [7]
-	s8    spin;           // [8], the 360's half-turns
-	float spinMark;       // [9], degrees
-	s8    jturn;          // [10]
-	s8    near;           // +0x29
+	bool  progEdge;       // [5], newProgress has been handled
+	bool  lapEdge;        // [6], and newLap
+	int   lastPos;        // [7], the best place so far, for the places gained
+	s8    spin;           // [8], the 360's marks so far
+	float spinMark;       // [9], heading at the last mark, degrees
+	s8    jturn;          // [10], 0 none, 1 has reversed fast, 2 done
+	s8    near;           // +0x29, the near miss: 0 none, 1 alongside, 2 clear
 	int   nearKind;       // [0xb]: 0 NEARMISS, 1 LEAPFROG
-	int   nearWith;       // [0xc..0xe], the witness: the other car's index
-	s32   lastColl;       // [0xf]
+	int   nearWith;       // [0xc..0xe], the other car, as witness() counts, or -1
+	s32   lastColl;       // [0xf], ticks
 	float lastImpulse;    // [0x10]
 	int   lastCollType;   // [0x11]
 	bool  trafficHit;     // [0x12]
 } MiscStyle;
 
-// One RacingCar's StylePointsAccumulator ([0x75]) and MiscStyleManager
-// ([0x77]). Slot 0 is the player's; in a drift every AI racer has one too
-// (g_tweakAIDriftOpponents, 1 on the disc), made by style_ai_add.
+// One car's score: its moments and detectors. Slot 0 is the player's, and in a drift every
+// AI racer has one too.
 #define STYLE_CARS 8
 typedef struct {
 	const CarSim* car;
 	StyleMoment mom[STYLE_TYPE_COUNT];
-	float total;          // StylePointsAccumulator [0x27]
+	float total;          // points banked, as of the last accumulatorUpdate()
 	MiscStyle msm;
 } StyleCar;
 static StyleCar s_cars[STYLE_CARS];
 static int s_carN;
-static u8 s_kind;           // style_begin's race kind, the AI's moments too
-// The car the moments and the collision fields below are read and driven on:
-// the player's but while style_select has picked another.
+static u8 s_kind;           // style_begin's race kind, for the AI slots too
+// The slot everything below works on: the player's, unless style_select() or a caller here
+// has picked another for a while.
 static StyleCar* S = &s_cars[0];
 
 static void styleLog(const char* fmt, ...)
@@ -159,6 +160,7 @@ static float rdf32le(const u8* p) {
 	return out;
 }
 
+// A tick time that has been set.
 static bool tickSet(s32 t) { return t != 0 && t != 0x7FFFFFFF; }
 static float secSince(s32 t) { return (float)(s_now - t) * SEC_PER_TICK; }
 
@@ -213,14 +215,14 @@ bool style_load(const char* bunPath, const LangTable* lang)
 
 // ---------------------------------------------------------------- StyleMoment
 
-// IncMultiplier (0x8018E40C).
+// One step up for the multiplier, to its maximum (0x8018E40C).
 static void incMultiplier(StyleMoment* m) {
 	if (m->mult < m->info->maxMult)
 		m->mult += m->info->multStep;
 }
 
-// SetState (0x8018E000): leaving DONE counts it and steps the multiplier;
-// entering DONE keeps its records.
+// Changes state (0x8018E000). Leaving DONE counts the moment and steps the multiplier up;
+// entering it updates the records.
 static void setState(StyleMoment* m, int n) {
 	if (m->state == n)
 		return;
@@ -238,9 +240,8 @@ static void setState(StyleMoment* m, int n) {
 	m->state = n;
 }
 
-// CalculateNewPoints (0x8018E0D8): `dt` more of the rate, held to the cap
-// (a ceiling when it is above 0, a floor below), and the raw count the
-// threshold is read against.
+// The points after `dt` more of the rate, held to the cap (a ceiling above 0, a floor
+// below). Also adds to the raw count that the threshold is read against (0x8018E0D8).
 static float calcNewPoints(StyleMoment* m, float dt) {
 	const StyleInfo* in = m->info;
 	const float step = in->rate * dt;
@@ -258,7 +259,7 @@ static float calcNewPoints(StyleMoment* m, float dt) {
 	return r;
 }
 
-// Reset (0x8018E33C).
+// Back to a fresh moment (0x8018E33C).
 static void momentReset(StyleMoment* m) {
 	m->maxIntensity = 0.0f;
 	m->intensity = 1.0f;
@@ -276,7 +277,7 @@ static void momentReset(StyleMoment* m) {
 	setState(m, ST_INACTIVE);
 }
 
-// ForceDone (0x8018E2CC): the points, whole, are banked.
+// Finishes a moment and banks its points, whole (ForceDone, 0x8018E2CC).
 static void forceDone(StyleMoment* m, int flag) {
 	m->flag = flag;
 	m->banked += (float)(int)m->points;
@@ -289,8 +290,8 @@ static void forceDone(StyleMoment* m, int flag) {
 			m->info->name, (int)m->points, m->mult, (int)m->banked);
 }
 
-// Cancel (0x8018E26C): one still building up is dropped; one running is
-// ABORTED, its points lost.
+// Drops a moment that is still building up, or aborts a running one, which loses its
+// points (0x8018E26C).
 static void momentCancel(StyleMoment* m, int flag) {
 	if (m->state == ST_ACTIVATING) {
 		m->flag = 0;
@@ -308,7 +309,8 @@ static void momentCancel(StyleMoment* m, int flag) {
 	}
 }
 
-// Deactivate (0x8018E3B4): back to INACTIVE, or a frame later with the flag.
+// Puts a finished moment back to INACTIVE, or only clears its flag, which leaves it for one
+// more frame (0x8018E3B4).
 static void deactivate(StyleMoment* m) {
 	if (m->flag == 0) {
 		m->startTime = 0;
@@ -320,7 +322,8 @@ static void deactivate(StyleMoment* m) {
 	}
 }
 
-// Update (0x8018DE74).
+// Steps a moment: ends it when its triggers have stopped, adds points while they last, and
+// makes it ACTIVE once it has held long enough and passed its threshold (0x8018DE74).
 static void momentUpdate(StyleMoment* m, float dt) {
 	const StyleInfo* in = m->info;
 	const float el = secSince(m->lastTrig);
@@ -342,8 +345,9 @@ static void momentUpdate(StyleMoment* m, float dt) {
 	}
 }
 
-// Trigger (0x8018E158): a one-off moment is awarded on the spot if it clears
-// its threshold; a continuous one starts building up.
+// Triggers a moment. A one-off is awarded on the spot if it clears its threshold; a
+// continuous one starts building up, and is kept going by being triggered every frame
+// (0x8018E158).
 static void momentTrigger(StyleMoment* m, float intensity, float value) {
 	const StyleInfo* in = m->info;
 	if (!((in->maxCount < 0 || m->count < in->maxCount) && (unsigned)(m->state - ST_DONE) > 1u))
@@ -369,38 +373,37 @@ static void momentTrigger(StyleMoment* m, float intensity, float value) {
 
 // ---------------------------------------------------------------- the accumulator
 
+// The selected slot's moment, NULL when this race kind doesn't run it.
 static StyleMoment* moment(int type) {
 	StyleMoment* m = &S->mom[type];
 	return (s_on && m->made) ? m : NULL;
 }
 
-// TriggerMoment (0x8018E848).
+// Triggers a moment by type, if the race has it.
 static void trigger(int type, float intensity, float value) {
 	StyleMoment* m = moment(type);
 	if (m)
 		momentTrigger(m, intensity, value);
 }
 
-// AbortMoment (0x8018E884).
+// Aborts a moment by type, if it is running or building up.
 static void abortMoment(int type) {
 	StyleMoment* m = moment(type);
 	if (m && (m->state == ST_ACTIVE || m->state == ST_ACTIVATING))
 		momentCancel(m, 1);
 }
 
-// ClearMultiplier (0x8018E8D8).
+// Puts a moment's multiplier back to 1.
 static void clearMultiplier(int type) {
 	StyleMoment* m = moment(type);
 	if (m)
 		m->mult = 1.0f;
 }
 
-// Update (0x8018E634): the total of what is banked and the moments that are
-// up (ACTIVE, DONE or ABORTED, no flag) listed for FEUpdateStylePoints, then
-// every moment that finished last frame put back and every moment stepped.
-// PORT: the list is kept for the HUD to take (style_take_up) rather than
-// handed to it here; the HUD draws later in the frame. Only the player's
-// accumulator has one (retail's FEUpdateStylePoints is the player's HUD).
+// Steps the selected slot (retail StylePointsAccumulator::Update, 0x8018E634): totals the
+// banked points and lists the moments that are up, then clears the ones that have
+// finished and steps them all. PORT: retail hands the list to the HUD here; the port keeps it
+// for style_take_up(), as the HUD draws later in the frame. Only the player has one.
 static void accumulatorUpdate(float dt) {
 	const bool hud = S == &s_cars[0];
 	S->total = 0.0f;
@@ -436,12 +439,7 @@ static void accumulatorUpdate(float dt) {
 
 // ---------------------------------------------------------------- collisions
 
-// RegisterCollisionImpulse (0x80191398), which Collision::AddImpulse calls
-// for a car of the collision that has a MiscStyleManager: a real knock in its
-// first 0.1 s dirties the clean run and starts the time since the last hit.
-// A two-car knock with traffic in it (driver type 3) is TRAFFIC_HIT, at
-// min(impulse / 40, 1) unless the race is over, and clears NEARMISS's
-// multiplier as any two-car knock does. On S, the car whose manager it is.
+// Whether this is one of the last frame's traffic cars.
 static bool isTraffic(const CarSim* car) {
 	for (int i = 0; car && i < s_trafficN; i++)
 		if (s_traffic[i] == car)
@@ -449,12 +447,17 @@ static bool isTraffic(const CarSim* car) {
 	return false;
 }
 
+// One more impulse in a collision that the selected slot's car is in (retail
+// RegisterCollisionImpulse, 0x80191398). Only a real knock counts, in the collision's first
+// 0.1 s: it resets the time since the last hit, and a hard one spoils the clean run.
+// Knocking a traffic car is TRAFFIC_HIT, and any two-car knock clears the near-miss
+// multiplier.
 static void registerCollisionImpulse(const StyleColl* c) {
 	if (c->mag < 3.0f || !(secSince(c->start) <= 0.1f))
 		return;
 	const CarSim* me = S->car;
 	const bool twoCar = c->b != NULL;
-	// IsWallInvolved (0x801AC890): the track's wallish polygons, so not a prop.
+	// Hit a wall, so not the ground or a prop (IsWallInvolved, 0x801AC890).
 	const bool wall = !twoCar && !c->ground && !c->prop;
 	if (!(wall || twoCar || me->wheelsDown < 1 || me->rot[2][2] <= 0.9f))
 		return;
@@ -480,6 +483,7 @@ static void registerCollisionImpulse(const StyleColl* c) {
 	S->msm.lastImpulse = c->mag;
 }
 
+// The slot that scores for `car`, NULL for none.
 static StyleCar* carSlot(const CarSim* car) {
 	for (int i = 0; car && i < s_carN; i++)
 		if (s_cars[i].car == car)
@@ -487,10 +491,9 @@ static StyleCar* carSlot(const CarSim* car) {
 	return NULL;
 }
 
-// carsim's impulse hook: the collisions of the cars with a MiscStyleManager,
-// summed as Collision keeps them, each registered with every such car in it
-// (Collision::AddImpulse). Times are the player's WorldTimer, which has
-// moved on this frame.
+// carsim's impulse hook. Sums the impulses into collisions and registers each with every
+// scoring car in it (retail Collision::AddImpulse). It takes the time off the player's
+// clock, which has already moved on this frame.
 static void onImpulse(const CarSim* car, const CarSim* other, CarSimProp* prop, bool ground,
 		const float pos[3], const float imp[3], float slip)
 {
@@ -501,6 +504,7 @@ static void onImpulse(const CarSim* car, const CarSim* other, CarSimProp* prop, 
 	if (!s_on || !car || (!ca && !cb))
 		return;
 	s_now = (s32)(s_player->clock * TICKS_PER_SEC);
+	// Find the collision this belongs to, or a free slot.
 	StyleColl* c = NULL;
 	StyleColl* spare = NULL;
 	for (int i = 0; i < COLL_MAX; i++) {
@@ -546,15 +550,14 @@ static void onImpulse(const CarSim* car, const CarSim* other, CarSimProp* prop, 
 
 // ---------------------------------------------------------------- MiscStyleManager
 
-// GetTimeSinceLastCollision (0x80190378).
+// Seconds since the selected car's last real knock, 99999.9 with none (0x80190378).
 static float timeSinceCollision(void) {
 	return tickSet(S->msm.lastColl) ? secSince(S->msm.lastColl) : 99999.9f;
 }
 
-// DetectCleanRun (0x80190408): each new section and lap without a hard knock
-// is a clean one, and a lap ended in the lead is LEADLAP -- in a drift, a lap
-// ended anywhere on DriftManager's leaderboard (GetLeaderBoardPos != 0), which
-// is every lap once the board is built: retail's test, kept as it is.
+// Clean sections and laps, and laps ended in the lead (0x80190408). A section or lap counts
+// when there was no hard knock in it. In a drift retail tests for being anywhere on the
+// points leaderboard rather than first, which is kept.
 static void detectCleanRun(const StyleFrame* f) {
 	if (!f->newProgress || S->msm.progEdge) {
 		S->msm.progEdge = f->newProgress;
@@ -584,9 +587,8 @@ static void detectCleanRun(const StyleFrame* f) {
 	}
 }
 
-// TopologyCoordinate::GetElevation under the car. PORT: nothing under it at
-// all is read as no height rather than retail's -10000, so a section still
-// paging in cannot hand out air time.
+// The ground height under the car. PORT: false when there is none, where retail reads
+// -10000, so that a section still paging in doesn't hand out air time.
 static bool groundUnder(const CarSim* s, const CarSimWorld* w, float* z) {
 	if (!w || !w->groundProbe)
 		return false;
@@ -596,9 +598,8 @@ static bool groundUnder(const CarSim* s, const CarSimWorld* w, float* z) {
 	return w->groundProbe(w->ctx, xy, 1, s->rbPos[2], z, &hit, n, NULL) > 0 && hit;
 }
 
-// DetectAirTime (0x801905C8): racing with no wheel and nothing else touching
-// and the car's origin 0.75 m clear of the road, and not bouncing on its
-// hydraulics (AreHydraulicsBouncing, #313).
+// Hang time: racing with nothing touching the ground, the car well clear of the road and
+// not bouncing on its hydraulics (0x801905C8).
 static void detectAirTime(const CarSim* s, const StyleFrame* f) {
 	const StyleMoment* hang = moment(STYLE_HANGTIME);
 	if (f->stage != 4 || f->finished || !hang || carsim_hyd_bouncing(s))
@@ -612,10 +613,9 @@ static void detectAirTime(const CarSim* s, const StyleFrame* f) {
 		trigger(STYLE_HANGTIME, 1.0f, 0.0f);
 }
 
-// MiscStyleManager::DetectHydraulics (0x80191188, TASKS.md #313): two or more
-// corners kicked by a bounce this frame are a Hydraulic Bounce; a corner
-// rising or lowering while nothing bounces is a Hydraulic Extend worth a
-// quarter a corner.
+// The hydraulics (0x80191188): two or more corners kicked by a bounce this frame are a
+// Hydraulic Bounce, and a corner moving while nothing bounces is a Hydraulic Extend, worth
+// a quarter each.
 static void detectHydraulics(const CarSim* s) {
 	int nb = 0, ne = 0;
 	for (int i = 0; i < CARPHYS_WHEELS; i++) {
@@ -628,8 +628,8 @@ static void detectHydraulics(const CarSim* s) {
 		trigger(STYLE_HYDRAULIC_EXTEND, (float)ne * 0.25f, 0.0f);
 }
 
-// DetectPowerSlide (0x80190BF4): more than 5 degrees off the direction of
-// travel at over 40 mph on four wheels, worth more the faster and wider.
+// Power slide: more than 5 degrees off the direction of travel at over 40 mph with four
+// wheels down, worth more the faster and wider. A hard knock aborts it (0x80190BF4).
 static void detectPowerSlide(const CarSim* s) {
 	const float yaw = fabsf(carsim_yaw(s));
 	float intensity = 1.0f;
@@ -648,15 +648,15 @@ static void detectPowerSlide(const CarSim* s) {
 	}
 }
 
-// Car +0x41C, the heading as bFastATan's u16, in degrees.
+// The car's heading in degrees, 0..360, through a 16-bit angle as retail has it.
 static float headingDeg(const CarSim* s) {
 	const float a = atan2f(s->rot[0][1], s->rot[0][0]);
 	const u16 h = (u16)(s32)(a * (65536.0f / (2.0f * (float)M_PI)));
 	return (float)h * 0.0054931640625f;
 }
 
-// Detect360 (0x80190D04): three marks at least 170 degrees apart while the
-// car spins on four wheels.
+// 360: three headings in turn, each at least 170 degrees from the last, while the car keeps
+// spinning on four wheels (0x80190D04).
 static void detect360(const CarSim* s) {
 	const float wz = fabsf(s->w[2]);
 	const float hdg = headingDeg(s);
@@ -688,15 +688,13 @@ static void detect360(const CarSim* s) {
 	}
 }
 
-// DetectNearMiss (0x80190760): a car passed within 1.5 m at a closing speed
-// over 80 mph (NEARMISS), or cleared from over 1 m above it while airborne
-// (LEAPFROG), awarded once the two are 1.875 m apart again. PORT: retail's
-// CollisionBodyWitness list is the bodies whose boxes overlap, with the GJK
-// distance between them; here a witness is another car within 1.875 m of
-// plan gap (carsim_plan_gap), touching when the gap is 0. The witnesses are
-// the race's cars and then the traffic (#459: a close call with a traffic car
-// is the near miss the user means).
+// Near miss: passing another car within 1.5 m at a closing speed over 80 mph, or clearing
+// it from above while airborne, which is LEAPFROG. It is awarded once the two are apart
+// again without touching (0x80190760). PORT: retail goes through the bodies whose boxes
+// overlap, by the distance between their shapes; here it is any car within WITNESS_RANGE
+// metres by carsim_plan_gap(), where 0 is touching.
 #define WITNESS_RANGE 1.875f
+// Candidate `k`: the racers first, then the traffic. NULL past the end.
 static const CarSim* witness(const StyleFrame* f, int k, bool* blinking) {
 	*blinking = false;
 	if (k < f->otherCount) {
@@ -718,6 +716,7 @@ static void detectNearMiss(const CarSim* s, const StyleFrame* f) {
 		return;
 	}
 	bool step = false;
+	// Look for a car close by, then wait for it to be clear.
 	if (S->msm.near == 0) {
 		S->msm.nearKind = 0;
 		S->msm.nearWith = -1;
@@ -777,8 +776,8 @@ static void detectNearMiss(const CarSim* s, const StyleFrame* f) {
 	}
 }
 
-// DetectMiscellaneous (0x80190E6C): the head start, the places gained,
-// reversing at speed. PORT: no drafting (Car +0x4DC), so DRAFTING never fires.
+// The head start, the places gained and reversing at speed (0x80190E6C). PORT: there is no
+// drafting, so DRAFTING never fires.
 static void detectMiscellaneous(const CarSim* s, const StyleFrame* f) {
 	static const int kGained[4] = {
 		STYLE_GAINED_1ST, STYLE_GAINED_2ND, STYLE_GAINED_3RD, STYLE_GAINED_4TH
@@ -804,9 +803,8 @@ static void detectMiscellaneous(const CarSim* s, const StyleFrame* f) {
 		abortMoment(STYLE_REVERSE);
 }
 
-// DetectShortcut (0x80191108): the first time into each SHORTCUT zone.
-// Retail marks the zone itself (+0x1A); the file is read-only here, so the
-// zones taken are kept aside until the next style_begin.
+// The first time into each shortcut zone (0x80191108). Retail marks the zone itself; here
+// the track data is read-only, so the ones taken are listed until the next style_begin().
 static void detectShortcut(const CarSim* s, const StyleFrame* f) {
 	if (!f->paths)
 		return;
@@ -821,8 +819,8 @@ static void detectShortcut(const CarSim* s, const StyleFrame* f) {
 	trigger(STYLE_SHORTCUT, 1.0f, 0.0f);
 }
 
-// DetectJTurn (0x80191294): reversing at over 30 mph, then forward at over
-// 20 mph without dropping under 20 mph between.
+// J-turn: reversing at over 30 mph, then forward at over 20 mph, without dropping under
+// 20 mph in between (0x80191294).
 static void detectJTurn(const CarSim* s) {
 	if (!(s->wheelsDown == 4 && timeSinceCollision() > 0.1f)) {
 		S->msm.jturn = 0;
@@ -848,9 +846,9 @@ static void detectJTurn(const CarSim* s) {
 
 // ---------------------------------------------------------------- the frame
 
-// RacingCarStats::Update's burnout (0x802267D0): the driven wheels spinning
-// (+0x100, the forward slip while a tyre slides) within the first 5 s of the
-// race arm it, and they gripping again awards it, worth the distance driven.
+// Burnout (retail RacingCarStats::Update, 0x802267D0): the driven wheels spinning in the
+// first 5 s of the race arm it, and their gripping again awards it, worth the distance
+// driven.
 static void burnout(const CarSim* s, const StyleFrame* f) {
 	if (!((s_burn == 0.0f || s_burn == -1.0f) && f->stage == 4 && f->gameMode != 7))
 		return;
@@ -872,10 +870,8 @@ static void burnout(const CarSim* s, const StyleFrame* f) {
 	}
 }
 
-// A car's StylePointsAccumulator (0x8018E4E8: the moments race kind
-// s_kind runs) and MiscStyleManager (0x801900A0), in the next slot. A drift
-// race's own moment, DRIFT, is DriftManager's (drift.c). How many moments it
-// made.
+// Sets up the next slot for `car`, with the moments the race kind runs. Returns how many
+// that is.
 static int carInit(const CarSim* car)
 {
 	StyleCar* const c = &s_cars[s_carN++];
@@ -947,12 +943,9 @@ int style_ai_add(const CarSim* car)
 	return slot;
 }
 
-// StylePointsAccumulator::Update for an AI racer's accumulator.
-// PORT: MiscStyleManager::Update's detectors (power slides, air, near misses,
-// clean laps...) are not run for the AI: in a drift, the only race the AI
-// have an accumulator in, the board and Results read the DRIFT moment alone,
-// which DriftManager drives; the collision fields it reads are kept, by the
-// impulse hook, for every car with a slot.
+// PORT: the detectors are not run for the AI. They only score in a drift, where nothing but
+// the DRIFT moment is read, and DriftManager drives that. The collision fields it reads are
+// kept by the impulse hook.
 void style_ai_update(int slot, float dt)
 {
 	if (!s_on || slot < 1 || slot >= s_carN)
@@ -982,17 +975,18 @@ void style_update(CarSim* player, const StyleFrame* f)
 	for (int i = 0; f->traffic && i < f->trafficCount && s_trafficN < STYLE_TRAFFIC_MAX; i++)
 		s_traffic[s_trafficN++] = f->traffic[i];
 	s_finished = f->finished;
-	// PORT: free roam's Race clock is taken from when the world was entered.
+	// PORT: free roam has no race clock, so it counts from style_begin().
 	s_raceSec = f->raceSec >= 0.0f ? f->raceSec : secSince(s_begin);
-	// Car::FinishMovement's distance (+0x420), while the race runs.
+	// The distance driven, while racing.
 	if (f->stage == 4 && player->speedAbs <= 1000.0f)
 		s_dist += player->speedAbs * f->dt;
+	// Forget the collisions that are over.
 	for (int i = 0; i < COLL_MAX; i++)
 		if (s_coll[i].used && secSince(s_coll[i].last) > COLL_LIFE)
 			s_coll[i].used = false;
 
 	burnout(player, f);
-	// MiscStyleManager::Update (0x80190308), DetectHydraulics last.
+	// The detectors, in retail's order (MiscStyleManager::Update, 0x80190308).
 	detectCleanRun(f);
 	detectAirTime(player, f);
 	detectPowerSlide(player);
@@ -1002,7 +996,7 @@ void style_update(CarSim* player, const StyleFrame* f)
 	detectShortcut(player, f);
 	detectJTurn(player);
 	detectHydraulics(player);
-	// LapCounter::Update's best lap (+0x64), from the second lap on.
+	// A new best lap, from the second lap on.
 	if (f->newLap) {
 		const bool best = !(f->bestLap < f->lastLap || !s_hadLap);
 		s_hadLap = true;
@@ -1011,8 +1005,8 @@ void style_update(CarSim* player, const StyleFrame* f)
 	}
 	accumulatorUpdate(f->dt);
 
-	// RacingCar::Update (0x80227770): the points banked since last frame go
-	// into the bottle, 1% of it per 15 points.
+	// The points banked since last frame go into the bottle, 1% of it for every 15 (retail
+	// RacingCar::Update, 0x80227770).
 	const float pts = S->total;
 	const float fill = (pts - s_lastPts) / 15.0f;
 	if (pts != s_lastPts) {
@@ -1028,8 +1022,7 @@ void style_update(CarSim* player, const StyleFrame* f)
 
 void style_nitrous_pressed(const CarSim* player, float throttle)
 {
-	// Car::IsBlowOff (0x802242A4): the bottle open with the throttle shut or
-	// under 5 mph.
+	// Off the throttle or under 5 mph, with the bottle open (retail IsBlowOff, 0x802242A4).
 	if (!s_on || player != s_player)
 		return;
 	StyleCar* const prev = S;
@@ -1055,7 +1048,7 @@ int style_take_up(StyleUp* out, int cap)
 	return n;
 }
 
-// ---------------------------------------------------------------- DriftManager's view
+// ---------------------------------------------------------------- for DriftManager
 
 bool style_moment(int type, StyleMomentView* out)
 {
@@ -1077,7 +1070,6 @@ void style_moment_trigger(int type, float intensity, float value)
 		trigger(type, intensity, value);
 }
 
-// SetMultiplier (0x8018E430).
 void style_moment_set_mult(int type, float mult)
 {
 	StyleMoment* m = (type >= 0 && type < STYLE_TYPE_COUNT) ? moment(type) : NULL;
@@ -1110,8 +1102,6 @@ void style_force_finish_all(void)
 	}
 }
 
-// The record whose name is English.bin key `hash`: that name as style_load
-// read it, NULL for none.
 const char* style_name_for_hash(u32 hash)
 {
 	if (!s_loaded || !hash)
@@ -1152,7 +1142,6 @@ bool style_traffic_hit(void)
 	return s_on && S->msm.trafficHit;
 }
 
-// DirtyCleanRun (0x801903F4).
 void style_dirty_clean_run(void)
 {
 	S->msm.cleanSection = S->msm.cleanLap = S->msm.clean4 = 0;

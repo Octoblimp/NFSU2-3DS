@@ -1,12 +1,13 @@
 /*
- * vp6compat.c -- implementation of the minimal AVFrame/AVCodecContext
- * compatibility shim declared in vp6compat.h. See that header for context.
+ * vp6compat.c -- the small part of ffmpeg's AVFrame/AVCodecContext API that the vendored
+ * VP6 decoder needs. See vp6compat.h.
  */
 #include "vp6compat.h"
 #include "../dbglog.h"
 #include <stdarg.h>
 #include <stdio.h>
 
+/* Spare pixels around every plane, for motion vectors that point past the edge. */
 #define VP6_BORDER 32
 
 /* Standard JPEG/MPEG zig-zag scan order (real ffmpeg ff_zigzag_direct table). */
@@ -21,9 +22,7 @@ const uint8_t ff_zigzag_direct[64] = {
     53, 60, 61, 54, 47, 55, 62, 63,
 };
 
-/* Bit-reversal-per-byte table (real ffmpeg ff_reverse table). Generated
- * mechanically (reverse bits of index i) rather than typed by hand, so it is
- * exactly the standard table ffmpeg itself builds from the same formula. */
+/* Each byte with its bits reversed (ffmpeg's ff_reverse table). */
 const uint8_t ff_reverse[256] = {
     0x00, 0x80, 0x40, 0xC0, 0x20, 0xA0, 0x60, 0xE0, 0x10, 0x90, 0x50, 0xD0, 0x30, 0xB0, 0x70, 0xF0,
     0x08, 0x88, 0x48, 0xC8, 0x28, 0xA8, 0x68, 0xE8, 0x18, 0x98, 0x58, 0xD8, 0x38, 0xB8, 0x78, 0xF8,
@@ -91,6 +90,8 @@ void av_frame_free(AVFrame **frame)
     *frame = NULL;
 }
 
+/* Copies a frame, pixels included. ffmpeg would share the buffer by reference count; here
+ * every frame owns its planes. */
 static int deep_copy(AVFrame *dst, const AVFrame *src)
 {
     int i;
@@ -143,6 +144,8 @@ int ff_set_dimensions(AVCodecContext *avctx, int width, int height)
     return 0;
 }
 
+/* Allocates the frame's planes at the coded size plus the border, zeroed. data[] points
+ * at the first real pixel, inside the border. */
 int ff_get_buffer(AVCodecContext *avctx, AVFrame *frame, int flags)
 {
     int i;
@@ -150,13 +153,9 @@ int ff_get_buffer(AVCodecContext *avctx, AVFrame *frame, int flags)
     int plane_w[4], plane_h_unpadded[4];
     (void)flags;
 
-    /* vp56.c sets AV_FRAME_FLAG_KEY on this same frame object in
-     * parse_header (and again for VP56_SIZE_CHANGE) before calling us --
-     * av_frame_unref() must not wipe that back out, or every "no explicit
-     * update" probability-model entry in vp6_parse_coeff_models() silently
-     * falls through to neither branch and is left at its zeroed default
-     * instead of the real 128 fallback, corrupting the coefficient models
-     * for the whole frame. */
+    /* Keep the flags across the unref: vp56.c's parse_header has already set
+     * AV_FRAME_FLAG_KEY on this frame. Without it vp6_parse_coeff_models() leaves the
+     * models it should default to 128 at zero, and the whole frame decodes wrong. */
     int saved_flags = frame->flags;
     av_frame_unref(frame);
     frame->flags = saved_flags;

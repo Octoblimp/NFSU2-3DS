@@ -1,5 +1,6 @@
-// The world animations (TASKS.md #239). See worldanim.h; the spec, with every
-// address, is tools/re/wip239/NOTES.md.
+// The world animations: loading WORLD.NFSW, advancing and posing the trees, and
+// drawing their models. See worldanim.h; the spec, with every address, is
+// tools/re/wip239/NOTES.md.
 #include "worldanim.h"
 
 #include <math.h>
@@ -9,23 +10,27 @@
 
 #include "model3d.h"
 
-// WORLD.NFSW (tools/world_anim.py).
+// WORLD.NFSW, written by tools/world_anim.py: the header, then arrays of the
+// records below, then the pose keys and the version 3 and 4 tables.
 #define NFSW_MAGIC   0x4157464Eu   // "NFWA"
-#define NFSW_VERSION 4u   // 3 still read: no names / ids, so no worldanim_position;
-                          // 2 too: no zones table either, so no doors
+#define NFSW_VERSION 4u   // 3 is still read: no names or ids, so no worldanim_position;
+                          // 2 as well: no zones table either, so no doors
 #define NFSW_HDR     32u
 #define NFSW_MAX     (1u << 20)
 
+// One model baked into WANIM.
 typedef struct {
 	float dummy[3];   // where WANIM baked it, identity rotation
 	u32   hash;
 	float lo[3], hi[3];   // its box, model space
 } WaModelRec;
 
+// One tree: a run of entities, the root first and every parent before its children.
 typedef struct {
 	u16 first, count;
 } WaTreeRec;
 
+// One entity (node) of a tree.
 typedef struct {
 	s16   model;      // -1: draws nothing (a tree's root)
 	s8    parent;     // -1: the root
@@ -36,6 +41,7 @@ typedef struct {
 	float local[12];  // the record's +30: the node's pose before its first update
 } WaEntRec;
 
+// One tree placed in the world. The +xx are WorldAnimInstance's own offsets.
 typedef struct {
 	u16   tree;
 	u16   scenario;   // inst +3c: nonzero, the FwdRev scenario plays it
@@ -68,8 +74,8 @@ typedef struct {
 	Model3D* model;
 	u32      serial;   // its part's load, as world_anim_part() gave it
 	int      part;
-	u32      inst;
-	u8*      mask;
+	u32      inst;     // the model's instance in that part
+	u8*      mask;     // the part's batches that hold it, one bit each
 	bool     found;
 } WaModelRt;
 
@@ -85,21 +91,22 @@ struct WorldAnims {
 	const u32*        ids;    // per instance (v4): WorldAnimInstance +0; NULL before v4
 	int nModels, nTrees, nEnts, nInsts;
 	u32 nKeys;
-	// Per instance x entity of its tree, from instBase.
+	// The arrays below hold one element per entity of each instance's tree
+	// ("slots"); instBase is where an instance's run starts.
 	u32*     instBase;
 	u8*      live;      // per instance: past the race gate
 	WaCtrl*  ctrl;
-	float  (*local)[12];
+	float  (*local)[12];   // node matrices, 3x3 rows then translation
 	float  (*world)[12];
 	int      slots;
 	WaModelRt* mr;
 	u32*     partSerial;   // the serials the lookup was made against
 	int      parts;
-	bool     haveVp;
+	bool     haveVp;      // `vp` holds the last drawn view
 	bool     forcePose;   // a shop NIS or its door timeout: every door posed
 	int      doors;
 	C3D_Mtx  vp;
-	int      drawn, posed, found, drawable;
+	int      drawn, posed, found, drawable;   // for worldanim_stats()
 	void   (*log)(const char* msg);
 };
 
@@ -113,9 +120,10 @@ static void mul12(float out[12], const float a[12], const float b[12]) {
 		out[9 + j] = a[9] * b[j] + a[10] * b[3 + j] + a[11] * b[6 + j] + b[9 + j];
 }
 
-// BuildSQT (Speed.elf 0x802a7078): each axis row is the quaternion's row
-// times its S; T goes in unscaled. PoseSQTToGlobal then multiplies column 0
-// by the pose's fourth S float, which is 1 for every world anim.
+// A node matrix from a pose key's scale, quaternion and translation (BuildSQT,
+// Speed.elf 0x802a7078): each axis row is the quaternion's row times its S; T
+// goes in unscaled. Retail then multiplies column 0 by the pose's fourth S
+// float, which is 1 for every world anim.
 static void buildSQT(float m[12], const float k[10]) {
 	const float sx = k[0], sy = k[1], sz = k[2];
 	const float x = k[3], y = k[4], z = k[5], w = k[6];
@@ -134,11 +142,13 @@ static void buildSQT(float m[12], const float k[10]) {
 	m[11] = k[9];
 }
 
-// AdvanceAnimTime (Speed.elf 0x800557e4, SPEED2.EXE 0x435140), with no loop
-// range (0x40; world_anim.py refuses a track that has one). The speed is the
-// instance's times the ctrl's modifier +0x40, 1 but for a door a shop NIS
-// moves (#408). K is 30.0 (0x80319cd0): the time is in raw frames at 30 a
-// second times the speed.
+// Steps one animation's clock by `dt` seconds through its start and loop delays,
+// looping or ping-ponging (AdvanceAnimTime, Speed.elf 0x800557e4, SPEED2.EXE
+// 0x435140). Time is in frames, 30 a second (0x80319cd0) times the speed: the
+// instance's times the ctrl's modifier. Loop ranges (flag 0x40) are left out;
+// world_anim.py refuses a track that has one.
+// Flags: 0x08 loop, 0x10 ping-pong, 0x20 repeat, 0x80 has a start delay, 0x100
+// has a loop delay, 0x800 stop at the end, 0x1000 run backwards.
 static void advance(WaCtrl* c, const WaInstRec* in, float len, float dt) {
 	const float K = 30.0f;
 	const float S = in->speed * c->mod;
@@ -225,10 +235,10 @@ static void advance(WaCtrl* c, const WaInstRec* in, float len, float dt) {
 // sign of the next key and normalises.
 #define WA_ENT_NLERP 1u
 
-// The EAGL channels at time `t` (UpdateAnimPose's EvalSQT): the integer frame
-// clamped to the keys, lerped to the next by the fraction -- the quaternion
-// too, unnormalised, as the delta channel (0xB) does it, or as QuatF4Interp
-// does it for WA_ENT_NLERP.
+// The node matrix at time `t` (UpdateAnimPose's EvalSQT): the integer frame
+// clamped to the keys, lerped to the next by the fraction. The quaternion is
+// lerped too, left unnormalised as the delta channel (0xB) does it, or with
+// `nlerp` as QuatF4Interp does it.
 static void evalPose(float m[12], const float* keys, u32 frames, float t, bool nlerp) {
 	if (!(t > 0.0f))
 		t = 0.0f;
@@ -294,6 +304,7 @@ static bool boxInView(const C3D_Mtx* vp, const float lo[3], const float hi[3],
 	return false;
 }
 
+// Forgets every model found in WANIM.
 static void dropModels(WorldAnims* a) {
 	for (int k = 0; k < a->nModels; k++) {
 		free(a->mr[k].mask);
@@ -349,10 +360,10 @@ static void findModels(WorldAnims* a, const World* w) {
 	}
 }
 
-// InstantiateAnimTree's (Speed.elf 0x80049b4c) race gate: an instance with
-// +38 set is made only when TheRaceParameters' track % 100 is in [b1, b0] or
-// in [b3, b2] (b0 the low byte). L4RB's four 0x141d trees are 4x20..4x29's and
-// free roam's (x00).
+// Whether an instance is made for this track (the race gate in
+// InstantiateAnimTree, Speed.elf 0x80049b4c). A gate holds two ranges of
+// track % 100, [b1, b0] and [b3, b2], b0 being the low byte; 0 is no gate.
+// L4RB's four 0x141d trees are for tracks 4x20..4x29 and free roam (x00).
 static bool raceGateOpen(u32 g, int track) {
 	if (!g)
 		return true;
@@ -460,23 +471,19 @@ WorldAnims* worldanim_open(const char* path, int track, bool reversed,
 			free(blob);
 		return NULL;
 	}
-	// InstantiateAnimTree + CWorldAnimEntity::Init: the root's local is the
-	// instance's matrix, every other node starts at its record's; each ctrl
-	// ORs 0x80 | 0x100 into the instance's flags and, with no trigger zone,
-	// plays at once (state 1). PORT: the 0x200 / 0x400 "random" delays and the
-	// loop range never occur in this data (world_anim.py checks).
+	// Initial state (InstantiateAnimTree + CWorldAnimEntity::Init): the root's
+	// local is the instance's matrix, every other node starts at its record's;
+	// each ctrl ORs 0x80 | 0x100 into the instance's flags and, with no trigger
+	// zone, plays at once. The "random" delays (0x200 / 0x400) and the loop range
+	// never occur in this data (world_anim.py checks), so they are not handled.
 	//
-	// A tree with +3c set does not play at Init but on StartWorldAnimations'
-	// (0x80049fc8) FwdRev message, the same frame: FwdRevTrackControlScenario's
-	// handler (0x80057060) Plays each ctrl, first, when the race runs reversed
-	// (TheRaceParameters +4, eTrackDirection, 1), setting the reverse flag
-	// 0x1000 and the time to the end (+0x64 = +0x60).
+	// A tree with +3c set belongs to FwdRevTrackControlScenario (0x80057060),
+	// which plays it from the load on: on a reversed race it runs backwards from
+	// its end.
 	//
-	// A door (a trigger zone, #408) does not play at Init: CWorldAnimEntity::
-	// Init gives a zoned instance's ctrls ping-pong with stop-at-end (0x810,
-	// the loop bit 8 cleared), stopped, so each Play a shop NIS's
-	// DOOR_POSITION gives it runs one leg -- open, then close. Its pose starts
-	// at frame 0, where g_aNonAnimatedDoors' copies stand in retail.
+	// A door (a trigger zone) starts stopped at frame 0, on ping-pong with
+	// stop-at-end (0x810, the loop bit cleared), so each DOOR_POSITION a shop NIS
+	// sends plays one leg: open, then close.
 	int gated = 0, rev = 0;
 	for (int i = 0; i < a->nInsts; i++) {
 		const WaInstRec* in = &a->insts[i];
@@ -562,11 +569,10 @@ void worldanim_update(WorldAnims* a, const World* w, float dt) {
 		const WaInstRec* in = &a->insts[i];
 		const WaTreeRec* t = &a->trees[in->tree];
 		const u32 base = a->instBase[i];
-		// UpdateTimeStep (0x80048b00): the pose only for flag 0x2000, or with
-		// no trigger zone the box in the view -- IsAABBCurrentlyVisible tests
-		// eGetView(1), the player's -- or, for a door, while the shop NIS or
-		// its timeout forces it (NotifyEnterShop / the 10 s door timeout). The
-		// time always runs.
+		// The time always runs, but the pose is only worked out when it can be
+		// seen (UpdateTimeStep, 0x80048b00): flag 0x2000, or for a tree with no
+		// trigger zone its box in the player's view, or for a door while the
+		// shop NIS or its 10 s timeout forces it.
 		const bool zoned = a->zones && a->zones[i];
 		const bool pose = (in->flags & 0x2000) || (zoned && a->forcePose) ||
 			(!zoned && a->haveVp && boxInView(&a->vp, in->bbmin, in->bbmax, NULL));
@@ -603,9 +609,9 @@ void worldanim_draw(WorldAnims* a, const World* w, const C3D_Mtx* vp, float ambi
 	a->drawn = 0;
 	if (!a->found)
 		return;
-	// The screen-height scale for the pixel-size cull: clip units per metre at
-	// one metre from the eye, either screen axis, times the 120 pixels from
-	// the top screen's centre to its edge.
+	// The scale for the pixel-size cull: clip units per metre at one metre from
+	// the eye, on whichever screen axis is larger, times the 120 pixels from the
+	// top screen's centre to its edge.
 	const float sx = sqrtf(vp->r[0].x * vp->r[0].x + vp->r[0].y * vp->r[0].y + vp->r[0].z * vp->r[0].z);
 	const float sy = sqrtf(vp->r[1].x * vp->r[1].x + vp->r[1].y * vp->r[1].y + vp->r[1].z * vp->r[1].z);
 	const float pixScale = 120.0f * (sx > sy ? sx : sy);
@@ -625,10 +631,9 @@ void worldanim_draw(WorldAnims* a, const World* w, const C3D_Mtx* vp, float ambi
 			if (world_anim_part(w, mr->part, &serial) != mr->model || serial != mr->serial)
 				continue;
 			const float* m = a->world[a->instBase[i] + (u32)e];
-			// WorldModel::Render (0x8024cdf0): GetPixelSize at radius 35
-			// (0x8033e5e4) under 2 pixels, then GetVisibleState on the model's
-			// box. PORT: the pixel size is the clip w of the node's origin
-			// against this view's scale.
+			// WorldModel::Render (0x8024cdf0) skips a model under 2 pixels, taking
+			// its radius as 35 (0x8033e5e4), then one whose box is out of view.
+			// PORT: the pixel size comes from the clip w of the node's origin.
 			const float cw = vp->r[3].x * m[9] + vp->r[3].y * m[10] + vp->r[3].z * m[11] + vp->r[3].w;
 			if (cw > 35.0f && 35.0f * pixScale / cw < 2.0f)
 				continue;

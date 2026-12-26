@@ -1,105 +1,33 @@
-// Heap split configuration.
-//
-// app.rsf asks for the largest APPLICATION region each console will give
-// (96MB on Old3DS, 178MB on New3DS -- see meta/app.rsf). That grant works:
-// a New 3DS XL reported RESLIMIT_COMMIT == 0x0B200000, exactly 178MB, so the
-// kernel read the ExHeader, checked the model and handed the memory over.
-//
-// Dividing it up is the part that needed fixing, and the first attempt at it
-// crashed on real hardware. What follows is why, because the reason is not
-// obvious and it would be easy to reintroduce.
+// Splits the app's memory between the two heaps, replacing libctru's own startup
+// code (the weak __system_allocateHeaps).
 //
 // A 3DS process has two heaps:
-//   * the "linear" heap -- PHYSICALLY CONTIGUOUS and GPU-visible. This is
-//     what linearAlloc() hands out, so every C3D_Tex (texpack.c, and
-//     vp6_display.c video textures), every VBO (model3d.c) and every ndsp
-//     audio buffer (audio.c, main.c) lives here.
-//   * the ordinary malloc heap -- normal CPU memory, backing every malloc()
-//     in the port: whole-file .BUN/.lzc loads, JDLZ output buffers,
-//     DXT->RGBA decode scratch.
+//   * the linear heap: PHYSICALLY CONTIGUOUS and visible to the GPU. Everything
+//     from linearAlloc() lives here: textures, vertex buffers, audio buffers.
+//   * the malloc heap: ordinary CPU memory for file loads, decompression output
+//     and decode scratch.
 //
-// libctru 2.4.1 splits the available memory A like this when both of its weak
-// size globals are zero (disassembled out of the shipped libctru.a, since
-// only the headers are installed here):
-//     linear = align4K(A / 2); heap = A - linear;
-//     if (heap > 24MB) { heap = 24MB; linear = A - 24MB;
-//                        if (linear > 32MB) { linear = 32MB; heap = A - 32MB; } }
-// For any A above ~56MB that always lands on "linear = 32MB, malloc heap =
-// everything else". The linear heap is hard-capped at 32MB, so a 96MB or
-// 178MB grant under the stock policy would pour every extra byte into the
-// malloc heap and leave GPU-visible memory exactly where it started -- no
-// more textures, no more geometry, the opposite of what the RAM is for.
+// Why not libctru's split: by default it caps the linear heap at 32MB and gives
+// all the rest to malloc. app.rsf asks for a much larger memory grant (178MB on a
+// New 3DS), and that is wanted for textures and geometry.
 //
-// The same function has a second branch: __ctru_heap_size non-zero with
-// __ctru_linear_heap_size zero gives "linear = A - __ctru_heap_size", with no
-// cap. Setting only __ctru_heap_size = 28MB was the first attempt, and it is
-// what broke the New 3DS XL:
+// Why not just set __ctru_heap_size: libctru then asks for everything else as one
+// linear block, and panics (svcBreak) before main() if the kernel refuses. The
+// kernel does refuse on hardware, because the block must be physically contiguous
+// and FCRAM comes in 128MB banks that a block cannot cross. Emulators do not
+// enforce this, so a split that works there proves nothing.
 //
-//     prefetch abort (svcBreak: panic), pc = svcBreak, lr = allocateHeaps.c:71
-//     r4 = 0x09506000   <- the size it asked for: 148.8MB
-//     [sp] = 0x00010003 <- MEMOP_ALLOC_LINEAR
+// So this version:
+//   * asks for at most one bank of linear memory, and steps the request down until
+//     the kernel accepts it. The largest free run depends on what the kernel has
+//     already placed, so it can only be found by trying.
+//   * takes the linear heap first, while the region is least fragmented. The
+//     malloc heap does not need contiguous pages.
+//   * only panics if not even the smallest malloc heap can be had.
 //
-// i.e. it asked svcControlMemory for ONE PHYSICALLY CONTIGUOUS 148.8MB block
-// and the kernel refused. libctru answers any allocation failure with an
-// unconditional svcBreak(USERBREAK_PANIC), so the app died before main().
-// The 28MB malloc heap allocated immediately before it succeeded, because
-// MEMOP_ALLOC does not require contiguity.
-//
-// Address space is not the constraint: OS_FCRAM_VADDR is 0x30000000 with
-// OS_FCRAM_SIZE 256MB, so 148.8MB of VA was there for the taking. Physical
-// contiguity is. Old3DS FCRAM is 128MB at 0x20000000 and New3DS adds a second
-// 128MB above it, so a 178MB APPLICATION region necessarily straddles the
-// 0x28000000 boundary and cannot contain a single free 148.8MB run. Azahar
-// never saw this: its HLE memory manager serves linear allocations out of one
-// contiguous host buffer, so it happily validated a layout the real kernel
-// rejects. Same class of emulator blind spot as the dsp::DSP /
-// IORegisterMapping incident recorded in app.rsf, and the exact risk
-// TASKS.md #112 called out.
-//
-// So: cap the linear ask instead of taking the whole grant. That cap used to
-// be a flat 96MB, chosen to sit "comfortably inside" the first physical half.
-// It is now DERIVED, because a fixed 96MB left a New 3DS with exactly the same
-// GPU-visible memory as an Old one despite an 82MB larger grant -- the whole
-// point of asking for the bigger region.
-//
-// The real ceiling is the largest single contiguous run the kernel can find,
-// and userland cannot compute that: it depends on where the kernel placed the
-// APPLICATION region and how much of the first bank our own code/data/bss
-// already occupies. So do not try. Bound the ask by the one hard fact we do
-// know -- a linear block cannot straddle the FCRAM bank boundary at
-// 0x28000000, so it can never exceed one 128MB bank -- and let the step-down
-// retry loop DISCOVER the rest. That loop already exists and is already
-// failure-tolerant; this just gives it a starting point worth descending from
-// rather than one picked to never fail.
-//
-// LINEAR_STEP is deliberately fine (4MB): the step-down is now doing real
-// work rather than being a safety net that never fires, and each step it
-// takes is memory left on the table. Worst case on an Old 3DS it makes a
-// handful of extra svcControlMemory calls before it settles, all of them
-// before main().
-//
-// g_heapInfo.linearTries records how many it took, so the true per-model
-// ceiling is in the boot log rather than being guessed at here.
-//
-// Two smaller decisions worth recording:
-//   * The linear heap is allocated FIRST, before the malloc heap. Only the
-//     linear one needs contiguity, so it should get its block while the
-//     region is least fragmented; the malloc heap can take scattered pages
-//     afterwards. Stock libctru does it the other way round.
-//   * Neither allocation can panic. Each steps its request down and retries,
-//     so a LINEAR_CAP that is still too high for some console or some future
-//     memory mode costs a few megabytes and a log line rather than a dead
-//     boot. That is the whole reason this function is replaced rather than
-//     just setting the two size globals: the stock one svcBreak()s.
-//
-// Nothing here needs to know which console it is running on. RESLIMIT_COMMIT
-// already reflects the APPMEMTYPE the kernel picked from app.rsf, so "avail"
-// comes out at 178MB-ish on a New3DS and 96MB-ish on an Old3DS by itself.
-//
-// g_heapInfo records what was asked for and what came back, and
-// initPlatformPerf() in main.c logs it, so the true hardware ceiling is
-// measurable rather than guessed at and LINEAR_CAP can be tuned from
-// evidence.
+// Nothing here checks the console model: the resource limit already reflects the
+// grant. What was asked for and what came back is kept in g_heapInfo, and
+// initPlatformPerf() in main.c logs it.
 
 #include <3ds.h>
 #include <3ds/allocator/mappable.h>
@@ -107,14 +35,10 @@
 #include <unistd.h>
 #include "heapcfg.h"
 
-// libctru heap globals, defined in allocateHeaps.o and not declared in any
-// installed header. The two _size ones are weak (nm reports 'V'); the two
-// pointers are ordinary .bss ('B'). All four are a contract with the rest of
-// libctru, so whatever this file allocates must be recorded in them exactly:
-//   * linear.o builds its allocator pool from __ctru_linear_heap /
-//     __ctru_linear_heap_size on the first linearAlloc() call.
-//   * __libctru_exit() frees precisely (__ctru_linear_heap, size) and then
-//     (__ctru_heap, size) with MEMOP_FREE.
+// libctru's heap globals, which no installed header declares. The rest of libctru
+// relies on them, so whatever this file allocates must be recorded here exactly:
+// linear.o builds its allocator from the linear pair on the first linearAlloc(),
+// and __libctru_exit() frees both blocks by these addresses and sizes.
 extern u32 __ctru_heap;
 extern u32 __ctru_heap_size;
 extern u32 __ctru_linear_heap;
@@ -128,18 +52,16 @@ extern char* fake_heap_end;
 
 NfsuHeapInfo g_heapInfo;
 
-#define HEAP_WANT   (28u * 1024 * 1024)  // what the old 64MB grant effectively gave
+#define HEAP_WANT   (28u * 1024 * 1024)  // enough for the port's malloc use
 #define HEAP_MIN    ( 4u * 1024 * 1024)
 #define HEAP_STEP   ( 4u * 1024 * 1024)
 
-// FCRAM is organised in 128MB physical banks (Old3DS has one at 0x20000000,
-// New3DS adds a second above it). A physically contiguous block cannot cross
-// the boundary between them, so one bank is the absolute ceiling on a linear
-// allocation no matter how large the APPLICATION grant is. This is the only
-// number here that is a hardware fact rather than a policy choice.
+// FCRAM is organised in 128MB physical banks and a contiguous block cannot cross
+// from one to the next, so this is the ceiling on the linear heap however large the
+// memory grant is.
 #define FCRAM_BANK  (128u * 1024 * 1024)
 #define LINEAR_MIN  ( 4u * 1024 * 1024)
-#define LINEAR_STEP ( 4u * 1024 * 1024)
+#define LINEAR_STEP ( 4u * 1024 * 1024)  // fine, since every step down is memory lost
 
 #define ALIGN4K(x)  ((u32)(x) & ~0xFFFu)
 
@@ -175,31 +97,23 @@ void __system_allocateHeaps(void)
 	g_heapInfo.commitUsed = (u32)commitUsed;
 	g_heapInfo.avail      = avail;
 
-	// The malloc heap keeps the 28MB the old 64MB grant effectively gave it,
-	// so nothing regresses if the extended grant is ever refused, or on the
-	// .3dsx path (which inherits its host process memory and never sees
-	// app.rsf at all). Never claim more than half of a small grant.
+	// The malloc heap gets its fixed size, but never more than half of a small
+	// grant. (The .3dsx inherits its host process's memory and never sees app.rsf.)
 	heapWant = HEAP_WANT;
 	if (heapWant > avail / 2)
 		heapWant = ALIGN4K(avail / 2);
 
-	// Everything the malloc heap does not want goes to the linear heap, up to
-	// one FCRAM bank. Reserving heapWant here is what guarantees the malloc
-	// heap still has commit budget left after the linear heap is taken.
-	//
-	// On an Old 3DS `avail - heapWant` is ~68MB and is itself the binding
-	// limit; on a New 3DS it is ~150MB and the bank ceiling binds instead.
-	// Either way the step-down below finds what the kernel will actually give,
-	// so this is an upper bound and not a prediction.
+	// Everything the malloc heap does not want goes to the linear heap, up to one
+	// FCRAM bank. Leaving heapWant out here is what guarantees the malloc heap
+	// still has budget afterwards. This is an upper bound; the loop below finds
+	// what the kernel will actually give.
 	want = avail - heapWant;
 	if (want > FCRAM_BANK)
 		want = FCRAM_BANK;
 	want = ALIGN4K(want);
 	g_heapInfo.linearAsked = want;
 
-	// Linear heap first: it is the one that needs a contiguous run, so it
-	// should ask while the region is least fragmented. Step down on refusal
-	// rather than panicking.
+	// Linear heap first, stepping down on refusal.
 	for (;;) {
 		__ctru_linear_heap = 0;
 		g_heapInfo.linearTries++;
@@ -220,9 +134,8 @@ void __system_allocateHeaps(void)
 		                                         : LINEAR_MIN;
 	}
 
-	// Malloc heap second, at the fixed 0x08000000 base libctru uses. This one
-	// does not need contiguity and its budget was reserved above, so the
-	// step-down here is belt and braces.
+	// Malloc heap second, at the fixed base libctru uses. Its budget was reserved
+	// above, so the step-down here should not be needed.
 	want = heapWant;
 	g_heapInfo.heapAsked = want;
 	for (;;) {
@@ -237,10 +150,8 @@ void __system_allocateHeaps(void)
 		}
 		g_heapInfo.heapFailRc = (u32)rc;
 		if (want <= HEAP_MIN) {
-			// A console that will not give 4MB of ordinary heap cannot run
-			// anything: newlib would have no sbrk window, so there would be
-			// no state left to report from. Panic honestly, with a known lr,
-			// exactly as stock libctru would have.
+			// Without even this much heap newlib cannot run and there is no way
+			// to report anything, so panic as stock libctru would.
 			svcBreak(USERBREAK_PANIC);
 		}
 		want = (want > HEAP_MIN + HEAP_STEP) ? (want - HEAP_STEP) : HEAP_MIN;

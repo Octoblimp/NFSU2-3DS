@@ -49,20 +49,23 @@ import struct
 
 import nfst_lz4
 
+# Polygon x, y are stored in eighths of a metre; z in 1/256 m above the
+# polygon's own base. A wall without a top covers -2048..+2048.
 Q_XY = 0.125
 Q_Z = 1.0 / 256.0
 UNBOUNDED_Z = 2048.0
 
-K_QUAD = 0x01
+# The packed `kind` byte (tools/topo_pack.py documents the whole record).
+K_QUAD = 0x01           # four corners, else three
 K_WALL = 0x02
-K_GROUND = 0x04
-K_UNBOUNDED = 0x08
-K_STACKED = 0x10
-K_NO_EARLY_OUT = 0x20
-K_WALLISH = 0x40
-K_GROUNDISH = 0x80
+K_GROUND = 0x04         # the elevation query may stand something on it
+K_UNBOUNDED = 0x08      # no top: the authored z values are thrown away
+K_STACKED = 0x10        # other ground can lie above or below it
+K_NO_EARLY_OUT = 0x20   # keep searching even after a good hit on it
+K_WALLISH = 0x40        # near-vertical by its normal
+K_GROUNDISH = 0x80      # near-level by its normal
 
-# world.c / main.c, the numbers the car actually asks with.
+# The height band above the car's origin that walls are tested against (world.c / main.c).
 BODY_LO = 0.35
 BODY_HI = 3.0
 # halfLength 2.3 * WORLD_FOOTPRINT 0.92, plus a frame of travel and the 0.5 m
@@ -71,6 +74,7 @@ DEFAULT_RADIUS = 3.0
 
 
 class Poly(object):
+    """One 32-byte WORLD.NFST polygon. px/py/pz give corner k in metres."""
     __slots__ = ("idx", "x", "y", "z", "zbase", "kind", "terrain",
                  "group", "bbsel", "rflags")
 
@@ -89,11 +93,13 @@ class Poly(object):
         return self.zbase + self.z[k] * Q_Z
 
     def box(self):
+        """2D bounds, picked corner by corner from bbsel: (x0, y0, x1, y1)."""
         b = self.bbsel
         return (self.x[(b >> 0) & 3] * Q_XY, self.y[(b >> 2) & 3] * Q_XY,
                 self.x[(b >> 4) & 3] * Q_XY, self.y[(b >> 6) & 3] * Q_XY)
 
     def band(self):
+        """The z range the runtime tests the car's height band against."""
         if self.kind & K_UNBOUNDED:
             return (-UNBOUNDED_Z, UNBOUNDED_Z)
         zs = [self.zbase + self.z[k] * Q_Z for k in range(self.n())]
@@ -107,6 +113,7 @@ class Poly(object):
         return (min(zs), max(zs))
 
     def segment(self):
+        """The wall as one 2D line: its two corners furthest apart (world.c wallSegment)."""
         n = self.n()
         best, bi, bj = -1.0, 0, 1 if n > 1 else 0
         for a in range(n):
@@ -132,6 +139,8 @@ class Poly(object):
 
 
 class Topo(object):
+    """A whole WORLD.NFST: polygons, the merged grid, barrier groups (version 2+)
+    and the per-section trees with their drivable outlines (version 3)."""
     def __init__(self, path):
         blob = nfst_lz4.read(path)
         if blob[:4] != b"NFST":
@@ -180,10 +189,10 @@ class Topo(object):
                 self.group_names.append(
                     blob[r + 9:r + 32].split(b"\0")[0].decode("ascii", "replace"))
             tbase = gbase + 16 + n * 32
-        self.on = [True] * 256
+        self.on = [True] * 256          # which barrier groups are solid
 
-        # Version 3's per-section trees and drivable outlines (TASKS.md #238),
-        # laid out as topo_pack.py documents.
+        # Version 3's per-section trees and drivable outlines, laid out as
+        # topo_pack.py documents.
         self.trees = []
         self.outlines = []
         self.lod = 0
@@ -211,7 +220,7 @@ class Topo(object):
                 vs = [struct.unpack_from("<2f", blob, pts + (first + k) * 8)
                       for k in range(n)]
                 self.outlines.append((num, (x0, y0, x1, y1), vs))
-        self.mru = list(range(len(self.outlines)))
+        self.mru = list(range(len(self.outlines)))      # outlines, last used first
 
     def set_groups(self, track, stage):
         """topo_set_groups(): group 0, the track's two barrier sets and, given
@@ -236,6 +245,7 @@ class Topo(object):
         return "#%d" % i
 
     def cell_polys(self, x, y, radius):
+        """Every polygon listed in the merged grid's cells within `radius` of the point."""
         inv = 1.0 / self.cell
         cx0 = int(math.floor((x - radius - self.ox) * inv))
         cx1 = int(math.floor((x + radius - self.ox) * inv))
@@ -256,6 +266,7 @@ class Topo(object):
 
 
 def seg_dist2(x0, y0, x1, y1, px, py):
+    """Squared distance from (px, py) to a segment."""
     ex, ey = x1 - x0, y1 - y0
     e2 = ex * ex + ey * ey
     u = 0.0
@@ -282,6 +293,7 @@ def point_in_poly(p, x, y):
 
 
 def plane_z(p, x, y):
+    """Height of the polygon's plane at (x, y), or None if it is vertical."""
     nx, ny, nz = p.normal()
     if abs(nz) < 1e-6:
         return None
@@ -292,14 +304,16 @@ def plane_z(p, x, y):
 # ------------------------------------------------------------ the coordinate
 #
 # topology.c's TopologyCoordinate, line for line, so a hardware log can be
-# replayed through the tree selection the 3DS now does (#238) and set against
-# the merged grid it did before. See topology.c for where each number is from.
+# replayed through the tree selection the 3DS does and set against the plain
+# merged grid. See topology.c for where each number is from.
 
 STACK_WINDOW = 4.0
 NO_CEILING = 3.4028235e38
 
 
 def amount_outside(p, x, y):
+    """How far (x, y) is past the polygon's edges: negative inside, 0 on an edge.
+    Not a distance, only the sign and the ordering mean anything."""
     n = p.n()
     worst = -1.0
     for k in range(n):
@@ -314,6 +328,7 @@ def amount_outside(p, x, y):
 
 
 def ol_inside(o, x, y):
+    """Is the point inside a section's drivable outline?"""
     _num, (x0, y0, x1, y1), v = o
     if x < x0 or x > x1 or y < y0 or y > y1:
         return False
@@ -331,6 +346,7 @@ def ol_inside(o, x, y):
 
 
 def ol_edge(a, b, x, y):
+    """Distance from the point to the segment a-b."""
     ex, ey = b[0] - a[0], b[1] - a[1]
     wx, wy = x - a[0], y - a[1]
     l2 = ex * ex + ey * ey
@@ -348,6 +364,7 @@ def ol_edge(a, b, x, y):
 
 
 def ol_dist_inside(o, x, y):
+    """Distance to the outline's border from inside it, 0 when outside."""
     if not ol_inside(o, x, y):
         return 0.0
     v = o[2]
@@ -358,6 +375,7 @@ def ol_dist_inside(o, x, y):
 
 
 def ol_dist_outside(o, x, y, maxd):
+    """Distance to the outline from outside it (0 inside), capped at maxd."""
     _num, (x0, y0, x1, y1), v = o
     if x < x0 - maxd or x > x1 + maxd or y < y0 - maxd or y > y1 + maxd:
         return maxd
@@ -370,6 +388,7 @@ def ol_dist_outside(o, x, y, maxd):
 
 
 def closest_outline(t, x, y):
+    """(index, distance) of the outline nearest the point; 0 distance when inside one."""
     best, bi = 9999999.0, -1
     for i, o in enumerate(t.mru):
         ol = t.outlines[o]
@@ -383,6 +402,7 @@ def closest_outline(t, x, y):
 
 
 def find_outline(t, x, y):
+    """The outline holding the point, or one within 0.1 m of it, else -1."""
     for i, o in enumerate(t.mru):
         if ol_inside(t.outlines[o], x, y):
             t.mru.insert(0, t.mru.pop(i))
@@ -392,10 +412,14 @@ def find_outline(t, x, y):
 
 
 def section_name(n):
+    """A section number as the game writes it: 639 -> F39."""
     return "%c%02d" % (chr(ord("A") + n // 100 - 1), n % 100) if n > 0 else "none"
 
 
 class Coord(object):
+    """The car's TopologyCoordinate: which section tree its ground queries read.
+    `dist` is how far the car can move before that has to be looked up again,
+    `cache` the last few ground polygons it stood on."""
     def __init__(self):
         self.at = (0.0, 0.0)
         self.outline = -1
@@ -581,6 +605,7 @@ def replay(t, log, jump):
 
 
 def flagstr(p):
+    """The authored rflags of a polygon in words."""
     bits = []
     if p.rflags & 0x01:
         bits.append("stacked")
@@ -688,6 +713,7 @@ TEL_RE = re.compile(
 
 
 def tel_from_log(path):
+    """The log's telemetry lines as (number, x, y, z, speed)."""
     out = []
     with open(path, "r", errors="replace") as f:
         for line in f:
@@ -789,6 +815,7 @@ def write_map(t, cx, cy, extent, out_path, telemetry, hits, scale=6.0):
 
 
 def from_log(path):
+    """The log's wall hits as (number, x, y, z, section, near, speed lost)."""
     out = []
     with open(path, "r", errors="replace") as f:
         for line in f:

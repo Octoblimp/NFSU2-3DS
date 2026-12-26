@@ -1,15 +1,15 @@
+// Finds top-level chunks in .bun files from a cached index. See bunidx.h.
 #include "bunidx.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-// See bunidx.h.
-#define BUNIDX_FILES  8
-#define BUNIDX_WINDOW (16 * 1024)
+#define BUNIDX_FILES  8             // files remembered at once
+#define BUNIDX_WINDOW (16 * 1024)   // bytes read at a time while walking headers
 
 typedef struct {
 	u32 type;
-	u32 off;    // of the header
+	u32 off;    // file offset of the 8-byte header
 	u32 size;   // of the payload
 } BunChunk;
 
@@ -27,6 +27,8 @@ static u32 rd32le(const u8* p) {
 	return (u32)p[0] | ((u32)p[1] << 8) | ((u32)p[2] << 16) | ((u32)p[3] << 24);
 }
 
+// Reads every top-level chunk header of the file into out's list. False if the
+// file will not open or memory runs out; a malformed chunk just ends the list.
 static bool walk(const char* path, BunIndex* out) {
 	FILE* f = fopen(path, "rb");
 	if (!f)
@@ -81,6 +83,7 @@ static bool walk(const char* path, BunIndex* out) {
 	return true;
 }
 
+// The index slot for a path, a fresh unwalked one if it has not been seen.
 static BunIndex* indexFor(const char* path) {
 	for (int i = 0; i < s_idxCount; i++)
 		if (strcmp(s_idx[i].path, path) == 0)

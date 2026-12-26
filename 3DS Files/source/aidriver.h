@@ -6,14 +6,14 @@
 #include "race.h"
 #include "trackroute.h"
 
-// The AI driver (TASKS.md #221): retail's PsychoDriver, the thing that turns a
-// point to steer at and a speed to hold into a frame of car input.
+// The AI driver: turns a point to steer at and a speed to hold into a frame of
+// car input. A port of retail's PsychoDriver, using the engine's own tables and
+// weights (docs/retail_ai_driver.md; read out by tools/re/physics/tabinit.py and
+// tools/re/graphinit.py). Also here: the speed profile racers brake for corners
+// on, and DriftDriver, the AI of a drift event. opponent.c, traffic.c and
+// encounter.c choose the targets; this module only drives to them.
 //
-// This is a port of Speed.elf's own control loop, not a steering routine this
-// project invented. docs/retail_ai_driver.md is the write-up it follows; every
-// table, graph and weight below is the engine's own, read out of the GameCube
-// image by tools/re/physics/tabinit.py and tools/re/graphinit.py. The retail
-// functions, with their addresses:
+// The retail functions:
 //
 //   PsychoDriver  Drive                  0x8001FBEC
 //                 CalcSteerToPoint       0x80020F0C
@@ -29,59 +29,23 @@
 //                 GetCarBraking          0x801F9650
 //                 CalculateCarClass      0x801C9780
 //
-// What is ported and what is not
-// ------------------------------
-// Faithful: the whole of PsychoDriver -- the steer-to-point look-ahead, the
-// three steering errors and their squared-error blend, the PID memory, the
-// self-tuning steering controller a circuit or sprint racer steers through
-// (AdaptivePIDControllerComplicated, ported but off: see below), the
-// fixed-weight steering of the drift and drag styles, the airborne
-// steering, the fixed-weight throttle gains and the self-tuning throttle above
-// 30 m/s (AdaptivePIDControllerSimple, ported but off: see below),
-// the throttle rate limit, traction control, the steering range and rate
-// tables, and the speed profile's curvature limit and its braking and
-// acceleration scrub (ScrubSpeeds, over each car's own MakeAccelerationTable).
-//
-// PORT, and marked PORT where it happens:
-//
-//   * The drive target. Retail reaches PsychoDriver through FuturePoints ->
-//     DrivingChoice::BuildDriveTarget -> DriveTarget, a graph walk over the
-//     TrackRoute topology with spline interpolation, corner smoothing,
-//     NearbyAvoidableList and action scoring -- several hundred functions over
-//     a world representation this port does not have. Instead the target is
-//     the race's own route spline (race_route_sample), which is the same pair
-//     of inputs -- a point ahead and a speed -- that retail's pipeline ends up
-//     producing, from the same retail route data. The racer's DrivingChoice
-//     -- AIActionJustDrive's TryAndDriveBestLine, AIActionAvoidAvoidable and
-//     ChooseOffsetFromDrivingLine -- is ported in opponent.c over that line,
-//     with a port-side stand-in for CollisionPredictor (TASKS.md #280).
-//
-//   * The steering's self-tuning controller is ported but left off
-//     (aidriver.c's kSteerAdaptive): it is tuned for retail's drive target,
-//     and the port's needs more proportional gain than it allows. Every racer
-//     steers on retail's own fixed weights, the drift and drag styles'
-//     branch.
-//
-//   * So is the throttle's (aidriver.c's kThrottleAdaptive): over the port's
-//     speed profile its rate term brakes the car under the limit into every
-//     corner, and the field bunches and touches. Every racer is on the fixed
-//     throttle weights at any speed.
+// PORT: retail's self-tuning steering and throttle controllers are ported but
+// switched off (kSteerAdaptive and kThrottleAdaptive in aidriver.c say why), so
+// every racer runs on retail's fixed weights.
 
 // --------------------------------------------------------------------------
-// Retail's Average (0x28 bytes): a ring buffer of at most five samples that
-// keeps its own running sum. Drive only ever asks for five, so the heap case
-// in Average::Init (0x801A54F8) is not needed.
+// A ring buffer of at most five samples that keeps its own running sum (retail
+// Average, 0x28 bytes; nothing here needs its larger heap-allocated form).
 #define AI_AVG_MAX 5
 
 typedef struct {
 	float d[AI_AVG_MAX];
-	u8    cap, count, idx;
+	u8    cap, count, idx;   // slots in use, samples held, next slot to write
 	float sum, avg;
 } AiAverage;
 
-// Retail's PidError: three Averages, then K, the last error and the one
-// before it. The first Average holds the frame times, not an error -- that is
-// what makes the integral a true time integral over the window.
+// The memory behind one P/I/D error (retail PidError). The first average holds
+// frame times, not an error, which makes the integral a true time integral.
 typedef struct {
 	AiAverage dt;     // +0x00
 	AiAverage integ;  // +0x28, dt * trapezoid of the error
@@ -91,12 +55,10 @@ typedef struct {
 	float prev;       // +0x80
 } AiPidError;
 
-// Retail's AdaptivePIDControllerBase + Complicated (0x8003014C / 0x80030B74),
-// the controller at PsychoDriver +0x264 a circuit or sprint racer steers
-// through: an output of sum(coef[i] * term[i]) over the P, I and D terms,
-// whose coefficients tune themselves (UpdateBase, 0x80030444) -- one term
-// every `window` seconds, in turn, by how the error moves against how that
-// coefficient has been moving. Offsets are the controller's own.
+// A controller that tunes its own gains: the output is sum(coef[i] * term[i]) over
+// the P, I and D terms, and every `window` seconds the next coefficient in turn is
+// adjusted by how the error responds to it. Offsets are retail's (0x8003014C /
+// 0x80030B74, UpdateBase 0x80030444).
 #define AI_APID_TERMS 3
 typedef struct {
 	float termMin[AI_APID_TERMS], termMax[AI_APID_TERMS];   // +0x00, a pair each
@@ -112,28 +74,27 @@ typedef struct {
 } AiAdaptivePid;
 
 // --------------------------------------------------------------------------
-// One AI driver. The caller sets the target (steerTo, lateral, desired) and
-// calls aidriver_drive once a frame, the way RaceCarController::Think sets a
-// PsychoDriver's target before Car::Update runs it.
+// One AI driver. The caller sets the target (steerTo, lateral_m, desired) and
+// calls aidriver_drive once a frame.
 typedef struct {
+	// The error memories; slipSigned and slipAbs are the wheel slip's.
 	// PsychoDriver +0x248 / +0x24C / +0x250 / +0x254 / +0x258 / +0x25C.
 	AiPidError heading, lateral, blended, throttle, slipSigned, slipAbs;
 
 	float steerTo[2];   // +0x204, the world XY point being steered at
 	float lateral_m;    // DriveTarget::GetLateralOffset, metres right of line
-	bool retailTarget;  // PORT (#549): the target is retail's FuturePoints
+	bool retailTarget;  // PORT: the target comes from FuturePoints (futurepoints.h)
 	float desired;      // +0x210, the speed the goal wants, m/s; < 0 backs up
 	float desiredPrev;  // +0x244
 
 	u16   steerU16;     // CarDriver +0x1C4: the steering angle, 65536/turn
-	float throttleMax;  // +0x20C
+	float throttleMax;  // +0x20C, the most throttle it may use, 0..1
 	float prevThrottle; // +0x1F0
 	float prevBrake;    // +0x1F8
 
-	// +0x224, which way the car is being driven: 1 under way the way
-	// `desired` asks (forward for a positive speed, reverse for a negative
-	// one), 0 still rolling the other way and braking first. Drive flips it
-	// with 5 m/s of hysteresis; the constructor starts it at 1.
+	// +0x224: 1 when the car is moving the way `desired` asks (reverse for a
+	// negative speed), 0 while it is still rolling the other way and braking
+	// first. Changes with 5 m/s of hysteresis.
 	int   dirState;
 
 	int   carClass;     // 0 (quickest) .. 3, picks the grip and braking figures
@@ -146,76 +107,60 @@ typedef struct {
 	AiPidError    throttleSpeed;
 	float clock;          // WorldTimer, seconds: what `steer` tunes by
 	float airSince;       // +0x23C: when the front wheels left the ground, < 0 on it
-	// Set by the caller after aidriver_init. Drive's steering limits differ
-	// for an SUV (Car +0xC's FECarRecord +0x88A) on the PhysicsMover, and on
-	// a Street X track (g_tweakIsShortTrackRace) on any other mover.
+	// Set by the caller after aidriver_init; they pick the steering limits:
+	// an SUV on the PhysicsMover, a Street X track on any other mover.
 	bool  suv;
 	bool  shortTrack;
-	// A traffic car's movement and control modes, as GetMovementIndex
-	// (0x8001FA8C) reads them off Car +0x28 / +0x24 (TASKS.md #316):
-	// `trafficMover` while it is on the TrafficMover (movement mode 2, the
-	// index 3 column), and `traffic` for its control mode 4, which puts it in
-	// the index 4 column on the MellowMover where a racer is in 0. Both false
-	// for a racer; set after aidriver_init.
+	// Which traffic driving style to use; both false for a racer. Set after
+	// aidriver_init. `trafficMover` while the car is on the TrafficMover,
+	// `traffic` for a traffic car on the MellowMover.
 	bool  trafficMover;
 	bool  traffic;
 } AiDriver;
 
-// CalculateCarClass (0x801C9780) with PerformanceClassRange {0, 273, 401, 500}:
-// the 0..10 measure is mapped back onto the fleet's own points range and
-// classed against those thresholds. `lo`/`hi` are cardb's Extrema pair.
+// The car's class, 0 (quickest) to 3, from its 0..10 performance measure. `lo` and
+// `hi` are the fleet's points range (cardb's Extrema pair) the measure is mapped
+// back onto (retail CalculateCarClass, 0x801C9780).
 int aidriver_car_class(float measure, float lo, float hi);
-// The same with its bool false: a raw measure, classed as it is -- what
-// RebuildPhysicsInfo stores in RidePhysicsInfo +0x04 and GetCarClass returns.
+// The same from a raw points figure, not a 0..10 measure.
 int aidriver_car_class_raw(float measure);
 
-// fSmoothCurvatureCarFriction / fSmoothCurvatureCarBraking for a class -- the
-// grip (in g) the speed profile corners on and the deceleration (m/s^2) its
-// braking pass uses.
+// A class's cornering grip (g) and braking (m/s^2), as the speed profile uses them.
 float aidriver_class_grip(int carClass);
 float aidriver_class_braking(int carClass);
 
 void aidriver_init(AiDriver* d, int carClass);
-// ZeroSteeringMemory + ZeroThrottleMemory (0x8001F8E8 / 0x8001FA28).
+// Forgets the steering and throttle history, for a car that has been moved or
+// reset (retail ZeroSteeringMemory + ZeroThrottleMemory, 0x8001F8E8 / 0x8001FA28).
 void aidriver_zero_memory(AiDriver* d);
-// ClearSteeringMemory (0x8001F9CC): the heading, lateral and blended errors
-// restart from what they are right now, at `steerTo`, so a change of target
-// does not arrive as a jump in the derivative. GetUnstuck's CleanUp.
+// Restarts the steering errors from what they are right now at `steerTo`, so a
+// change of target does not show up as a jump in the derivative (retail
+// ClearSteeringMemory, 0x8001F9CC).
 void aidriver_clear_steering(AiDriver* d, const CarSim* s);
 
-// CalcSteerToPoint's look-ahead, in metres: how far down the line the driver
-// aims. `speed` is the car's body-axis speed, m/s.
+// How far down the line the driver should aim, in metres. `speed` is in m/s
+// (retail CalcSteerToPoint).
 float aidriver_lookahead(const AiDriver* d, const CarSim* s, float speed);
 
-// PsychoDriver::Drive. Fills `out` with this frame's steering, throttle and
-// brake. `steerU16` is written here, which is what retail's Drive does to
-// CarDriver +0x1C4, so the caller hands `out->steerAngleU16` straight to
-// carsim with `out->steerIsAngle` set.
+// One frame of driving: fills `out` with steering, throttle and brake, ready to
+// hand to carsim (steerIsAngle is set) (retail PsychoDriver::Drive).
 void aidriver_drive(AiDriver* d, const CarSim* s, float dt, CarSimInput* out);
 
 // --------------------------------------------------------------------------
-// DriftDriver (#268 E step 5): the driver RaceCarController's constructor
-// (0x80027908) gives an AI racer (car type 3) in a drift (TheRaceParameters
-// +0x44) in place of a PsychoDriver. It does not race: it holds the car in a
-// slide down the line, its speed capped at 70 mph, and scores on its own
-// DriftManager (drift.c). Drive is 0x80021E78, SetSteeringClamp 0x80021D60;
-// the fields are at retail's offsets.
+// DriftDriver: drives an AI racer in a drift event, in place of a PsychoDriver. It
+// does not race: it holds the car in a slide down the line at up to 70 mph and
+// scores on its own DriftManager (drift.c). Drive is 0x80021E78; the field offsets
+// are retail's.
 //
-//   * Each frame the drive target gives two points down the line,
-//     aidrift_ahead's distances from the car (DriveTarget::InterpolatePoint):
-//     the first is steered at; with none (`p1` NULL) the car runs 10 m down
-//     its own heading (SteerStraightVector3D).
-//   * Under 10 mph, or with the point more than 120 degrees off the nose (90
-//     in reverse) or the speed asked below 0, it drives straight at the point
-//     on the speed error, backing round when the point is behind.
-//   * Otherwise it picks a slip angle -- the point's bearing off the
-//     direction of travel, more of it the faster, at most 45 to 70 degrees
-//     -- and steers the slip (GetYawAlways) onto it, damped by its rate; the
-//     e-brake comes on as the slip falls short of it at speed, and is the
-//     handbrake on the PhysicsMover once past 0.8; the throttle holds the
-//     speed asked, eased off the more the slip runs past 20 degrees.
-//   * On the start line (SetStartLineState, `mode` not 0) both pedals are
-//     down in neutral and the wheel straight.
+//   * Each frame it is given two points down the line, at aidrift_ahead's
+//     distances. It steers at the first; with none it runs straight ahead.
+//   * Under 10 mph, with the point far off the nose, or with a negative speed
+//     asked, it drives straight at the point, backing round if it is behind.
+//   * Otherwise it picks a slip angle from how far the point is off the direction
+//     of travel (more the faster, up to 45-70 degrees) and steers the slip onto
+//     it. The e-brake helps when the slip falls short, and the throttle holds the
+//     speed, easing off as the slip runs past 20 degrees.
+//   * On the start line (`mode` not 0) both pedals are down in neutral.
 typedef struct {
 	u16   steerU16;     // CarDriver +0x1C4, 65536 to the turn
 	int   gear;         // +0x1C8, GetDesiredGear: -1 the box's, 0 reverse, 1 neutral
@@ -230,61 +175,47 @@ typedef struct {
 } AiDriftDriver;
 
 void aidrift_init(AiDriftDriver* d);
-// SetDesiredSpeed (vtable +0x7C): at most 31.2919 m/s.
+// Sets the speed to hold, capped at 31.29 m/s (70 mph) (SetDesiredSpeed).
 void aidrift_set_desired(AiDriftDriver* d, float speed);
-// Drive's two InterpolatePoint distances, metres up the line from the car:
-// 15 to 30 m by the speed and how far (`lateral`, m) the car is off the line,
-// then 8 to 12 m.
+// The distances (m) down the line to take the two points at: the first 15 to 30 m
+// by speed and by how far (`lateral`, m) the car is off the line, the second 8 to 12.
 void aidrift_ahead(const CarSim* s, float lateral, float* d1, float* d2);
-// One frame: `p1` / `p2` are the line's points at aidrift_ahead's distances
-// (world XY; NULL for no drive target), `physicsMover` the car is on the
-// PhysicsMover (Car +0x28 == 1), not the MellowMover. Fills `out` as
-// aidriver_drive does (steerIsAngle, aiDriver, the gear).
+// One frame. `p1` / `p2` are the line's points at those distances (world XY, NULL
+// for no target); `physicsMover` says the car is on the PhysicsMover, the only
+// mover that gets the handbrake. Fills `out` as aidriver_drive does.
 void aidrift_drive(AiDriftDriver* d, const CarSim* s, float dt, const float* p1,
 	const float* p2, bool physicsMover, CarSimInput* out);
 
 // --------------------------------------------------------------------------
-// The speed profile: what a corner is worth, every few metres along a route.
+// The speed profile: how fast each stretch of a route can be driven, every few
+// metres along it.
 //
-// Retail bakes this into the Routes files with CurvaturePoint::
-// CalculateSpeedLimits (0x801FB694) -- GetSpeedLimitForCurvature over the
-// line's curvature, then ScrubSpeedLimitsBraking / Accelerating. The shipped
-// Bayview files carry 100 m/s on both racing lines, i.e. no limit, so the
-// cornering speed has to be computed the same way retail's tool computed it.
-// That is what this does.
+// Retail bakes this into the Routes files (CurvaturePoint::CalculateSpeedLimits,
+// 0x801FB694), but the shipped Bayview files carry 100 m/s everywhere, i.e. no
+// limit. So it is computed here the way retail's tool did: the speed each bend can
+// be taken at, then limited by what the car can brake and accelerate.
 //
-// It is measured along the racing line, which is what retail measures: a
-// CurvaturePoint is a point of the TrackRoute chain, taken at that point's own
-// driving-line offset, so the corner the limit describes is the corner the car
-// will actually take. Over the race route's spline instead -- which is what
-// this did before #272 -- the limits come off a line no car drives: on route
-// 4164 the spline cuts the walled median between two carriageways, so the AI
-// braked for a kink that is not on their road and ran wide where the road
-// really bends. Without a line (`line` NULL) it falls back to the spline.
+// It is measured along the racing line, not the race route's spline, which can cut
+// across a median or bend where the road does not. Without a line it falls back to
+// the spline.
 //
-// PORT: a sample is still indexed by how far along the *race route* it is, as
-// aispeed_at() is asked, rather than by arc length up the line itself -- the
-// two differ by the few per cent a lateral offset adds through a corner, and
-// every other part of the race (progress, standings, the pager) is measured
-// along the race route.
+// PORT: samples are indexed by distance along the race route, as the rest of the
+// race is, not by arc length along the line. The two differ by a few per cent.
 typedef struct AiSpeedProfile AiSpeedProfile;
 
-// Builds the profile for `r`, along `line` where there is one. `carClass`
-// picks fSmoothCurvatureCarFriction and fSmoothCurvatureCarBraking;
-// `topSpeed` caps it (TrackRouteManager::GetTopSpeed's role); `accel` is the
-// car's acceleration table, CARSIM_ACCEL_N samples over [0, `accelTop`] m/s
-// (carsim_accel_table), which the forward pass reads as retail's ScrubSpeeds
-// reads RidePhysicsInfo's (NULL for a fixed fallback). `grip` is the
-// slowest-cornering car's carsim_tyre_grip(), and caps the class's friction
-// where it is lower (0 for no cap). NULL when the route is NULL or has no
-// length. `log` may be NULL.
+// Builds the profile for `r`, along `line` where there is one. NULL when the route
+// is missing or too short.
+//   carClass    picks the grip and braking
+//   topSpeed    caps the limits, m/s
+//   accel       the car's acceleration table, CARSIM_ACCEL_N samples over
+//               [0, accelTop] m/s (carsim_accel_table); NULL for a fixed figure
+//   grip        caps the class's grip, 0 for no cap
+//   log         may be NULL
 //
-// PORT (TASKS.md #280, #398): retail's class friction is 2.8 to 3.7 g, and
-// carsim's PhysicsMover tyres hold 1.4 to 1.7. The cap was the tyres' while
-// the AI drove on the PhysicsMover; since it races on the MellowMover (cap
-// 4 g) the caller passes that cap, so a normal race plans on the class's
-// figure as retail does. Drag and street drift fields stay on the
-// PhysicsMover and pass carsim_tyre_grip().
+// PORT: retail plans on the class's 2.8 to 3.7 g, but carsim's PhysicsMover tyres
+// hold only 1.4 to 1.7, hence `grip`. Fields that stay on the PhysicsMover (drag and
+// street drift) pass carsim_tyre_grip(); the rest pass the MellowMover's 4 g cap,
+// which leaves the class's figure alone.
 AiSpeedProfile* aispeed_build(const RaceRoute* r, const AiLine* line, int carClass,
 	float topSpeed, const float* accel, float accelTop, float grip,
 	void (*log)(const char* msg));
@@ -294,15 +225,16 @@ void  aispeed_free(AiSpeedProfile* p);
 // samples. Wraps on a looped route.
 float aispeed_at(const AiSpeedProfile* p, float dist);
 
-// What a corner of curvature `curv` (1/m) is worth on the friction the
-// profile was planned on, and the braking it was scrubbed with (m/s^2): for a
-// path the profile does not cover, a fork's branch (TASKS.md #409).
+// For a path the profile does not cover, such as a fork's branch: the speed a corner
+// of curvature `curv` (1/m) can be taken at on the profile's grip, and the braking
+// (m/s^2) it was planned with.
 float aispeed_corner(const AiSpeedProfile* p, float curv);
-// Curvature (0x801FA46C) and GetSpeedLimitForCurvature (0x801FA2E4).
+// The building blocks: signed curvature (1/m) through three points, and the speed
+// limit for a curvature.
 float ai_curvature(const float a[2], const float b[2], const float c[2]);
 float ai_speed_for_curvature(float friction, float curv, float maxSpeed);
 float aispeed_braking(const AiSpeedProfile* p);
-// The friction its corners are planned on (futurepoints.c's FPCar).
+// The grip its corners are planned on, in g.
 float aispeed_friction(const AiSpeedProfile* p);
 
 // The slowest sample in the profile, for the load log.

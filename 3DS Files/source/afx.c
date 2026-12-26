@@ -1,5 +1,5 @@
-// The retail particle system for free roam's markers and smoke; see afx.h.
-// Every constant and every step below is SPEED2.EXE's unless a comment says
+// The retail particle system for markers, smoke, props and the purge; see afx.h.
+// Every constant and step below is SPEED2.EXE's unless a comment says
 // otherwise, and the comments name the addresses they were read from.
 #include "afx.h"
 #include "shaders.h"
@@ -10,6 +10,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+// The .nfsa pack: record sizes in bytes, as tools/afx_pack.py writes them.
 #define AFX_VERSION     1
 #define AFX_HDR_SIZE    36
 #define AFX_TEX_SIZE    16
@@ -22,8 +23,7 @@
 #define TEXFMT_RGB565   0
 #define TEXFMT_RGBA8    2
 
-// 0x488730: the particle pool is 1000 entries of 0x20 (300 at the lowest
-// detail setting, which the GameCube build does not have).
+// Particles alive at once, across every emitter (0x488730).
 #define AFX_POOL        1000
 #define AFX_NIL         0xFFFF
 // TriggerEmitter caps a particle's life at 60 s before storing it in 1/1024 s.
@@ -33,18 +33,15 @@
 #define AFX_MAX_SPAWNS  4096
 
 static void (*s_log)(const char*) = NULL;
-// #521: a 3DS-only cap on one particle's on-screen size, in 240-line pixels
-// (0 = only the template's). Near a marker its haze stacks ~22 screens of
-// blended fill (7-8 ms on the New 3DS), but a cap shrinks the ring up close:
-// the user (2026-11-11), seeing 128 px: "Circle is a little small, shouldn't
-// it look normal?" -- so it ships off (AFX_SCREEN_CAP_3DS 0), DbgAfxCap only.
+// Debug cap on one particle's on-screen size (afx_set_screen_cap). A marker's
+// haze stacks many screens of blended fill up close, but capping it shrinks the
+// ring too, so it ships off.
 static float s_screenCap = 0.0f;
 void afx_set_screen_cap(float px) { s_screenCap = px > 0.0f ? px : 0.0f; }
-// #521: the faint-particle skip and the zero-alpha test below, off for the
-// tour's "fxold" step.
+// The faint-particle skip and the zero-alpha test in afx_draw.
 static bool s_lean = true;
 void afx_set_lean(bool on) { s_lean = on; }
-// g_ParticleSystemEnable (#326): afx_set_particles().
+// afx_set_particles().
 static bool s_particlesOn = true;
 
 void afx_set_log(void (*sink)(const char* msg)) { s_log = sink; }
@@ -88,7 +85,7 @@ static float rndRange(float range, u32* seed) {
 	return rnd(*seed) * range;
 }
 
-// 0x43c370 / 0x43c2b0 take a 16-bit angle.
+// Cosine and sine of a 16-bit angle (0x43c370 / 0x43c2b0).
 static inline float cosU(u16 a) { return cosf((float)a * (6.28318531f / 65536.0f)); }
 static inline float sinU(u16 a) { return sinf((float)a * (6.28318531f / 65536.0f)); }
 
@@ -101,7 +98,8 @@ static inline u16 coneAngle(u32 s, float spread) {
 
 // ---------------------------------------------------------------- the data
 
-// AcidEmitterData's runtime prefix, as afx_pack.py stores it.
+// An emitter template: AcidEmitterData's runtime fields, with their offsets in
+// the record. A "...Rand"/"...Frac" is the part of the value left to chance.
 typedef struct {
 	u8    cone;          // +0x18  0: random rotation about all three axes
 	u8    ubits, vbits;  // +0x19  atlas cells, log2 across and down
@@ -128,7 +126,7 @@ typedef struct {
 	u32   posType;                             // +0x5c  CarRenderInfo position list
 	float color[16];                           // +0x100 RGBA cubic over life
 	float size[16];                            // +0x140 x size, y spin
-	u16   tex;
+	u16   tex;                                 // AFX_NO_TEX = never drawn
 } AfxTmpl;
 
 // A particle, 0x20 bytes in retail; the list links shrink to one index here.
@@ -152,23 +150,23 @@ typedef struct {
 	const AfxTmpl* t;
 	u32   cond;           // +0x2c
 	float m[16];          // +0x40  rows: x, y, z axes, position
-	float inherit[3];     // +0x80
-	float timer;          // +0x14
-	float next;           // +0x18
+	float inherit[3];     // +0x80  velocity handed to the particles
+	float timer;          // +0x14  s left in the current on/off period, 0 = none
+	float next;           // +0x18  s until the next spawn
 	u32   seed;           // +0x24
-	s16   hold;           // +0x28
+	s16   hold;           // +0x28  nonzero: spawns are drawn but not stored
 	u8    state;          // +0x10  1 = emitting, 3 = fired by afx_burst only
 	// +0x30: the colour cubic the particles are drawn with, NULL for the
 	// template's -- a car's purge override (afx_burst).
 	const float* color;
-	bool  used;
+	bool  used;           // emitting; false with holder set = particles living out
 	bool  holder;
 	// Fired for a car (afx_car_emitter): TriggerEmitter's Car*, which the
 	// holder keeps (+0x10) and DoTimeStep drags +0x1e templates' particles
 	// along by. Its velocity is `inherit`, kept current by the caller.
 	bool  car;
-	u16   head[2], tail[2], count[2];
-	s16   hPrev, hNext;
+	u16   head[2], tail[2], count[2];   // particle lists: billboards, oriented
+	s16   hPrev, hNext;                 // the holder list, by emitter index
 } AfxEmitter;
 
 typedef struct {
@@ -177,6 +175,7 @@ typedef struct {
 	float uv[2];
 } AfxVert;
 
+// Consecutive quads on one texture: one draw call.
 typedef struct {
 	u16 firstQuad, quads, tex;
 } AfxRun;
@@ -185,37 +184,37 @@ struct Afx {
 	int         nTex, nTmpl, nInst;
 	C3D_Tex*    tex;
 	bool*       texValid;
-	u8*         texBlend;
+	u8*         texBlend;     // alphaBlendType, 2 = additive
 	AfxTmpl*    tmpl;
 	u8          groupCount[AFX_SLOTS];
 	u16         groupTmpl[AFX_SLOTS][AFX_GROUP_MAX];
 	bool        slotActive[AFX_SLOTS];
 	float       slotPos[AFX_SLOTS][3];
-	// The props' groups, after the slots' in the file.
+	// The props' groups, which follow the slots' in the file.
 	int         nProp;
 	u32*        propHash;
 	u8*         propCount;
 	u16       (*propTmpl)[AFX_GROUP_MAX];
 	int         nEm;          // placed, AFX_GROUP_MAX per slot, then AFX_ATTACH
-	int         attachBase;
+	int         attachBase;   // first of the AFX_ATTACH emitters
 	AfxEmitter* em;
-	s16         hHead, hTail;
-	u32         cond;
-	u32         cond2;        // a second name on the list (#381), 0 for none
-	u16         freeHead;
-	int         live;
+	s16         hHead, hTail; // the holder list, which is the draw order
+	u32         cond;         // the scenery condition that is on
+	u32         cond2;        // a second one, 0 for none
+	u16         freeHead;     // free particles, chained through next
+	int         live;         // particles in use
 	AfxParticle pool[AFX_POOL];
-	AfxVert*    vbuf[2];
+	AfxVert*    vbuf[2];      // double-buffered: the GPU still reads last frame's
 	u16*        ibuf;
 	AfxRun*     runs;
 	int         frame;
-	int         lastQuads;    // debug (#317): what the last afx_draw() put up
-	float       lastArea;     // debug (#521): those quads' summed screen area, px^2
+	int         lastQuads;    // debug: what the last afx_draw() put up
+	float       lastArea;     // debug: those quads' summed screen area, px^2
 };
 
 // ------------------------------------------------------------------ shader
 
-static DVLE_s*         s_dvle;   // the shared blob\'s (shaders.h, #352)
+static DVLE_s*         s_dvle;   // the shared blob's (shaders.h)
 static shaderProgram_s s_prog;
 static int             s_uMvp = -1;
 static bool            s_ready;
@@ -240,6 +239,7 @@ static bool initShader(void) {
 
 // -------------------------------------------------------------------- load
 
+// Little-endian reads from a raw record.
 static u32 rd32(const u8* p, u32 off) {
 	return (u32)p[off] | ((u32)p[off + 1] << 8) | ((u32)p[off + 2] << 16) |
 	       ((u32)p[off + 3] << 24);
@@ -256,6 +256,7 @@ static float rdf(const u8* p, u32 off) {
 	return f;
 }
 
+// Unpacks one template record.
 static void parseTmpl(AfxTmpl* t, const u8* r) {
 	t->cone       = r[0x18];
 	t->ubits      = r[0x19] & 7;
@@ -302,8 +303,8 @@ static void parseTmpl(AfxTmpl* t, const u8* r) {
 
 static bool isPow2(u32 v) { return v && !(v & (v - 1)); }
 
-// The texture chain at `off` past the pixel base, the way model3d.c uploads a
-// car's: one C3D_TexLoadImage per level, already tiled by the packer.
+// Loads texture i from its table entry `e`: a mip chain already tiled by the
+// packer, uploaded one level at a time.
 static bool loadTex(Afx* a, int i, FILE* f, u32 pixOff, u32 fileSize,
 		const u8* e) {
 	u16 w = rd16(e, 4), h = rd16(e, 6), fld = rd16(e, 8);
@@ -421,6 +422,7 @@ Afx* afx_open(const char* path) {
 		return NULL;
 	}
 
+	// The records: textures, templates, then the slots' and props' groups.
 	int texOk = 0;
 	for (int i = 0; i < nTex; i++) {
 		a->texValid[i] = loadTex(a, i, f, pixOff, fileSize,
@@ -453,6 +455,7 @@ Afx* afx_open(const char* path) {
 		}
 	}
 
+	// The free list, and an index buffer of two triangles per quad.
 	a->hHead = a->hTail = -1;
 	for (int i = 0; i < AFX_POOL; i++)
 		a->pool[i].next = (u16)(i + 1 < AFX_POOL ? i + 1 : AFX_NIL);
@@ -516,8 +519,8 @@ void afx_close(Afx* a) {
 
 // --------------------------------------------------------------- emitters
 
-// The on/off period for the state an emitter is entering, randomised by its
-// fraction the way 0x48bc50 does it: period - frac*period + rand(frac*period).
+// Length of the on or off period an emitter is entering, with its random part
+// (0x48bc50): period - frac*period + rand(frac*period).
 static float emitterPeriod(AfxEmitter* e) {
 	const AfxTmpl* t = e->t;
 	float period = e->state == 1 ? t->onTime : t->offTime;
@@ -528,8 +531,8 @@ static float emitterPeriod(AfxEmitter* e) {
 	return rndRange(span, &e->seed) + (period - span);
 }
 
-// 0x48bc50, the list add: seed the emitter off the global stream if it has no
-// word of its own yet, and start its first on (or off) period.
+// Readies a filled-in emitter to run: seeds it off the global stream if it has
+// no word of its own yet and starts its first period (0x48bc50, the list add).
 static void addEmitter(Afx* a, AfxEmitter* e) {
 	(void)a;
 	if (e->seed == 0)
@@ -541,6 +544,7 @@ static void addEmitter(Afx* a, AfxEmitter* e) {
 	e->hPrev = e->hNext = -1;
 }
 
+// Puts emitter ei at the end of the holder list, so its particles get drawn.
 static bool newHolder(Afx* a, int ei) {
 	AfxEmitter* e = &a->em[ei];
 	e->holder = true;
@@ -556,8 +560,8 @@ static bool newHolder(Afx* a, int ei) {
 	return true;
 }
 
-// The holder goes, and every particle still in it (0x494690 when a trigger
-// slot is cleared; otherwise the lists are already empty).
+// Takes an emitter off the holder list and frees any particles still in it
+// (0x494690).
 static void freeHolder(Afx* a, int ei) {
 	AfxEmitter* e = &a->em[ei];
 	if (!e->holder)
@@ -585,12 +589,9 @@ static void freeHolder(Afx* a, int ei) {
 	e->holder = false;
 }
 
-// RotX/RotY/RotZ about a 3x3 held as rows, row-vector convention (v' = v M),
-// each applied after what M already does. Checked against SPEED2.EXE (#242):
-// 0x5BACF0 / 0x5BADA0 / 0x5BAE60 (its matrix from 0x5BAC90) build exactly
-// these R from cos 0x43C370 and sin 0x43C2B0, and multiply out = M x R
-// (0x63CEDB); TriggerEmitter's cone-0 arm calls them X, Y, Z off the three
-// draws in order on the identity.
+// Rotates M about one axis by a 16-bit angle: M = M x R, a 3x3 held as rows
+// with row vectors (v' = v M). The R's are retail's RotX/RotY/RotZ (0x5BACF0 /
+// 0x5BADA0 / 0x5BAE60).
 static void rotPost(float M[9], int axis, u16 ang) {
 	float c = cosU(ang), s = sinU(ang);
 	float R[9] = { 1, 0, 0, 0, 1, 0, 0, 0, 1 };
@@ -609,7 +610,9 @@ static void rotPost(float M[9], int axis, u16 ang) {
 	memcpy(M, o, sizeof(o));
 }
 
-// TriggerEmitter (0x491e50) for one emitter and one step.
+// Spawns the particles one emitter owes for a step of dt seconds (TriggerEmitter
+// 0x491e50). A negative dt is a burst of -dt seconds' worth, whatever the
+// emitter's state. The order of the random draws is retail's and matters.
 static void triggerEmitter(Afx* a, int ei, float dt, const float view[3]) {
 	AfxEmitter* e = &a->em[ei];
 	const AfxTmpl* t = e->t;
@@ -656,6 +659,7 @@ static void triggerEmitter(Afx* a, int ei, float dt, const float view[3]) {
 		do {
 			tt -= interval;
 
+			// Direction.
 			float dir[3];
 			if (t->cone == 0) {
 				u32 s1 = xs(s), s2 = xs(s1), s3 = xs(s2);
@@ -681,6 +685,7 @@ static void triggerEmitter(Afx* a, int ei, float dt, const float view[3]) {
 				s = s2;
 			}
 
+			// Position: a random point in the template's box.
 			float p[3];
 			for (int k = 0; k < 3; k++) {
 				s = xs(s);
@@ -719,9 +724,9 @@ static void triggerEmitter(Afx* a, int ei, float dt, const float view[3]) {
 			if (life > AFX_MAX_LIFE)
 				life = AFX_MAX_LIFE;
 
-			// g_ParticleSystemEnable 0 (#326): TriggerEmitter still makes every
-			// draw, so the emitter's stream runs on, but stores the particle only
-			// for a template with +0x21 set.
+			// With particles off, retail still makes every draw, so the emitter's
+			// random stream runs on, but stores the particle only for a template
+			// with +0x21 set.
 			const bool gated = !s_particlesOn && !t->lowDetail;
 			if (e->hold == 0 && a->freeHead != AFX_NIL && !gated) {
 				u16 pi = a->freeHead;
@@ -748,6 +753,7 @@ static void triggerEmitter(Afx* a, int ei, float dt, const float view[3]) {
 				e->count[list]++;
 			}
 
+			// Time to the next one.
 			s = xs(s);
 			float rate = rnd(s) * rateR + rateB;
 			if (rate > 0.0f) {
@@ -777,7 +783,6 @@ void afx_set_condition(Afx* a, u32 hash, u32 also) {
 	}
 }
 
-// 0x602220.
 void afx_clear_trigger(Afx* a, int slot) {
 	if (!a || slot < 0 || slot >= AFX_SLOTS || !a->slotActive[slot])
 		return;
@@ -789,9 +794,8 @@ void afx_clear_trigger(Afx* a, int slot) {
 	a->slotActive[slot] = false;
 }
 
-// 0x6054b0: a fresh copy of each group member (0x48b830 zeroes it, then takes
-// the data and the matrix), with identity orientation at `pos`, state 1, no
-// condition and no inherited velocity.
+// Retail 0x6054b0. The new copies get identity orientation, no condition and no
+// inherited velocity.
 void afx_set_trigger(Afx* a, int slot, const float pos[3]) {
 	if (!a || slot < 0 || slot >= AFX_SLOTS)
 		return;
@@ -821,9 +825,8 @@ void afx_set_trigger(Afx* a, int slot, const float pos[3]) {
 		a->groupCount[slot]);
 }
 
-// Smokeable::Init's copies (afxCopyEmitter 0x800C0BFC, state 1) started by
-// AddAutoEmitter (0x800C1208): each in a free prop emitter, one whose
-// particles from an earlier prop are gone too.
+// Takes only free slots whose earlier particles are gone too: a detached
+// emitter's holder still needs its entry.
 int afx_attach(Afx* a, u32 group, const float m[16], s16 out[AFX_PROP_EMITTERS]) {
 	if (!a || !group)
 		return 0;
@@ -850,8 +853,6 @@ int afx_attach(Afx* a, u32 group, const float m[16], s16 out[AFX_PROP_EMITTERS])
 	return n;
 }
 
-// ServiceEmitters (0x801D4418): the matrix and the velocity the particles
-// inherit (+0x40, +0x80).
 void afx_attach_move(Afx* a, s16 h, const float m[16], const float vel[3]) {
 	if (!a || h < a->attachBase || h >= a->nEm || !a->em[h].used)
 		return;
@@ -862,9 +863,8 @@ void afx_attach_move(Afx* a, s16 h, const float m[16], const float vel[3]) {
 		memcpy(e->inherit, vel, sizeof(e->inherit));
 }
 
-// RemoveAutoEmitter (0x800C1398) with RemoveReferencesToEmitter (0x800C15F0):
-// the emitter goes and its particles stay, aged and drawn through the holder
-// until the last one dies.
+// The emitter goes and its particles stay, aged and drawn through the holder
+// until the last one dies (RemoveAutoEmitter 0x800C1398).
 void afx_detach(Afx* a, s16 h) {
 	if (!a || h < a->attachBase || h >= a->nEm)
 		return;
@@ -879,9 +879,8 @@ u32 afx_tmpl_pos_type(const Afx* a, int tmpl) {
 	return a && tmpl >= 0 && tmpl < a->nTmpl ? a->tmpl[tmpl].posType : 0;
 }
 
-// afxCopyEmitter (Speed.elf 0x800C0BFC) into a CarRenderInfo effect list: the
-// copy keeps the template's zeroed state, so DoTimeStep never emits it on its
-// own; CarRenderInfo::TriggerEffect fires it (afx_burst).
+// State 3 keeps afx_update from ever emitting it by itself (afxCopyEmitter,
+// Speed.elf 0x800C0BFC).
 s16 afx_car_emitter(Afx* a, int tmpl) {
 	if (!a || tmpl < 0 || tmpl >= a->nTmpl)
 		return -1;
@@ -901,9 +900,7 @@ s16 afx_car_emitter(Afx* a, int tmpl) {
 	return -1;
 }
 
-// CarRenderInfo::TriggerEffect (Speed.elf 0x80238A78) for one copy at one
-// position: the emitter's matrix and inherited velocity set, then
-// TriggerEmitter with the step negated -- one burst whatever the state.
+// Retail CarRenderInfo::TriggerEffect (Speed.elf 0x80238A78).
 void afx_burst(Afx* a, s16 h, const float m[16], const float vel[3], float intensity,
 		const float* color, const float view[3]) {
 	if (!a || h < a->attachBase || h >= a->nEm || !a->em[h].used || !(intensity > 0.0f))
@@ -916,7 +913,7 @@ void afx_burst(Afx* a, s16 h, const float m[16], const float vel[3], float inten
 	triggerEmitter(a, h, -intensity, view);
 }
 
-// DoTimeStep (0x492e10).
+// Retail DoTimeStep (0x492e10): emitters first, then every live particle.
 void afx_update(Afx* a, float dt, const float view[3]) {
 	if (!a || !(dt > 0.0f))
 		return;
@@ -938,6 +935,7 @@ void afx_update(Afx* a, float dt, const float view[3]) {
 		}
 	}
 
+	// Age and move the particles. Life counts in 1/1024 s.
 	const int dtTicks = (int)(dt * 1024.0f);
 	for (s16 h = a->hHead; h >= 0; ) {
 		AfxEmitter* e = &a->em[h];
@@ -946,10 +944,9 @@ void afx_update(Afx* a, float dt, const float view[3]) {
 		const int fpsTicks = t->fps ? (int)(1024.0f / (float)t->fps) : 0;
 		const int cellMask = (1 << (t->ubits + t->vbits)) - 1;
 		const float negG = -t->gravity, drag = t->drag;
-		// DoTimeStep (0x800C2634): a template with +0x1e set, held for a car
-		// and inheriting at all (+0x54 > 0), has every particle carried this
-		// step by the car's velocity times its own inherit fraction -- the
-		// nitrous flame stays at the exhaust however fast the car goes.
+		// A +0x1e template held for a car carries its particles along by the car's
+		// velocity times their own inherit fraction (0x800C2634), so the nitrous
+		// flame stays at the exhaust however fast the car goes.
 		const bool withCar = t->carInherit && e->car && t->inherit > 0.0f;
 		for (int l = 0; l < 2; l++) {
 			u16 prev = AFX_NIL;
@@ -1012,14 +1009,13 @@ static const float kAspect[4][2] = {
 	{ 1.0f, 1.0f }, { 1.0f, 0.5f }, { 0.5f, 1.0f }, { 0.0f, 0.0f }
 };
 
+// Evaluates n (up to 4) cubics at t; c holds the t^3, t^2, t and constant rows.
 static inline void cubic(float* out, const float* c, float t, int n) {
 	const float t2 = t * t, t3 = t2 * t;
 	for (int i = 0; i < n; i++)
 		out[i] = t3 * c[i] + t2 * c[4 + i] + t * c[8 + i] + c[12 + i];
 }
 
-// A debug probe (#317): up to `max` of emitter `h`'s particles, oldest first,
-// with their life fraction, colour and size as afx_draw() would draw them.
 int afx_last_quads(const Afx* a) { return a ? a->lastQuads : -2; }
 float afx_last_area(const Afx* a) { return a ? a->lastArea : 0.0f; }
 
@@ -1044,6 +1040,7 @@ int afx_probe(const Afx* a, s16 h, int max, float (*pos)[3], float* tl, float (*
 	return n;
 }
 
+// One corner of a quad: p + r * r0 + u * r1.
 static inline void putVert(AfxVert* v, const float p[3], float r0, float r1,
 		const float* r, const float* u, const u8 rgba[4], float tu, float tv) {
 	for (int k = 0; k < 3; k++)
@@ -1053,9 +1050,9 @@ static inline void putVert(AfxVert* v, const float p[3], float r0, float r1,
 	v->uv[1] = 1.0f - tv;   // the PICA's V runs up the texture
 }
 
-// RenderEffects (0x48bdf0): billboards for every holder, then the oriented
-// quads for every holder, holders in creation order and particles oldest
-// first. Consecutive holders on one texture share a draw.
+// Retail RenderEffects (0x48bdf0): billboards for every holder, then the
+// oriented quads for every holder, holders in creation order and particles
+// oldest first. Consecutive holders on one texture share a draw.
 void afx_draw(Afx* a, const C3D_Mtx* vp, const AfxView* view) {
 	if (!a || !a->live || !s_ready)
 		return;
@@ -1063,8 +1060,8 @@ void afx_draw(Afx* a, const C3D_Mtx* vp, const AfxView* view) {
 	a->lastQuads = -1;
 	int quads = 0, nRuns = 0;
 	float area = 0.0f;
-	// The per-emitter screen-size cap is in 480-line pixels on the PC; this
-	// measures the 240-line top screen.
+	// Screen sizes here are pixels of the 240-line top screen; the templates'
+	// maximum is in 480-line PC pixels, hence the halving below.
 	const float projScale = view->projScale;
 
 	for (int pass = 0; pass < 2; pass++) {
@@ -1086,9 +1083,9 @@ void afx_draw(Afx* a, const C3D_Mtx* vp, const AfxView* view) {
 			maxS *= 0.5f;
 			if (s_screenCap > 0.0f && maxS > s_screenCap)
 				maxS = s_screenCap;
-			// #521: what a particle adds is tex * colour * 2 * alpha; under
-			// half a step of the 8-bit screen it adds nothing, so it is not
-			// drawn (fill saved, the picture the same).
+			// A particle adds tex * colour * 2 * alpha; under half a step of the
+			// 8-bit screen that is nothing, so skipping it saves fill for the same
+			// picture.
 			const bool additive = a->texBlend[t->tex] == 2;
 			const float du = 1.0f / (float)(1 << t->ubits);
 			const float dv = 1.0f / (float)(1 << t->vbits);
@@ -1101,11 +1098,10 @@ void afx_draw(Afx* a, const C3D_Mtx* vp, const AfxView* view) {
 				float col[4], sz[2];
 				cubic(col, e->color ? e->color : t->color, tl, 4);
 				cubic(sz, t->size, tl, 2);
-				// The curve is R, G, B, A. The GameCube packs it that way
-				// (c0 << 24 | c1 << 16 | c2 << 8 | c3, a GXColor, Speed.elf
-				// 0x800c38b4), and so every event's marker matches its minimap
-				// colour. The PC packs c2 as red (0x48cbf0), which swaps red
-				// and blue: drag markers come out red, circuit ones pink.
+				// PORT: the curve is R, G, B, A, packed that way as on the GameCube
+				// (Speed.elf 0x800c38b4), so every marker matches its minimap
+				// colour. The PC (0x48cbf0) swaps red and blue: drag markers come
+				// out red, circuit ones pink.
 				u8 rgba[4];
 				for (int k = 0; k < 4; k++) {
 					float c = col[k] > 0.0f ? (col[k] < 255.0f ? col[k] : 255.0f) : 0.0f;
@@ -1194,9 +1190,8 @@ void afx_draw(Afx* a, const C3D_Mtx* vp, const AfxView* view) {
 	C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, s_uMvp, vp);
 
 	C3D_CullFace(GPU_CULL_NONE);
-	// #521: a texel the texture leaves at zero alpha adds nothing in either
-	// blend, so it is dropped before the blend's read-modify-write (the
-	// picture is the same; the marker haze's soft edges are mostly zero).
+	// A zero-alpha texel adds nothing in either blend, so drop it before the
+	// blend's read-modify-write.
 	C3D_AlphaTest(s_lean, s_lean ? GPU_GREATER : GPU_ALWAYS, 0);
 	// Tested against the street, never written: particles do not hide each
 	// other or anything drawn after them.
@@ -1206,12 +1201,9 @@ void afx_draw(Afx* a, const C3D_Mtx* vp, const AfxView* view) {
 	C3D_TexEnvSrc(env, C3D_Both, GPU_TEXTURE0, GPU_PRIMARY_COLOR, GPU_PRIMARY_COLOR);
 	C3D_TexEnvFunc(env, C3D_Both, GPU_MODULATE);
 	// Every PC world pixel shader is "mul r0, t0, v0; add r0.xyz, r0, r0":
-	// colour at twice texture times vertex, alpha not doubled. The PS2-era
-	// data relies on it (the smoke textures are mid grey). The alpha is full
-	// range on PC (#242: SFX_SMOKE_B_CS reaches 136, XETT_GLASSB 221, the
-	// rings and sparks 255, HEADLIGHTGLOW 254 -- a PS2 texture stops at 0x80),
-	// so the GameCube TEV's alpha doubling, made for its own data, is not
-	// wanted here.
+	// colour at twice texture times vertex, alpha not doubled. The data relies
+	// on it (the smoke textures are mid grey). The PC textures' alpha is full
+	// range, so the GameCube TEV's alpha doubling is not wanted here.
 	C3D_TexEnvScale(env, C3D_RGB, GPU_TEVSCALE_2);
 	for (int i = 1; i < 6; i++)
 		C3D_TexEnvInit(C3D_GetTexEnv(i));

@@ -1,25 +1,19 @@
 # Builds 3DS Files/NFSU2-3DS.cia (.elf/.3dsx/.smdh too).
 #
-# Why this script exists: the project lives under a path containing spaces
-# (at the least "3DS Files"), and devkitPro's Makefile template can't be
-# invoked from such a path -- GNU Make's $(notdir ...) is whitespace-list
-# based, so $(notdir $(CURDIR)) returns garbage and the top-level/recursive
-# build split in the Makefile breaks before any compiler even runs. The
-# workaround is to `subst` a temporary space-free drive letter onto
-# "3DS Files" and build from there. This script automates that: it maps the
-# drive, runs `make cia` inside devkitPro's own msys2 bash (which has
-# DEVKITPRO/DEVKITARM and PATH already set correctly), and always unmaps the
-# drive afterwards even if the build fails.
+# The project path contains spaces ("3DS Files" at the least), and devkitPro's
+# Makefile template can't handle that: GNU Make's $(notdir ...) splits on
+# whitespace, so the build breaks before a compiler runs. This script maps a
+# temporary space-free drive letter onto "3DS Files" with `subst`, runs
+# `make cia` there inside devkitPro's own msys2 bash (which has DEVKITPRO,
+# DEVKITARM and PATH set), and unmaps the drive again even if the build fails.
 #
 # Usage: powershell -ExecutionPolicy Bypass -File tools/build_cia.ps1
 #        ... -DriveLetter Y:   to force one particular mapping
 
 param(
-    # Left empty, the first free letter out of the candidate list below is
-    # taken. A letter is only used if `subst` does not already own it: another
-    # project on this machine keeps its own build drive mapped (Melee3DS holds
-    # Z:), and clobbering that would break whatever is building there. Before
-    # this, Z: was hardcoded and a run just aborted whenever that happened.
+    # Left empty, the first free letter from the candidate list below is taken.
+    # A letter `subst` already owns is never used: another project's build may
+    # be running on it.
     [string]$DriveLetter = ""
 )
 
@@ -33,10 +27,8 @@ if (-not (Test-Path $projectDir)) {
     throw "Project directory not found: $projectDir"
 }
 
-# A mapping onto this very folder is one a killed build (a tool timeout, a
-# closed window) never got to unmap in its `finally`. It used to sit there as a
-# stray drive in Explorer while the next build took the following letter (a
-# Z: and a Y: side by side, 2026-11-05), so it is dropped here first.
+    # A mapping onto this very folder was left by a build that was killed before
+    # its `finally` could unmap it. Drop it, or stray drives pile up in Explorer.
 foreach ($line in (& subst.exe)) {
     if ($line -match '^([A-Za-z]):\\: => (.+)$' -and
         $matches[2].Trim().TrimEnd('\') -ieq $projectDir.TrimEnd('\')) {
@@ -99,12 +91,12 @@ Set-Content -Path $stampPath -Value $driveLetter -Encoding ASCII
 # moves when that file is compiled -- so it is touched every build.
 (Get-Item (Join-Path $projectDir "source\buildstamp.c")).LastWriteTime = Get-Date
 
-# The 3DS's GPU freezes on a vertex shader output component left unwritten or
-# written twice, which Azahar draws (#327), so the build refuses one.
+# The 3DS's GPU freezes on a vertex shader output component that is left
+# unwritten or written twice, while Azahar draws it fine, so the build refuses
+# such a shader.
 #
-# Both scripts run from the repo root by a relative path: when the python on
-# PATH is devkitPro's msys2 one, it cannot open an absolute Windows path
-# ("C:\...\tools\x.py"), and the build died here before compiling anything.
+# Both scripts run from the repo root by a relative path: if the python on PATH
+# is devkitPro's msys2 one, it cannot open an absolute Windows path.
 $python = Get-Command python -ErrorAction SilentlyContinue
 if ($python) {
     Push-Location $root
@@ -128,8 +120,7 @@ if ($python) {
 }
 
 # The port is built and tested against libctru 2.4.1 (citro2d 1.6.0, citro3d
-# 1.7.1). Newer libctru has hung at boot before gfxInitDefault() (TASKS #61)
-# and a tester's CIA built on a current one came up black, so say so up front.
+# 1.7.1). Newer libctru has hung or shown a black screen at boot, so warn up front.
 $pacman = "C:\devkitPro\msys2\usr\bin\pacman.exe"
 if (Test-Path $pacman) {
     $ctru = (& $pacman -Q libctru 2>$null) -replace '^libctru\s+', ''

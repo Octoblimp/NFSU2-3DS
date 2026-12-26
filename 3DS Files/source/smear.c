@@ -1,59 +1,31 @@
-// The speed smear and its nitrous boost (TASKS.md #399): Speed.elf's
-// eMotionBlurEffect (0x801DC9B4), which eDisplayFrame runs over each player
-// view after the frame is captured (DrawSmear 2, the GameCube's
-// g_MotionBlurEnable). See smear.h.
+// The speed smear (motion blur) and its nitrous boost, from Speed.elf's eMotionBlurEffect
+// (0x801DC9B4). See smear.h.
 //
-// What it draws: the finished frame, captured, laid back over itself up to
-// six times, each copy pulled in from the screen's edges by its distance
-// along the camera's motion and blended in at its alpha -- a smear trailing
-// behind everything the camera is moving past. Its tuning, all Speed.elf's
-// .sdata / .data:
+// The finished frame is copied and laid back over itself up to six times. Each copy is
+// pulled in from the screen's edges along the camera's motion and blended in at its own
+// alpha, leaving a trail behind everything the camera moves past. It fades in with the
+// camera's speed.
 //
-//   SmearMinSpeed 3, SmearMaxSpeed 20  the camera's speed (m/s) the smear
-//                                      fades in over; under 1/255 of it
-//                                      nothing is drawn
-//   SmearMaxAlphaScale 1, SmearAlphaScale 0 (no override)
-//   SmearDistances {2.3, 6.4, 8.8, 11.4, 22, 40}, SmearAlphas {50, 35, 28,
-//   17, 8, 4} (the last two rewritten under nitrous), SmearSubStageEnable
-//   {1, 1, 1, 1, 0, 0} (the last two on under nitrous)
-//   SmearDistanceMultiplier 1.2, SmearInvert 1, num_smears 6
-//   SmearR/G/B 130, Rsub/Gsub/Bsub -10/-10/-28 (each copy under nitrous is
-//   10, 10 and 28 brighter than the last)
-//   NOStimer 15, SmearDistModNOS 4, SmearNOSAlphaBonus 1.5
+// Nitrous (retail's ScreenEffectDB effect 1) ramps a counter up while the bottle burns and
+// down after. Along that ramp the copies spread further apart and get stronger, the last
+// two copies fade in, and each copy is a little brighter than the one before.
 //
-// The nitrous look (ScreenEffectDB effect 1, which UpdateAllScreenEmotion
-// 0x8020CB6C adds with palette effect 0 while the player's bottle burns and
-// is not a blow-off) ramps a counter up 2 a frame to NOStimer and, once it
-// goes, down 1 a frame; while it is not 0 the distances are scaled by 2 up
-// to SmearDistModNOS (4) along it, the alphas by SmearNOSAlphaBonus, the
-// last two copies fade in to 8 and 4 along it, and the copies take the
-// brightening colours.
+// Each copy shows the frame's luminance (0.257 R + 0.504 G + 0.098 B + 16/255) times the
+// copy's colour. Its quad, in the GameCube's 640x480 view, is
+//   left   X0 + (x + z) D    right   X1 + (x - z) D
+//   top    Y0 + (y + z) D    bottom  Y1 + (y - z) D
+// where (x, y, z) is the camera's unit velocity in its own frame and D the copy's distance.
+// Straight ahead, the copies shrink to the middle; sideways or vertical drift slides them.
 //
-// The capture is CaptureEFB(&DAT_803e19e8, 0, 1, GX_TF_I8): the frame's
-// luminance, which the TEV (psMotionBlur 0x801E4F8C) multiplies by the
-// copy's colour, the alpha the copy's own, blended SRC_ALPHA /
-// INV_SRC_ALPHA (eViewPlatInterface::Render's 0x66). The EFB copy's Y is
-// the GameCube's: 0.257 R + 0.504 G + 0.098 B + 16/255.
-//
-// The quad (in the view's 640x480): left X0 + (x + z) D, right X1 + (x - z) D,
-// top Y0 + (y + z) D, bottom Y1 + (y - z) D, where (x, y, z) is the camera's
-// velocity in its own frame, unit length, and D the copy's distance times
-// the multipliers; the texture covers the whole screen on it. Moving
-// straight ahead the copy shrinks to the middle, so each point of the screen
-// trails a ghost of itself back towards where it came from; a sideways or
-// vertical drift slides the copies with it. PORT: the frame here is x right,
-// y down the screen, z ahead -- the one that keeps all three trailing, which
-// SmearInvert 1 was set for; the GameCube's 640x480 is scaled to the 400x240
-// screen per axis.
-//
-// PORT, the rest:
-// - The capture is the eye's colour buffer copied raw (TextureCopy) into the
-//   frontend's scene buffer (fe_post.h), idle while the world draws; the
-//   luminance is the TEV's, from the RGBA8 copy.
-// - The ramp counts the GameCube's frames (30 a second) in seconds, so it
-//   takes as long as there at any frame rate.
-// - The camera's velocity is its eye's move over the frame; a move of more
-//   than SMEAR_CUT_M in a frame is a cut, not motion.
+// PORT:
+// - The frame here is x right, y down the screen, z ahead, and 640x480 is scaled to
+//   400x240 per axis.
+// - The capture is a raw copy of the eye's colour buffer into the frontend's scene buffer
+//   (fe_post.h), idle while the world draws. The TEV works out the luminance.
+// - The ramp counts the GameCube's 30 frames a second in real time, so it lasts as long at
+//   any frame rate.
+// - The camera's velocity is its eye's move over the frame; more than SMEAR_CUT_M in one
+//   frame is a camera cut, not motion.
 #include "smear.h"
 
 #include <math.h>
@@ -65,10 +37,11 @@
 #include "model3d.h"
 #include "shaders.h"
 
+// Retail's tuning, with its variable names (Speed.elf .sdata / .data).
 #define N_SMEARS        6
-#define NOS_TIMER       15.0f     // NOStimer
+#define NOS_TIMER       15.0f     // NOStimer: the nitrous ramp's top, in 30 fps frames
 #define GC_FPS          30.0f
-#define SMEAR_MIN_SPEED 3.0f
+#define SMEAR_MIN_SPEED 3.0f      // m/s; the smear fades in between these
 #define SMEAR_MAX_SPEED 20.0f
 #define SMEAR_MAX_ALPHA 1.0f      // SmearMaxAlphaScale
 #define SMEAR_DIST_MUL  1.2f      // SmearDistanceMultiplier
@@ -76,8 +49,10 @@
 #define SMEAR_DIST_NOS  4.0f      // SmearDistModNOS
 #define SMEAR_NOS_ALPHA 1.5f      // SmearNOSAlphaBonus
 #define SMEAR_RGB       130       // SmearR, SmearG, SmearB
-#define SMEAR_CUT_M     20.0f
+#define SMEAR_CUT_M     20.0f     // metres in one frame that count as a cut
 
+// The top screen's framebuffer (it is stored sideways), the capture texture around it, and
+// the view size the GameCube's distances are in.
 #define PANEL_W 240
 #define PANEL_H 400
 #define TEX_W   256
@@ -85,14 +60,15 @@
 #define GC_W    640.0f
 #define GC_H    480.0f
 
-static const float kDist[N_SMEARS] = { 2.3f, 6.4f, 8.8f, 11.4f, 22.0f, 40.0f };
-static const int kSub[3] = { -10, -10, -28 };   // Rsub, Gsub, Bsub
+static const float kDist[N_SMEARS] = { 2.3f, 6.4f, 8.8f, 11.4f, 22.0f, 40.0f };   // SmearDistances
+static const int kSub[3] = { -10, -10, -28 };   // Rsub, Gsub, Bsub: subtracted per copy, so brighter
 
 typedef struct {
 	float x, y;   // clip space
 	float u, v;   // 0..1 across the screen
 } SmearVert;
 
+// Vertex ring: three frames' worth, each with room for every copy in both eyes.
 #define RING_FRAMES 3
 #define RING_VERTS  (2 * N_SMEARS * 4)
 
@@ -101,7 +77,7 @@ static struct {
 	void (*log)(const char*);
 	shaderProgram_s prog;
 	int uMap0;
-	C3D_Tex tex;
+	C3D_Tex tex;            // the capture, a view of whichever buffer is in use
 	void* own;              // our buffer, when fe_post has none
 	bool ownVram;           // own is smear_world_buffer()'s VRAM
 	void* wide;             // the 800-row capture, 256x1024 in linear memory
@@ -111,12 +87,12 @@ static struct {
 
 	bool haveEye;
 	float lastEye[3];
-	float speedK;           // fVar7
-	float vel[3];           // the camera frame's unit velocity
-	// The nitrous ramp: r13-0x6614 and -0x6618.
-	int nosState;
-	float nosT;
-	bool look;              // iVar21
+	float speedK;           // how strong the smear is for the camera's speed, 0..1
+	float vel[3];           // the camera's unit velocity: x right, y down, z ahead
+	// The nitrous ramp.
+	int nosState;           // 0 off, 1 rising, 2 falling, 3 full
+	float nosT;             // 0..NOS_TIMER
+	bool look;              // draw with the nitrous look this frame
 	bool en4, en5;          // SmearSubStageEnable[4], [5]
 	float alpha45[2];       // SmearAlphas[4], [5]
 } s = { .alpha45 = { 8.0f, 4.0f } };
@@ -128,6 +104,7 @@ static void say(const char* m) {
 		s.log(m);
 }
 
+// Loads the shader and the vertex ring on first use; a failure is remembered.
 static bool init(void) {
 	if (s.tried)
 		return s.ready;
@@ -149,16 +126,13 @@ static bool init(void) {
 	return true;
 }
 
-// The capture's texture: the frontend's scene buffer (at least 256x512
-// RGBA8), or one of our own in linear memory without it.
+// Points s.tex at the buffer to capture into: the frontend's scene buffer (at least 256x512
+// RGBA8), or one of our own in linear memory without it. `rows` is the eye's height.
 //
-// PORT, the 800-wide top screen (stereo.h): its 800 rows go into a 256x1024
-// texture of their own, in linear memory, so the world's textures keep the
-// VRAM (the GPU samples linear memory as it does VRAM). 800 of 1024 is 400 of
-// 512, so every map of the capture (this file's, bleach.c's, trails.c's,
-// rain.c's lens) holds for both. With Resolution Auto the world's 400-row
-// frames (the 3-D up) use it too, its first 512 rows, and smear_world_buffer()
-// takes no VRAM: Light Trails' 800-row buffers have taken that already.
+// PORT: the 800-row top screen (stereo.h) uses a 256x1024 buffer in linear memory instead,
+// which leaves VRAM to the world's textures. 800 of 1024 is the same share as 400 of 512,
+// so everything that maps the capture (also bleach.c, trails.c and rain.c) works for both.
+// With Resolution Auto the 400-row frames use that buffer's first half too.
 static bool bindBuffer(u16 rows) {
 	void* data = NULL;
 	u16 texH = TEX_H;
@@ -217,7 +191,7 @@ void smear_update(bool on, float dt, const float eye[3], const float right[3],
 		return;
 	}
 
-	// The camera's velocity, and its speed factor (the SmearStage2 branch).
+	// The camera's velocity, and how strong the smear is at that speed.
 	float v[3] = { 0.0f, 0.0f, 0.0f };
 	if (s.haveEye && dt > 0.0f) {
 		const float d[3] = { eye[0] - s.lastEye[0], eye[1] - s.lastEye[1], eye[2] - s.lastEye[2] };
@@ -239,13 +213,13 @@ void smear_update(bool on, float dt, const float eye[3], const float right[3],
 		k = SMEAR_MAX_ALPHA;
 	s.speedK = k;
 	if (speed > 0.0f) {
-		// x right, y down the screen, z ahead (smear.c's PORT note).
+		// Into the camera's frame, y down the screen.
 		s.vel[0] = (v[0] * right[0] + v[1] * right[1] + v[2] * right[2]) / speed;
 		s.vel[1] = -(v[0] * up[0] + v[1] * up[1] + v[2] * up[2]) / speed;
 		s.vel[2] = (v[0] * fwd[0] + v[1] * fwd[1] + v[2] * fwd[2]) / speed;
 	}
 
-	// The nitrous ramp, eMotionBlurEffect's head, in the GameCube's frames.
+	// The nitrous ramp: up 2 a GameCube frame while it burns, down 1 after.
 	const float frames = dt * GC_FPS;
 	if (!nos) {
 		s.look = false;
@@ -282,15 +256,14 @@ void smear_update(bool on, float dt, const float eye[3], const float right[3],
 	}
 }
 
-// Screen (400x240, y down) to the top target's clip space: Mtx_OrthoTilt's
-// map, as citro2d projects the top screen.
+// Screen pixels (400x240, y down) to the top target's clip space, which is turned like the
+// panel (citro2d's Mtx_OrthoTilt).
 static void toClip(float sx, float sy, float* cx, float* cy) {
 	*cx = 1.0f - sy / 120.0f;
 	*cy = 1.0f - sx / 200.0f;
 }
 
-// TEV stage `id` with constant `rgba` (0xAABBGGRR); the alpha passes through
-// from `asrc`.
+// Sets TEV stage `id` with the constant `rgba` (0xAABBGGRR); its alpha comes from `asrc`.
 static C3D_TexEnv* stage(int id, GPU_COMBINEFUNC func, GPU_TEVSRC a, GPU_TEVSRC b,
 	GPU_TEVSRC c, GPU_TEVSRC asrc, u32 rgba) {
 	C3D_TexEnv* env = C3D_GetTexEnv(id);
@@ -303,15 +276,14 @@ static C3D_TexEnv* stage(int id, GPU_COMBINEFUNC func, GPU_TEVSRC a, GPU_TEVSRC 
 	return env;
 }
 
-// The capture: the eye's 240x400 colour buffer (240x800 wide), a tile row (8
-// lines of 240 RGBA8 pixels, 7680 bytes) at a time, into the texture's rows of
-// 256 (8192), queued after the commands so far; `target` bound again after it.
+// Copies the eye's colour buffer into s.tex and binds `target` again. It goes a tile row
+// (8 lines) at a time, the gap padding 240 pixels out to the texture's 256.
 static void capture(C3D_RenderTarget* target) {
 	const u32 rows = target->frameBuf.height;
 	const u32 line = PANEL_W * 8 * 4;
 	const u32 gap = (TEX_W - PANEL_W) * 8 * 4;
-	// #481: the copy submits the draws so far itself, unflushed; on the 3DS
-	// a running queue then reads the list before the cache has written it.
+	// The split must flush: the copy submits the draws so far without flushing them, and a
+	// real 3DS can then read the command list before the cache is written back.
 	C3D_FrameSplit(GX_CMDLIST_FLUSH);
 	C3D_SyncTextureCopy((u32*)target->frameBuf.colorBuf, GX_BUFFER_DIM(line >> 4, 0),
 		(u32*)s.tex.data, GX_BUFFER_DIM(line >> 4, gap >> 4), line * (rows / 8),
@@ -337,8 +309,8 @@ bool smear_draw(C3D_RenderTarget* target) {
 	if (s.ringUsed + N_SMEARS * 4 > RING_VERTS)
 		return false;
 
-	// The copy's colours and alphas, packed as the GameCube packs them (an
-	// OR, so the sixth copy's blue of 270 spills into its green).
+	// Each copy's colour and alpha, packed with ORs as the GameCube does: the sixth copy's
+	// blue of 270 spills into its green. Kept on purpose.
 	const float bonus = s.look ? SMEAR_NOS_ALPHA : 1.0f;
 	const float distK = s.look
 		? s.nosT * (SMEAR_DIST_NOS - SMEAR_DIST_BASE) / NOS_TIMER + SMEAR_DIST_BASE
@@ -358,10 +330,10 @@ bool smear_draw(C3D_RenderTarget* target) {
 		u32 c[3];
 		for (int j = 0; j < 3; j++)
 			c[j] = (u32)(SMEAR_RGB - (s.look ? i * kSub[j] : 0));
-		const u32 gx = alpha | c[2] << 8 | c[1] << 16 | c[0] << 24;   // RGBA, as GX
+		const u32 gx = alpha | c[2] << 8 | c[1] << 16 | c[0] << 24;   // GX order, to 0xAABBGGRR
 		rgba[n] = (gx >> 24) | ((gx >> 8) & 0xFF00u) | ((gx << 8) & 0xFF0000u) | (gx << 24);
 
-		// The quad in the GameCube's 640x480, then the screen's 400x240.
+		// The quad in the GameCube's 640x480, then scaled to 400x240.
 		const float D = kDist[i] * distK * SMEAR_DIST_MUL;
 		const float x = s.vel[0], y = s.vel[1], z = s.vel[2];
 		float l = (x + z) * D, t = (y + z) * D;
@@ -370,8 +342,8 @@ bool smear_draw(C3D_RenderTarget* target) {
 		b = t + fabsf(b - t);
 		const float sx[2] = { l * (400.0f / GC_W), r * (400.0f / GC_W) };
 		const float sy[2] = { t * (240.0f / GC_H), b * (240.0f / GC_H) };
-		// Strip order: (l,t) (r,t) (l,b) (r,b); each corner shows the screen
-		// corner it stands for.
+		// Strip order (l,t) (r,t) (l,b) (r,b); each corner shows the matching corner of
+		// the screen.
 		for (int k = 0; k < 4; k++) {
 			const int ix = k & 1, iy = k >> 1;
 			SmearVert* p = &q[n * 4 + k];
@@ -398,22 +370,21 @@ bool smear_draw(C3D_RenderTarget* target) {
 	C3D_BufInfo* bi = C3D_GetBufInfo();
 	BufInfo_Init(bi);
 	BufInfo_Add(bi, s.ring + s.ringFrame * RING_VERTS, sizeof(SmearVert), 2, 0x10);
-	// The screen's place in the texture: its 240 columns of 256 and its 400
-	// rows of 512 at the top (t = 1 is the buffer's first row); wide, its 800
-	// of 1024, the same share.
+	// The screen's part of the texture: 240 of its 256 columns and the top 400 of its 512
+	// rows (t = 1 is the buffer's first row). 800 of 1024 is the same share.
 	C3D_FVUnifSet(GPU_VERTEX_SHADER, s.uMap0, (float)PANEL_W / TEX_W, (float)PANEL_H / TEX_H,
 		0.0f, 1.0f - (float)PANEL_H / TEX_H);
 	C3D_CullFace(GPU_CULL_NONE);
 	C3D_AlphaTest(false, GPU_ALWAYS, 0);
 	C3D_DepthTest(false, GPU_ALWAYS, GPU_WRITE_COLOR);
-	model3d_post_pass_prime();   // #486: no fog on these quads, on hardware too
+	model3d_post_pass_prime();   // keeps the world's fog off these quads on real hardware
 	C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_SRC_ALPHA, GPU_ONE_MINUS_SRC_ALPHA,
 		GPU_ZERO, GPU_ONE);
 	C3D_ProcTexBind(0, NULL);
 	C3D_TexBind(0, &s.tex);
-	// The luminance: stage 0 t/2 + 1/2 (0x80 both), stage 1 the dot product
-	// with 1/2 + w/2 (DOT3 takes 4 (a - 1/2).(b - 1/2), which is t.w), stage 2
-	// + 16/255, stage 3 times the copy's colour, its alpha the copy's.
+	// Luminance in the TEV. DOT3 gives 4 (a - 1/2).(b - 1/2), so stage 0 makes t/2 + 1/2
+	// and stage 1 dots it with 1/2 + w/2, leaving t.w. Stage 2 adds 16/255 and stage 3
+	// multiplies by the copy's colour.
 	stage(0, GPU_MULTIPLY_ADD, GPU_TEXTURE0, GPU_CONSTANT, GPU_CONSTANT, GPU_CONSTANT,
 		0xFF808080u);
 	stage(1, GPU_DOT3_RGB, GPU_PREVIOUS, GPU_CONSTANT, GPU_CONSTANT, GPU_PREVIOUS,
@@ -423,7 +394,7 @@ bool smear_draw(C3D_RenderTarget* target) {
 	for (int i = 4; i < 6; i++)
 		C3D_TexEnvInit(C3D_GetTexEnv(i));
 	for (int i = 0; i < n; i++) {
-		// Stage 0 carries the copy's alpha down; stage 3 its colour.
+		// Stage 0 passes the copy's alpha down; stage 3 has its colour.
 		C3D_TexEnvColor(C3D_GetTexEnv(0), 0x00808080u | (rgba[i] & 0xFF000000u));
 		stage(3, GPU_MODULATE, GPU_PREVIOUS, GPU_CONSTANT, GPU_CONSTANT, GPU_PREVIOUS, rgba[i]);
 		C3D_DrawArrays(GPU_TRIANGLE_STRIP, first + i * 4, 4);

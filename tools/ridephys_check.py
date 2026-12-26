@@ -1,9 +1,9 @@
 # Builds and runs tools/ridephys_check.c on the PC: the port's own cardb.c,
-# perfdb.c and ridephys.c over GLOBALB.BUN, printing each player car's
-# performance measure against the one the game ships (stock and fully
-# upgraded) and its ACCELERATION / TOP SPEED / HANDLING ratings stock and with
-# every level-1/2/3 package fitted (TASKS.md #116). Needs a host gcc --
-# devkitPro's MSYS2 one is used if gcc is not on PATH.
+# perfdb.c and ridephys.c over GLOBALB.BUN. It prints each player car's
+# performance measure against the one the game ships (stock and fully upgraded),
+# and its ACCELERATION / TOP SPEED / HANDLING ratings stock and with every
+# level-1/2/3 package fitted. Needs a host gcc; devkitPro's MSYS2 one is used if
+# gcc is not on PATH.
 #
 # Usage: python tools/ridephys_check.py [--keep DIR]
 import argparse
@@ -31,7 +31,7 @@ def main():
         # libctru's <3ds.h> also brings in <stdbool.h>, which perfdb.h leans on.
         f.write(STUB_3DS_H + "#include <stdbool.h>\n#include <stddef.h>\n")
 
-    # perfdb.c asks the cheat table (#446); no codes are entered here.
+    # perfdb.c asks the cheat table; no codes are entered here.
     with open(os.path.join(out, "cheat_stubs.c"), "w", encoding="utf-8") as f:
         f.write("#include <stdbool.h>\n"
                 "bool cheats_perf_level(int level) { (void)level; return false; }\n"

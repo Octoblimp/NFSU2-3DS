@@ -1,15 +1,12 @@
-// A frontend room's picture, kept from one frame to the next (TASKS.md #319).
-// See fe_cache.h.
+// A frontend room's picture, kept from one frame to the next. See fe_cache.h.
 //
-// The copies are the transfer engine's TextureCopy, raw: a colour or depth
-// buffer is 8x8 tiles laid out row by row, so a buffer the same size and
-// format as the target is the target's bytes in the same order, and the copy
-// is one run of them -- handed over a tile row (8 lines of pixels) at a time,
-// with no gap. citro3d's C3D_SyncTextureCopy(), inside a frame, closes the
-// command list off and queues the copy after it, which is the order wanted
-// both ways: the room's commands before the copy taken of it, the copy put
-// back before what is drawn over it. Closing the list also flushes and
-// invalidates the GPU's framebuffer cache, so neither side reads stale tiles.
+// The copies are the transfer engine's raw TextureCopy between buffers of the
+// same size and format, handed over a tile row (8 lines of pixels) at a time.
+// Inside a frame, C3D_SyncTextureCopy() closes the command list off and queues
+// the copy after it, which is the order wanted both ways: the room's commands
+// before the copy taken of it, the copy put back before what is drawn over it.
+// Closing the list also flushes the GPU's framebuffer cache, so neither side
+// reads stale tiles.
 #include "fe_cache.h"
 
 #include <stdio.h>
@@ -25,7 +22,7 @@ typedef struct {
 } Slot;
 
 static Slot s_slot[FECACHE_SLOTS];
-static bool s_failed[FECACHE_SLOTS];
+static bool s_failed[FECACHE_SLOTS];   // no VRAM for this slot; not tried again
 
 static u32 depthPixelBytes(GPU_DEPTHBUF fmt) {
 	return fmt == GPU_RB_DEPTH16 ? 2 : fmt == GPU_RB_DEPTH24 ? 3 : 4;
@@ -38,8 +35,9 @@ static u32 colourPixelBytes(GPU_COLORBUF fmt) {
 // One copy, `bytes` in runs of `line`, queued after the commands so far.
 static void copy(const void* from, void* to, u32 bytes, u32 line) {
 	const u32 dim = GX_BUFFER_DIM(line >> 4, 0);
-	// #481: the copy submits the draws so far itself, unflushed; on the 3DS
-	// a running queue then reads the list before the cache has written it.
+	// The copy closes and submits the command list itself but does not flush it
+	// from the data cache; on hardware the GPU can then read stale commands and
+	// hang. So split and flush first.
 	C3D_FrameSplit(GX_CMDLIST_FLUSH);
 	C3D_SyncTextureCopy((u32*)from, dim, (u32*)to, dim, bytes, GX_TRANSFER_RAW_COPY(1));
 }
@@ -67,7 +65,7 @@ bool fecache_store(FeCacheSlot slot, C3D_RenderTarget* t, const FeCacheKey* key,
 	const u32 cb = C3D_CalcColorBufSize(fb->width, fb->height, fb->colorFmt);
 	const u32 db = C3D_CalcDepthBufSize(fb->width, fb->height, fb->depthFmt);
 	if (c->colour && (c->colourBytes != cb || c->depthBytes != db)) {
-		// Another target than the one it was made for: made again.
+		// The target is a different size from the one this was made for.
 		vramFree(c->colour);
 		vramFree(c->depth);
 		c->colour = c->depth = NULL;

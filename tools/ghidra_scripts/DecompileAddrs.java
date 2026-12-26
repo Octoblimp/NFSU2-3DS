@@ -9,7 +9,9 @@ import ghidra.program.model.symbol.Reference;
 import ghidra.program.model.symbol.ReferenceIterator;
 import java.io.PrintWriter;
 
-// Generic, parameterised headless helper -- no source edit needed per run.
+// Decompiles, disassembles or searches the current program, for reverse engineering
+// from the command line. Everything it does is chosen by environment variables, so
+// the script needs no edit between runs:
 //
 //   DECOMPILE_ADDRS  comma-separated hex addresses to decompile (function containing addr)
 //   DECOMPILE_ASM    comma-separated hex addresses to raw-disassemble instead
@@ -21,6 +23,7 @@ import java.io.PrintWriter;
 // See "Ghidra headless decompile recipe" in docs/formats/frontend-menu-re.md.
 public class DecompileAddrs extends GhidraScript {
 
+    // Parses a hex address, with or without the 0x.
     private Address addr(String s) {
         s = s.trim();
         if (s.startsWith("0x") || s.startsWith("0X")) s = s.substring(2);
@@ -113,9 +116,8 @@ public class DecompileAddrs extends GhidraScript {
                 if (s.trim().isEmpty()) continue;
                 Address a = addr(s);
                 Function f = currentProgram.getFunctionManager().getFunctionContaining(a);
-                // Code the analysis never reached (vtable-only entries on the
-                // PC): take the address as an entry point and define the
-                // function for this run. The project is opened -readOnly, so
+                // Code the analysis never reached (vtable-only entries on the PC):
+                // define the function here. The project is opened -readOnly, so
                 // nothing is saved.
                 boolean created = false;
                 if (f == null) {

@@ -1,4 +1,4 @@
-// Stage0StateManager -- see stage0.h for the retail layout and the machine.
+// The career prologue's state machine -- see stage0.h for the states.
 
 #include "stage0.h"
 
@@ -9,10 +9,8 @@
 
 static void dlog(const char* msg) { dbglog_line(NULL, msg); }
 
-// The one wait every timed state uses: 2.0f seconds, compared in retail
-// against (WorldTimer - stamp) * 0.00025f. Kept as seconds here because the
-// port's world tick is already in seconds; the 1/4000 tick count would be the
-// same number either way.
+// The one wait every timed state uses, in seconds. Retail compares the same 2.0
+// against (WorldTimer - stamp) * 0.00025f.
 #define STAGE0_WAIT 2.0f
 
 typedef struct {
@@ -28,6 +26,7 @@ typedef struct {
 
 static Stage0 s;
 
+// Moves to a state, restarts its clock and logs it.
 static void enter(int next)
 {
 	s.state = next;
@@ -37,23 +36,21 @@ static void enter(int next)
 	dlog(msg);
 }
 
-// Retail's per-state speech calls. Each one is
-// SpeechCmdCareer(CR_Event, CharId 0x20) into DoSpeechCall; here it is the
-// line the host-side decode resolved for exactly those parameters.
+// Starts one of the prologue's four voice lines. Retail makes each one with
+// SpeechCmdCareer(CR_Event, CharId 0x20) and DoSpeechCall.
 //
-// PORT: state 1 does not speak in retail -- it raises the phone
-// (FEngHud::TriggerStage0Intro -> EventIndicator::AddEvent(type 0x14, 2)) and
-// the phone widget starts Stage0Intro when the call is answered. The port has
-// no phone screen yet (#274 c), so the intro is started where the phone would
-// have started it. When the screen lands, move this call behind it.
+// PORT: in retail state 1 does not speak. It raises the phone
+// (FEngHud::TriggerStage0Intro -> EventIndicator::AddEvent(0x14, 2)), and the phone
+// widget starts Stage0Intro when the call is answered. Here the line starts together
+// with the phone.
 static void speak(SpeechLine line)
 {
 	speechPlay(line);
 }
 
-// CareerSpeech::Stage0IsSpeechDone (0x8018A998). A card with no speech set
-// never reports a line playing, so the machine walks through on its timers
-// instead of stalling -- which is why every state tests the wait as well.
+// Whether the current line has finished (retail CareerSpeech::Stage0IsSpeechDone,
+// 0x8018A998). Always true when the card has no speech files, so the machine then
+// runs on its timers instead of stalling.
 static bool speechDone(void)
 {
 	return !speechIsPlaying();
@@ -71,7 +68,7 @@ void stage0Reset(void)
 
 bool stage0NotifyBeginIntro(bool nisBusy)
 {
-	// 0x80130388: state 0 -> 1, but never over an NIS.
+	// Only from state 0, and never over an NIS.
 	if (s.state != 0 || nisBusy)
 		return false;
 	dlog("stage0: the prologue begins -- the car is not the player's yet");
@@ -87,9 +84,8 @@ void stage0Update(float dt)
 
 	switch (s.state) {
 	case 1:
-		// FEngHud::TriggerStage0Intro(hud, 2): the phone indicator goes up
-		// (stage0TakeIntroTrigger()). See speak()'s note -- the port starts
-		// the line here as well.
+		// The phone indicator goes up (stage0TakeIntroTrigger()), and the line
+		// starts with it; see speak().
 		s.phone = true;
 		speak(SPEECH_STAGE0_INTRO);
 		enter(2);
@@ -130,11 +126,10 @@ void stage0Update(float dt)
 	case 6:
 		if (waited() && speechDone()) {
 			enter(7);
-			// PlayerCareerState::RecalcUnlockedZones() and
-			// MaybeTargetGPSForShopEvent(bStringHash("DDAY_EVENT_A")). The
-			// recalc is implicit in the port: the world's trigger search is
-			// suppressed only while stage0HasControl(), and the car lot is
-			// a shop zone, which is why it is the one thing reachable.
+			// The GPS is pointed at the car lot (retail RecalcUnlockedZones() and
+			// MaybeTargetGPSForShopEvent(bStringHash("DDAY_EVENT_A"))). The recalc
+			// needs no call here: the world's trigger search is suppressed only
+			// while stage0HasControl().
 			s.gpsCarLot = true;
 			s.gpsCalls++;
 			dlog("stage0: GPS -> DDAY_EVENT_A (the car lot)");
@@ -143,9 +138,8 @@ void stage0Update(float dt)
 		break;
 
 	case 7:
-		// Retail calls Stage0IsSpeechDone here and throws the answer away --
-		// the result is never tested, unlike every other state. Kept as the
-		// discarded call it is.
+		// Retail calls Stage0IsSpeechDone here and ignores the answer, unlike in
+		// every other state. Kept.
 		(void)speechDone();
 		if (waited())
 			enter(8);
@@ -174,11 +168,8 @@ bool stage0HasControl(void)
 
 void stage0RelinquishControl(void)
 {
-	// 0x801303F4: state 9, SetInputMode(player, 2), RecalcUnlockedZones(),
-	// AddExternalMessage(hash("SMS_INSTRUCTION")), NotifySMSMessage(true, 1),
-	// MaybeTargetGPSForShopEvent(hash("DDAY_EVENT_A")). A skipped prologue
-	// lands in exactly the state a played-out one does, which is the whole
-	// point of repeating the SMS and the GPS target here.
+	// The SMS and the GPS target are repeated here so that a skipped prologue ends
+	// in the same state as one played to the end.
 	s.state = 9;
 	s.since = 0.0f;
 	s.smsRaised = true;
@@ -200,10 +191,8 @@ void stage0SetTutorialCompleted(void)
 	s.since = 0.0f;
 }
 
-// NotifyReadMessage (0x80130668) and NotifySMSDialogDismissed (0x80130674),
-// the two setters state 5 waits on. Both are a bare `store 1` in retail --
-// NotifyReadMessage even takes a hash it never looks at, because
-// SMSMessageQueue::NotifyReadMessage (0x8012C588) passes one.
+// The two setters state 5 waits on. Retail: SMS NotifyReadMessage (0x80130668, whose
+// hash argument it ignores) and NotifySMSDialogDismissed (0x80130674).
 void stage0NotifyReadMessage(void)
 {
 	s.gate[0] = true;
@@ -214,31 +203,26 @@ void stage0NotifySmsDialogDismissed(void)
 	s.gate[1] = true;
 }
 
-// ShowTelephone (0x801304D4), ShowMinimap (0x80130580), ShowGauges
-// (0x801305CC) and ShowCarLot (0x80130618). Each is the same shape: false
-// unless HasControl, then one test on the state. FEngHud::DetermineHudFeatures
-// (0x802158F8) reads them only while the prologue has control, where its
-// whole feature mask is these bits: ShowTelephone or ShowEngageEventThingy
-// the EventIndicator, ShowMinimap the minimap, ShowGauges the tach and turbo.
-// Everything else -- the bank, the nitrous, the speedo's neighbours -- is off
-// until HasControl goes false and the normal mask takes over (#274).
+// The HUD queries. While the prologue has control, FEngHud::DetermineHudFeatures
+// (0x802158F8) shows only what these allow: the phone or engage tab, the minimap, the
+// tach and turbo. Everything else (bank, nitrous, ...) stays off until HasControl
+// goes false. Retail: ShowTelephone 0x801304D4, ShowMinimap 0x80130580, ShowGauges
+// 0x801305CC, ShowCarLot 0x80130618.
 bool stage0ShowTelephone(void)
 {
 	return stage0HasControl() && s.state == 2;
 }
 
-// ShowEngageEventThingy (0x8013051C): past the phone, except while state 5
-// still waits with the instruction SMS already read -- the widget steps aside
-// for the reader.
+// Past the phone, except while state 5 waits with the instruction SMS already read:
+// the widget steps aside for the message reader (retail 0x8013051C).
 bool stage0ShowEngageEventThingy(void)
 {
 	return stage0HasControl() && s.state > 2 && !(s.state == 5 && s.gate[0]);
 }
 
-// The compares are `cmpwi state, 5` / `8` read back through the CR's GT bit
-// (rlwinm 30,31,31): greater than, not equal. So the minimap comes back at
-// state 6 and stays, and ShowGauges is never true under HasControl (9 is
-// not control) -- the gauges stay off for the whole prologue.
+// Retail's tests here are "greater than", not "equal": the minimap appears at state 6
+// and stays, and ShowGauges can never be true under control, so the gauges are off
+// for the whole prologue.
 bool stage0ShowMinimap(void)
 {
 	return stage0HasControl() && s.state > 5;

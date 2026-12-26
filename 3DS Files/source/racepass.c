@@ -1,3 +1,18 @@
+// Works out, when a race loads, which road signs its racers may follow. See racepass.h.
+// The functions follow retail's one for one; gps.c has the free-roam version of the same
+// code.
+//
+// The bits it works with:
+//   point: 0-10 route number, 11/18 posted for racers forward/back, 25/26 for traffic,
+//          27/28 for players, 29 close to the race
+//   route: 1 runs against the race, 6 relevant, 7 runs off an end of the race, 8 posted,
+//          9 traffic only, 10 closed to racers, 11 no clear direction, 12 a closed gate
+//          overlaps it
+//   sign:  0-3 type for racers and players, 4-7 type for traffic, 8-15 the file's original
+//          types, 18 which direction of travel it applies to, 23 the new route is driven
+//          the other way round, 26 corner sign
+//   sign types: 2 always taken, 3 dead end, 5 and 10 not taken, 7 ignored, 8 ignored by
+//          racers but always taken by players
 #include "racepass.h"
 #include "trackroute_int.h"
 
@@ -6,23 +21,22 @@
 #include <stdlib.h>
 #include <string.h>
 
-// See racepass.h. Function by function this is retail's; where gps.c already
-// carries the same function for free roam (#358) it is that code on this set.
 
 #define RPS_TYPES 3      // ePostednessType: 0 racers, 1 traffic, 2 players
 #define RPS_NUMS 2048    // route numbers, a point's bits 0-10
 #define SIGN_DEAD_END 3
 
+// The pass's working state. racepass_run() fills it in; it is only valid during the call.
 typedef struct {
 	TrackRouteSet* s;
 	const RaceRoute* rr;
 	int track;
 	bool loop;           // TrackPathManager +0x24 (0x803F448C)
-	float len;           // +0x18 (0x803F4480)
-	float rd;            // +0x20 (0x803F4488)
-	s16 byNum[RPS_NUMS];
+	float len;           // +0x18 (0x803F4480), the race's length in metres
+	float rd;            // +0x20 (0x803F4488), how far off the race still counts, metres
+	s16 byNum[RPS_NUMS]; // route number to index in the set, -1 none
 	u8* gone;            // signs sorted past the end of the list
-	const float (*gates)[4];
+	const float (*gates)[4];   // the race's closed barriers: x0, y0, x1, y1
 	int nGates;
 } Pass;
 
@@ -30,6 +44,7 @@ static Pass X;
 
 // --- points ---------------------------------------------------------------
 
+// Points are passed around as indices into the set, -1 for none.
 static TRPoint* P(int p) { return &X.s->pts[p]; }
 static TRRoute* RT(int r) { return &X.s->routes[r]; }
 static int ptRoute(int p) { return P(p)->route; }
@@ -39,7 +54,7 @@ static int ptNext(int p) {
 	const TRRoute* r = RT(ptRoute(p));
 	return p + 1 < r->first + r->count ? p + 1 : -1;
 }
-// GetRelativePoint (0x801F7D88): the next point for true, the previous for false.
+// The next point for true, the previous for false (retail GetRelativePoint, 0x801F7D88).
 static int ptRel(int p, bool fwd) { return fwd ? ptNext(p) : ptPrev(p); }
 static float ptLen(int p) { return P(p)->len; }
 static float ptLenBack(int p) {
@@ -51,7 +66,7 @@ static void ptSetBit(int p, int b, bool v) {
 	P(p)->bits = (P(p)->bits & ~(1u << b)) | ((v ? 1u : 0u) << b);
 }
 
-// GetNumSignposts / GetSignpost: the point's slots, less any sorted past the end.
+// Fills `out` with the point's signs, less any the pass has dropped; returns how many.
 static int ptSigns(int p, int out[2]) {
 	int n = 0;
 	for (int i = 0; i < 2; i++) {
@@ -70,7 +85,8 @@ static void rSet(int r, int b, bool v) {
 	RT(r)->bits = (RT(r)->bits & ~(1u << b)) | ((v ? 1u : 0u) << b);
 }
 static int routeOfNum(int n) { return n >= 0 && n < RPS_NUMS ? X.byNum[n] : -1; }
-// IsExcludedOnTrack (0x801F8648) / IsIncludedOnTrack (0x801F8678).
+// Whether the route is barred from, or listed for, this track (retail IsExcludedOnTrack
+// 0x801F8648, IsIncludedOnTrack 0x801F8678).
 static bool excluded(int r, int track) {
 	for (int k = 0; k < 4; k++) if (RT(r)->excl[k] == (u16)track) return true;
 	return false;
@@ -85,8 +101,8 @@ static bool included(int r, int track) {
 static TRSign* G(int s) { return &X.s->signs[s]; }
 static bool spBit(int s, int b) { return (G(s)->bits >> b) & 1u; }
 static int spType(int s) { return (int)(G(s)->bits & 15u); }
-// GetSignType(ePostednessType): traffic's nibble is bits 4-7, racers' and
-// players' share bits 0-3.
+// The sign's type for a kind of driver: traffic has its own nibble (bits 4-7), racers and
+// players share bits 0-3 (retail GetSignType).
 static int spTypeT(int s, int t) { return t == 1 ? (int)((G(s)->bits >> 4) & 15u) : spType(s); }
 // ChangeSignType.
 static void spSetT(int s, int t, int v) {
@@ -94,7 +110,8 @@ static void spSetT(int s, int t, int v) {
 	if (t == 1) *b = (*b & ~0xF0u) | ((u32)v << 4);
 	else *b = (*b & ~0x0Fu) | (u32)v;
 }
-// Ignore (0x801F4A20), IsAlways (0x801F4ABC), IsNeverTake (0x801F4BD0).
+// How a kind of driver treats the sign (retail Ignore 0x801F4A20, IsAlways 0x801F4ABC,
+// IsNeverTake 0x801F4BD0).
 static bool spIgnore(int s, int t) {
 	const int ty = spTypeT(s, t);
 	return t == 0 ? (ty == 7 || ty == 8) : ty == 7;
@@ -104,14 +121,14 @@ static bool spAlways(int s, int t) {
 	return t == 2 ? (ty == 2 || ty == 8) : ty == 2;
 }
 static bool spNeverTake(int s, int t) { return spTypeT(s, t) == 10; }
+// Whether the sign faces a driver going this way along its route.
 static bool spApplies(int s, bool fwd) { return spBit(s, 18) != fwd; }
 static bool spDontTake(int ty) { return ty == 5 || ty == 10; }
 // The direction a walk carries on in once across: !bit 18, flipped by bit 23.
 static bool spOnDir(int s) { return !spBit(s, 18) != spBit(s, 23); }
 
-// GetOldRoute / GetOldRoutePoint (+0x0A / +0x06), GetNewRoute (0x801F4650) /
-// GetNewRoutePoint (0x801F46C0): the new fields, or the old ones while the
-// sign is a dead end.
+// The routes and points a sign joins. While a sign is a dead end its new side reads as its
+// old one (retail GetNewRoute 0x801F4650, GetNewRoutePoint 0x801F46C0).
 static int spOldRn(int s) { return G(s)->oldRn; }
 static int spNewRn(int s) { return spType(s) == SIGN_DEAD_END ? G(s)->oldRn : G(s)->newRn; }
 static int spOldRoute(int s) { return routeOfNum(spOldRn(s)); }
@@ -124,7 +141,7 @@ static int spNewPt(int s) {
 	return ptOf(spNewRoute(s), spType(s) == SIGN_DEAD_END ? G(s)->oldPt : G(s)->newPt);
 }
 
-// GetTwin (0x801F4D14): the sign at the landing point leading back.
+// The sign at the landing point that leads back here, or -1 (retail GetTwin, 0x801F4D14).
 static int spTwin(int s) {
 	const int o = spOldPt(s), n = spNewPt(s);
 	if (n == o) return s;
@@ -141,6 +158,8 @@ static int spTwin(int s) {
 }
 
 // --- the race's path ------------------------------------------------------
+// Where a point is along the race. Reset searches the whole path; update carries on from
+// the last position. coordOff is the distance from the race's path.
 
 static void coordReset(RaceCoord* c, int p) {
 	const float xy[2] = { P(p)->x, P(p)->y };
@@ -157,7 +176,8 @@ static float coordOff(const RaceCoord* c) {
 // GetRelevantDistance (0x801F5870): traffic's at least 150 m (0x80336800).
 static float relevantDist(int t) { return t == 1 && X.rd < 150.0f ? 150.0f : X.rd; }
 static bool inRange(float d, float rd) { return X.loop || (d >= -rd && d <= X.len + rd); }
-// CloseToPath (0x801F5894).
+// Whether the position is near enough to the race for this kind of driver (retail
+// CloseToPath, 0x801F5894).
 static bool closeToPath(const RaceCoord* c, int t) {
 	const float rd = relevantDist(t);
 	return coordOff(c) <= rd && inRange(c->dist, rd);
@@ -167,7 +187,7 @@ static float cmpPct(float a, float b) { return race_route_compare_percent(X.rr, 
 
 // --- barriers -------------------------------------------------------------
 
-// DoLinesIntersect (0x801FFCF8).
+// Whether segments ab and cd cross (retail DoLinesIntersect, 0x801FFCF8).
 static bool linesCross(const float a[2], const float b[2], const float c[2], const float d[2]) {
 	const float f1 = b[1] - a[1], f4 = d[0] - c[0], f6 = b[0] - a[0], f3 = d[1] - c[1];
 	const float f7 = f6 * f3 - f1 * f4;
@@ -179,8 +199,8 @@ static bool linesCross(const float a[2], const float b[2], const float c[2], con
 	return v >= 0.0f && v <= 1.0f;
 }
 
-// CrossesBarrier (0x801F598C): EnableBarriers sets +0x12 on every gate it
-// closes, so traffic crosses them all.
+// Whether the step p to q goes through a closed barrier. Traffic ignores them all, since
+// EnableBarriers sets +0x12 on every gate it closes (retail CrossesBarrier, 0x801F598C).
 static bool crosses(int p, int q, int t) {
 	if (t == 1) return false;
 	const float a[2] = { P(p)->x, P(p)->y }, b[2] = { P(q)->x, P(q)->y };
@@ -189,11 +209,14 @@ static bool crosses(int p, int q, int t) {
 	return false;
 }
 
+// The point bits that hold each kind of driver's posting: forward, backward.
 static const u8 kPostBit[RPS_TYPES][2] = { { 11, 18 }, { 25, 26 }, { 27, 28 } };
 static bool posted(int p, int t) { return ptBit(p, kPostBit[t][0]); }
 static bool postedDir(int p, int t, bool fwd) { return ptBit(p, kPostBit[t][fwd ? 0 : 1]); }
 
-// GetNextPointOnSegment (0x801F7E28) with takeZero false.
+// One step of a walk: through an always-taken sign if there is one, else along the route.
+// May flip *fwd; -1 where it ends (retail GetNextPointOnSegment, 0x801F7E28, with
+// takeZero false).
 static int nextOnSeg(int p, bool* fwd, int t, bool skipPosted) {
 	if (!skipPosted && !posted(p, t)) return -1;
 	int us[2];
@@ -212,8 +235,8 @@ static int nextOnSeg(int p, bool* fwd, int t, bool skipPosted) {
 	return skipPosted || posted(q, t) ? q : -1;
 }
 
-// WillCrossBarrier (0x801F5A6C): a closed gate within 200 m (0x8033684C)
-// before a sign onto another route.
+// Whether a driver going on from `p` meets a closed barrier within 200 m (0x8033684C),
+// before any other sign onto another route (retail WillCrossBarrier, 0x801F5A6C).
 static bool willCross(int p, int t, bool fwd, int sign, int prev) {
 	if (prev >= 0 && p >= 0 && crosses(prev, p, t)) return true;
 	if (p < 0 || !rB(ptRoute(p), 12)) return false;
@@ -237,8 +260,8 @@ static bool willCross(int p, int t, bool fwd, int sign, int prev) {
 	return false;
 }
 
-// WillMakeUTurn (0x801F5540): within 100 m (0x803367F4) the walk goes back
-// along the race twice, before a sign onto another route.
+// Whether the walk goes back along the race twice within 100 m (0x803367F4), before any
+// other sign onto another route (retail WillMakeUTurn, 0x801F5540).
 static bool willUTurn(int p, int t, bool fwd, int sign, int prev, bool prevFwd) {
 	if (p < 0) return false;
 	const int r = ptRoute(p);
@@ -279,7 +302,7 @@ static bool willUTurn(int p, int t, bool fwd, int sign, int prev, bool prevFwd) 
 	return false;
 }
 
-// GetPointAfterDistance, as MostFruitfulExit asks it: `d` metres on.
+// The point about `d` metres on from `p`, or the route's end (retail GetPointAfterDistance).
 static int pointAfter(int p, bool fwd, float d) {
 	while (p >= 0 && d > 0.0f) {
 		const int q = ptRel(p, fwd);
@@ -290,9 +313,8 @@ static int pointAfter(int p, bool fwd, float d) {
 	return p;
 }
 
-// MostFruitfulExit (0x801F4FA4): of the point's two signs that leave it the
-// way `fwd` goes, the one whose road is further along the race 30 m on
-// (0x8033641C).
+// Of the point's two signs that apply going `fwd`, the one whose road is further along the
+// race after 30 m (0x8033641C) (retail MostFruitfulExit, 0x801F4FA4).
 static int mostFruitful(int p, bool fwd, int t) {
 	int e[2] = { -1, -1 };
 	for (int i = 0; i < 2; i++) {
@@ -307,7 +329,8 @@ static int mostFruitful(int p, bool fwd, int t) {
 	return P(b)->raceDist <= P(a)->raceDist ? e[0] : e[1];
 }
 
-// MakeUnreachable (0x801F5218): close the way into the road behind `sign`.
+// Called when the way past `sign` is closed: walks back up its road and turns off or
+// redirects the signs that would lead a driver into it (retail MakeUnreachable, 0x801F5218).
 static void makeUnreachable(int sign, int t, int depth) {
 	if (depth >= 0x65) return;
 	const int r0 = spOldRoute(sign);
@@ -352,8 +375,9 @@ static void makeUnreachable(int sign, int t, int depth) {
 	}
 }
 
-// The body EliminateBarrierViolations and EliminateUTurns share: a sign
-// whose way on is bad is ignored, one whose way back is bad becomes always.
+// One pass over every sign for barrier hits, or for U-turns. A sign whose way on is bad is
+// ignored; if only carrying straight on past it is bad, it is always taken. Returns how
+// many changes it made (retail EliminateBarrierViolations, EliminateUTurns).
 static int eliminate(bool uturns) {
 	int changed = 0;
 	for (int s = 0; s < X.s->nSigns; s++) {
@@ -384,8 +408,9 @@ static int eliminate(bool uturns) {
 	return changed;
 }
 
-// EliminateHTurns (0x801F6180): within 30 m (0x8033699C) of landing from a
-// corner sign, another corner sign the same way that is not always goes.
+// Stops drivers turning straight back off a road: within 30 m (0x8033699C) of landing from
+// a corner sign, other corner signs the same way are ignored unless they are always taken
+// (retail EliminateHTurns, 0x801F6180).
 static int hTurns(void) {
 	int changed = 0;
 	for (int s = 0; s < X.s->nSigns; s++) {
@@ -418,9 +443,9 @@ static int hTurns(void) {
 	return changed;
 }
 
-// CanBeBypassed (0x801F643C): within 150 m (0x80336AD8) behind a corner sign
-// a sign onto a route closed to free roam rejoins the corner's new route
-// further on, with nothing to take between.
+// Whether a corner sign is redundant: within 150 m (0x80336AD8) before it there is a sign
+// onto a route closed to free roam that rejoins the corner's new route further on, with
+// nothing else to take in between (retail CanBeBypassed, 0x801F643C).
 static bool canBypass(int s) {
 	const bool b18 = spBit(s, 18), u19 = !b18;
 	const bool b22 = u19 != spBit(s, 23);
@@ -490,6 +515,8 @@ static bool canBypass(int s) {
 	return true;
 }
 
+// Turns off the corner signs that can be bypassed (retail BypassInterpolatedCorners,
+// 0x801F6B00).
 static void bypassCorners(void) {
 	for (int s = 0; s < X.s->nSigns; s++) {
 		if (X.gone[s] || !spBit(s, 26) || spType(s) == 7 || spType(s) == SIGN_DEAD_END) continue;
@@ -502,11 +529,11 @@ static void bypassCorners(void) {
 
 // --- relevance ------------------------------------------------------------
 
-// SetDistanceAroundTrackAndNativeDirection (0x801F8AE4): each point's race
-// distance (+0x08) and whether it is close to the race (bit 29); route bit 1
-// when it runs against the race. Returns the nearest the route comes.
-// PORT: no gate counts against it here -- EnableBarriers sets +0x12 on every
-// gate it closes, and only a closed gate with +0x12 clear would.
+// Stores each point's race distance and whether it is close to the race, and whether the
+// route runs against the race. Returns the nearest the route comes to it (retail
+// SetDistanceAroundTrackAndNativeDirection, 0x801F8AE4).
+// PORT: no gate counts against it here. Only a closed gate with +0x12 clear would, and
+// EnableBarriers sets +0x12 on every gate it closes.
 static float setDistance(int r, bool* nativeBoth) {
 	const TRRoute* rt = RT(r);
 	if (nativeBoth) *nativeBoth = false;
@@ -553,9 +580,9 @@ static float setDistance(int r, bool* nativeBoth) {
 	return minD;
 }
 
-// FindNextDepartingSignpostOnRoute (0x801F9284): on along route `r` from
-// `start` while close to the race, the next sign onto another route;
-// `*flag` where the walk passes the race's start or finish.
+// Walks route `r` from `start` while close to the race and returns the next sign onto
+// another route, -1 for none. Sets *flag if it passes the race's start or finish (retail
+// FindNextDepartingSignpostOnRoute, 0x801F9284).
 static int nextDeparting(int r, int start, int t, bool dir, bool side, bool* flag) {
 	RaceCoord c;
 	coordReset(&c, start);
@@ -584,7 +611,9 @@ static int nextDeparting(int r, int start, int t, bool dir, bool side, bool* fla
 	return -1;
 }
 
-// DetermineRelevanceOfRoutesToTrackPath (0x801FE998), its race half.
+// Marks the routes that matter to this race: those a sign leads onto close to it, plus
+// the ones listed for the track and type 1 routes that come near (the race half of retail
+// DetermineRelevanceOfRoutesToTrackPath, 0x801FE998).
 static void relevance(void) {
 	for (int r = 0; r < X.s->nRoutes; r++) {
 		rSet(r, 11, false);
@@ -656,8 +685,8 @@ static void relevance(void) {
 	}
 }
 
-// SetDistanceAroundTrackAndFixupDanglers (0x801F6BDC), what it does to the
-// sign types; the signs it counts are sorted past the end.
+// Turns off, dead-ends or drops the signs that touch irrelevant or traffic-only routes
+// (retail SetDistanceAroundTrackAndFixupDanglers, 0x801F6BDC, without its sorting).
 static void danglers(void) {
 	for (int s = 0; s < X.s->nSigns; s++) {
 		const int O = spOldRoute(s), N = spNewRoute(s);
@@ -718,7 +747,8 @@ static void danglers(void) {
 
 // --- postedness -----------------------------------------------------------
 
-// MarkPostedness (0x801FDF40), literally, as gps.c's barMark.
+// Marks the road from `p` as posted for driver kind `t`, as far as the walk can go. Kept
+// literally as retail has it, like gps.c's barMark (retail MarkPostedness, 0x801FDF40).
 static void mark(int p, bool dir, int t) {
 	const bool b10 = rB(ptRoute(p), 1) ? !dir : dir;
 	bool b1 = false, b2 = false;
@@ -760,7 +790,7 @@ static void mark(int p, bool dir, int t) {
 	}
 }
 
-// DeterminePostedness (0x801FE304).
+// Posts every road that a usable sign leads onto (retail DeterminePostedness, 0x801FE304).
 static void determine(void) {
 	for (int t = 0; t < RPS_TYPES; t++) {
 		for (int s = 0; s < X.s->nSigns; s++) {
@@ -778,7 +808,7 @@ static void determine(void) {
 			}
 		}
 	}
-	// The bleeders (route bool 9) carry traffic only.
+	// Traffic-only routes (bit 9) are not posted for racers or players.
 	for (int r = 0; r < X.s->nRoutes; r++) {
 		if (!rB(r, 9)) continue;
 		for (int i = 0; i < RT(r)->count; i++) {
@@ -823,6 +853,7 @@ bool racepass_run(TrackRouteSet* s, const RaceRoute* rr, int trackId, RacePassSt
 		free(wasSign);
 		return false;
 	}
+	// Keep the file's own values; they are put back at the end.
 	for (int p = 0; p < s->nPts; p++) {
 		was[p] = s->pts[p].bits;
 		wasDist[p] = s->pts[p].raceDist;
@@ -830,7 +861,7 @@ bool racepass_run(TrackRouteSet* s, const RaceRoute* rr, int trackId, RacePassSt
 	for (int r = 0; r < s->nRoutes; r++) wasRoute[r] = s->routes[r].bits;
 	for (int i = 0; i < s->nSigns; i++) wasSign[i] = s->signs[i].bits;
 
-	// RestoreSignposts.
+	// Sign types back to the file's originals (retail RestoreSignposts).
 	for (int i = 0; i < s->nSigns; i++) {
 		u32* b = &s->signs[i].bits;
 		*b = (*b & ~0xFFu) | ((*b >> 8) & 0xFFu);
@@ -840,7 +871,7 @@ bool racepass_run(TrackRouteSet* s, const RaceRoute* rr, int trackId, RacePassSt
 	relevance();
 	hTurns();
 	danglers();
-	// CheckForBarrierOverlap.
+	// Flag the routes whose box a closed gate touches (retail CheckForBarrierOverlap).
 	for (int r = 0; r < s->nRoutes; r++) rSet(r, 12, false);
 	for (int i = 0; i < X.nGates; i++) {
 		const float* g = X.gates[i];
@@ -853,6 +884,7 @@ bool racepass_run(TrackRouteSet* s, const RaceRoute* rr, int trackId, RacePassSt
 				mx[1] < rt->bbMin[1] || mn[1] > rt->bbMax[1]));
 		}
 	}
+	// Each fix can expose another, so go round until nothing changes.
 	int c;
 	do {
 		const int h = hTurns();
@@ -863,21 +895,21 @@ bool racepass_run(TrackRouteSet* s, const RaceRoute* rr, int trackId, RacePassSt
 		st->passes++;
 	} while (c != 0 && st->passes < 64);
 	bypassCorners();
-	// ResetPostedness.
+	// Post the roads again from the new types (retail ResetPostedness first).
 	for (int r = 0; r < s->nRoutes; r++) rSet(r, 8, false);
 	for (int p = 0; p < s->nPts; p++) {
 		static const int bits[6] = { 11, 18, 25, 26, 27, 28 };
 		for (int k = 0; k < 6; k++) ptSetBit(p, bits[k], false);
 	}
 	determine();
-	// MakeUnpostedRoutesIrrelevant.
+	// Routes nobody was posted on don't count (retail MakeUnpostedRoutesIrrelevant),
 	for (int r = 0; r < s->nRoutes; r++) {
 		if (rB(r, 8)) continue;
 		rSet(r, 9, false);
 		rSet(r, 7, false);
 		rSet(r, 6, false);
 	}
-	// FindIrrelevantSignposts.
+	// nor do signs to or from them (retail FindIrrelevantSignposts).
 	for (int i = 0; i < s->nSigns; i++)
 		if (!rB(spOldRoute(i), 6) || !rB(spNewRoute(i), 6)) X.gone[i] = 1;
 

@@ -42,6 +42,7 @@ import os
 import struct
 import sys
 
+# The order the marker matrices are in; the .nfsa and carpartanim.c keep it.
 ENTITIES = (
     "HOOD_REG", "HOOD_FRONT", "LEFT_HOOD_SPLIT", "RIGHT_HOOD_SPLIT",
     "FRONT_HOOD_SPLIT", "BACK_HOOD_SPLIT",
@@ -51,6 +52,7 @@ ENTITIES = (
     "LEFT_DOOR_WIDE1", "LEFT_DOOR_WIDE2", "LEFT_DOOR_WIDE3", "LEFT_DOOR_WIDE4",
     "RIGHT_DOOR_WIDE1", "RIGHT_DOOR_WIDE2", "RIGHT_DOOR_WIDE3", "RIGHT_DOOR_WIDE4",
 )
+# Chunk ids: an EAGL animation bank, and the marker matrices.
 CH_BANK = 0x00E34010
 CH_MARKERS = 0x00037100
 
@@ -62,12 +64,14 @@ DEFAULT_CARS = ("240SX", "3000GT", "350Z", "A3", "CELICA", "CIVIC", "COROLLA", "
 
 
 def bstringhash(s, h=0xFFFFFFFF):
+    """The engine's bStringHash."""
     for c in s.encode("latin1"):
         h = (h * 33 + c) & 0xFFFFFFFF
     return h
 
 
 def chunks(d):
+    """(tag, payload) of each top-level chunk."""
     off = 0
     while off + 8 <= len(d):
         t, n = struct.unpack_from("<II", d, off)
@@ -80,7 +84,8 @@ def cstr(b, o):
 
 
 def read_bank(body):
-    """{name: (fps, comps, [keys])} for every channel of one bank chunk."""
+    """{channel name: (keys per second, floats per key, [keys])} for one bank
+    chunk; constant channels have no keys."""
     b = body[8:]
     if b[:4] != b"\x7fELF":
         raise ValueError("no ELF in bank chunk")
@@ -92,10 +97,10 @@ def read_bank(body):
     data = byname[".data"]
     D = b[data[4]:data[4] + data[5]]
     w = lambda o: struct.unpack_from("<I", D, o)[0]
-    # The descriptors' pointer array: the first run of pointers to
-    # 0x1400000f descriptor words, the names' pointer array right after it
-    # (the bank record points at both; its count is the run's length).
-    # (0x1400000f, or 0x1414000f on the second channel layout below.)
+    # The descriptors' pointer array is the first run of pointers to
+    # 0x1400000f descriptor words (0x1414000f on the second channel layout
+    # below), with the names' pointer array right after it. The bank record
+    # points at both; its count is the run's length.
     isdesc = lambda p: p % 4 == 0 and p + 4 <= len(D) and (w(p) & 0xFF00FFFF) == 0x1400000F
     descs = None
     for a in range(0, len(D) - 4, 4):
@@ -129,6 +134,7 @@ def read_bank(body):
 
 
 def pack_car(path, car):
+    """(.nfsa bytes, entities found, the file's car hash) for one car."""
     d = open(path, "rb").read()
     ents = {}
     markers = None

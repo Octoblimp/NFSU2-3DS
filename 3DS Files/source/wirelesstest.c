@@ -1,4 +1,4 @@
-// wirelesstest -- TASKS 37a's link soak: see wirelesstest.h.
+// The wireless link's soak test. See wirelesstest.h.
 
 #include "wirelesstest.h"
 
@@ -6,18 +6,22 @@
 #include <stdio.h>
 #include <string.h>
 
-#define TICK_MS   33         // the race's 30 a second
+#define TICK_MS   33         // 30 a second, like the race
 #define SCAN_MS   2000
-#define LINGER_MS 1500       // after the end: the last acks go out
+#define LINGER_MS 1500       // stay on after the end so the last acks go out
 #define FRAME_LEN 24
 
+// The message types: a numbered reliable one, a per-frame unreliable one, and the end's,
+// which carries how many reliable ones were sent.
 enum { T_REL = 1, T_FRAME = 2, T_END = 3 };
 
-// One link's soak, a peer's: the host keeps one for each client.
+// The state of one link's test; the host has one for each client.
 typedef struct Soak {
     int      me, them;                 // 1 sent by the host, 2 by a client
     uint16_t node;                     // the peer's, 0 before it came
     uint32_t relSent, frameSent;
+    // Of the frame messages: how many came, came twice or came out of order, and the most
+    // lost in a row.
     uint32_t relGot, frameGot, frameRepeats, frameBack, frameGap;
     uint32_t lastFrame;
     int      anyFrame;
@@ -34,6 +38,8 @@ typedef struct Soak {
 static Soak s_soak[WIRELESS_MAX_PEERS];
 
 static uint32_t hash3(uint32_t a, uint32_t b, uint32_t c)
+// Mixes three numbers into one. Both sides make a message's bytes with it, so each can
+// check what it got without being told what was sent.
 {
     uint32_t h = a * 0x9e3779b1u ^ b * 0x85ebca77u ^ c * 0xc2b2ae3du;
 
@@ -54,6 +60,7 @@ static uint32_t rnd(Soak *s)
 }
 
 static int rel_len(int id, uint32_t i)
+// The length (0..200) and bytes of side `id`'s i-th reliable message.
 {
     return (int)(hash3((uint32_t)id, i, 0x11u) % 201u);
 }
@@ -67,6 +74,7 @@ static void rel_bytes(int id, uint32_t i, uint8_t *out, int len)
 }
 
 static void frame_bytes(int id, uint32_t k, uint8_t *out)
+// Side `id`'s k-th frame message: k, then bytes made from it.
 {
     int j;
 
@@ -76,6 +84,7 @@ static void frame_bytes(int id, uint32_t k, uint8_t *out)
 }
 
 static void fault(Soak *s, WirelessLogFn log, const char *what, uint32_t a)
+// Counts a failure and logs the first 20.
 {
     if (s->faults++ < 20 && log)
         log("wltest: FAULT node %u: %s (%lu)", s->node, what,
@@ -83,6 +92,7 @@ static void fault(Soak *s, WirelessLogFn log, const char *what, uint32_t a)
 }
 
 static void read_all(Soak *s, WlLink *l, WirelessLogFn log)
+// Reads what came and checks it against what the other side should have sent.
 {
     WlMsg   m;
     uint8_t want[WL_MSG_MAX];
@@ -143,6 +153,7 @@ static void read_all(Soak *s, WlLink *l, WirelessLogFn log)
 }
 
 static void send_some(Soak *s, WlLink *l)
+// Sends this tick's messages: 0 to 2 reliable ones and one frame.
 {
     uint8_t buf[WL_MSG_MAX];
     int     n = (int)(rnd(s) % 3u), i;
@@ -160,7 +171,8 @@ static void send_some(Soak *s, WlLink *l)
         s->frameSent++;
 }
 
-// A peer's link this tick: what came, what goes, and its end.
+// One tick of a peer's test: connect, check what came, send until the time is up, then
+// swap totals and linger.
 static void soak_tick(Soak *s, int i, int seconds, uint32_t now,
                       uint32_t seed, WirelessLogFn log)
 {
@@ -226,6 +238,7 @@ static const char *soak_state(const Soak *s)
 }
 
 static void show(int mode, int consoles, uint32_t secs, int scans,
+// Draws the counts on the top screen's text console.
                  const char *result)
 {
     WirelessStats ws;
@@ -270,6 +283,7 @@ static void show(int mode, int consoles, uint32_t secs, int scans,
 }
 
 static void log_second(WirelessLogFn log, uint32_t secs)
+// Logs the same counts, once a second.
 {
     WirelessStats ws;
     int           i, n = wireless_peer_count();
@@ -336,8 +350,8 @@ int wirelesstest_run(int mode, int seconds, int consoles, WirelessLogFn log)
         if ((int32_t)(now - lastTick) < TICK_MS)
             continue;
         lastTick = now;
-        // UDS, the host's network and the join's scan, each again every
-        // SCAN_MS until it takes: on Azahar they wait on the room.
+        // Start UDS, then host or scan and join, retrying every SCAN_MS until it works.
+        // On Azahar this waits for the emulator to be in a room.
         if (wireless_state() <= WIRELESS_IDLE
             && (int32_t)(now - lastScan) >= SCAN_MS) {
             lastScan = now;
@@ -361,8 +375,8 @@ int wirelesstest_run(int mode, int seconds, int consoles, WirelessLogFn log)
         }
         wireless_pump(now);
         n = wireless_peer_count();
-        // A race needs every console on the network at once, so the soak
-        // does too.
+        // To pass, every console must have been on the network at the same time, as a
+        // race needs.
         {
             WirelessStats ws;
 

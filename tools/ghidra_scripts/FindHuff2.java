@@ -1,7 +1,8 @@
-// Search raw memory bytes for "HUFF"/"JDLZ" (not relying on Data being marked
-// as a string -- the magic may be an inline DWORD compare with no Data literal
-// at all), then find code referencing any address within +/- 4 bytes of each
-// hit, and decompile the containing functions.
+// Finds the code that handles the HUFF and JDLZ formats: searches raw memory for
+// the two magics, then decompiles every function that references a hit. It looks
+// at bytes rather than at defined strings, which the magics may not be marked as.
+// A magic that is only an inline DWORD compare has no references, so it is
+// listed but leads to no function.
 import ghidra.app.script.GhidraScript;
 import ghidra.app.decompiler.DecompInterface;
 import ghidra.app.decompiler.DecompileResults;

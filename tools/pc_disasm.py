@@ -19,6 +19,7 @@ EXE = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
 
 
 def load():
+    """The exe's bytes and its PE sections as (VA, size, file offset, file size)."""
     d = open(EXE, 'rb').read()
     pe = struct.unpack_from('<I', d, 0x3c)[0]
     nsec = struct.unpack_from('<H', d, pe + 6)[0]
@@ -47,6 +48,7 @@ def off_to_va(secs, off):
 
 
 def cstr(d, secs, va, n=120):
+    """The printable ASCII string at `va`, or None if there isn't one."""
     o = va_to_off(secs, va)
     if o is None:
         return None
@@ -79,6 +81,7 @@ def main():
     n = 0
     for ins in md.disasm(d[o:o + count * 16], va):
         note = ''
+        # Annotate operands that point at a string, or at an x87 float.
         for tok in ins.op_str.replace('[', ' ').replace(']', ' ').replace(',', ' ').split():
             if tok.startswith('0x') and len(tok) >= 8:
                 s = cstr(d, secs, int(tok, 16))

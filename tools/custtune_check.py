@@ -1,11 +1,10 @@
 # Builds and runs tools/custtune_check.c on the PC: the port's own cardb.c,
-# perfdb.c, ridephys.c and custtune.c over GLOBALB.BUN, building each career
+# perfdb.c, ridephys.c and custtune.c over GLOBALB.BUN. It builds each career
 # car of a profile save with its saved CustomPhysicsTunings the way
-# RebuildPhysicsInfo (Speed.elf 0x801C89A8) does, and printing the
-# CarPhysicsInfo floats each non-neutral setting changes (TASKS.md #417). The
-# save is opened read-only. Needs a host gcc -- devkitPro's MSYS2 one is used
-# if gcc is not on PATH. Run it from PowerShell (Git Bash env vars do not
-# reach MSYS2 exes).
+# RebuildPhysicsInfo (Speed.elf 0x801C89A8) does, and prints the
+# CarPhysicsInfo floats each non-neutral setting changes. The save is opened
+# read-only. Needs a host gcc; devkitPro's MSYS2 one is used if gcc is not on
+# PATH. Run it from PowerShell (Git Bash env vars do not reach MSYS2 exes).
 #
 # Usage: python tools/custtune_check.py SAVE [--keep DIR]
 #   SAVE  the profile save file, e.g. the Azahar SD's

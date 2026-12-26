@@ -1,4 +1,5 @@
-// The frontend car's Nitrous Purge spray; see carfx.h.
+// Particle bursts attached to a car: nitrous purge spray, nitrous exhaust flame,
+// breaking glass, plus the flag girl's flares. See carfx.h.
 #include "carfx.h"
 
 #include <stdarg.h>
@@ -6,34 +7,33 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define PURGE_GROUP_MAX     4
+// Record sizes in CARFX.nfsa's purge table, as tools/carfx_pack.py writes them.
+#define PURGE_GROUP_MAX     4      // emitters in one group
 #define PURGE_GROUP_SIZE    (8 + PURGE_GROUP_MAX * 40)
 #define PURGE_PART_SIZE     (16 + 32 * 4)
-// CarRenderInfo's position lists by emitter posType (template +0x5c).
+// Position lists an emitter can fire from (emitter template +0x5C, posType).
 #define POS_HOOD            28
 #define POS_WHEEL           29
-// The exhaust list (CarRenderInfo+0x58C) and its effect's group:
-// bStringHash("CARFX_NITRO"), CarEffectParameters' entry 10.
+// The nitrous flame: the exhaust position list (CarRenderInfo+0x58C) and its group,
+// bStringHash("CARFX_NITRO"), CarEffectParameters entry 10.
 #define POS_EXHAUST         10
 #define GROUP_NITRO         0x0027391Eu
 #define MAX_NITRO           PURGE_GROUP_MAX
-// bStringHash("XECH_FLAG_GIRL_FLARE"), FlagGirlFlareEffect's group (#497).
+// bStringHash("XECH_FLAG_GIRL_FLARE"), the flag girl's flare group.
 #define GROUP_FLARE         0xE1370B16u
 #define MAX_FLARE           PURGE_GROUP_MAX
-// TriggerEffect's constants (Speed.elf 0x8004F1CC): the particles leave the
-// flare at twice its unit axis (DAT_803195d4 0 for the fourth row), and
-// TriggerEmitter steps -1.0 (DAT_803195d8), one burst a call.
+// Flare particles leave at this speed along the flare's axis, one burst a call
+// (constants from FlagGirlFlareEffect::TriggerEffect, Speed.elf 0x8004F1CC).
 #define FLARE_SPEED         2.0f
 #define FLARE_INTENSITY     1.0f
-// HOODLEFT, HOODRIGHT, WHEELLEFT, WHEELRIGHT as carfx_pack.py packs them.
+// Which nozzles a purge part fits (PurgePart.flags, set by carfx_pack.py).
 #define F_HOOD_L            1
 #define F_HOOD_R            2
 #define F_WHEEL_L           4
 #define F_WHEEL_R           8
-// The CARFX_BREAK_* groups (#513), CarEffectParameters 15..29 by index:
-// bStringHash of the name. GLOBALB.BUN has emitters for 19..22 and 24..29
-// (XECD_*_Glass, XECD_WindShieldA, XECD_WindowRearA); tools/carfx_pack.py
-// packs those.
+// Breaking-glass effects: CarEffectParameters entries 15..29, the CARFX_BREAK_*
+// groups, by bStringHash of the name. The PC data (GLOBALB.BUN) only has emitters
+// for 19..22 and 24..29; the others find no group and do nothing.
 #define BREAK_FIRST         15
 #define BREAK_EFFECTS       15
 #define MAX_BREAK           2
@@ -49,23 +49,26 @@ static const u32 kBreakGroup[BREAK_EFFECTS] = {
 // FrontEndRenderingCar::TriggerEffect's intensity (DAT_8033baf4).
 #define FE_INTENSITY        1.0f
 
+// One emitter of a group: its template in the pack, position list and local rotation.
 typedef struct {
 	u16   tmpl;
 	u16   posType;
 	float rot[9];
 } PurgeMember;
 
+// A named set of emitters that burst together.
 typedef struct {
 	u32         hash;
 	int         count;
 	PurgeMember m[PURGE_GROUP_MAX];
 } PurgeGroup;
 
+// One Nitrous Purge shop part.
 typedef struct {
 	u32   hash;
-	u32   hoodGroup, wheelGroup;
-	u8    flags;
-	float hood[16];
+	u32   hoodGroup, wheelGroup;   // PurgeGroup hashes, 0 for none
+	u8    flags;                   // F_* nozzles
+	float hood[16];                // colour curves replacing the emitters' own
 	float tire[16];
 } PurgePart;
 
@@ -75,11 +78,12 @@ typedef struct {
 	bool  flipY;
 } Nozzle;
 
+// A live emitter created from a group member.
 typedef struct {
-	s16          h;
+	s16          h;        // afx.c emitter handle
 	u16          posType;
 	float        rot[9];
-	const float* color;
+	const float* color;    // colour override (PurgePart's), or NULL
 } Copy;
 
 static void (*s_log)(const char*) = NULL;
@@ -94,11 +98,9 @@ static Copy s_copy[MAX_COPIES];
 static int s_nCopy;
 static Nozzle s_hood[2], s_wheel[2];
 static int s_nHood, s_nWheel;
-// The last carfx_set_purge() request, kept across carfx_close() as the
-// exhaust tips are (#478): the pack closes and opens again around the world
-// and the in-world shops, and a car whose parts were set while it was shut,
-// or that is not rebuilt after an open, would otherwise lose its purge -- Y
-// then only sounds. carfx_open() puts it back.
+// The last carfx_set_purge() request. It outlives carfx_close() because the pack is
+// closed and reopened around the world and the in-world shops without the car being
+// rebuilt; carfx_open() applies it again.
 static struct {
 	bool have;
 	u32 part;
@@ -108,20 +110,19 @@ static struct {
 	float wheel[2][4];
 } s_want;
 static void applyPurge(void);
-// The nitrous flame's copies (made on its first trigger after an open) and
-// the exhaust tips, which outlive the pack.
+// The nitrous flame's emitters, made on its first trigger after an open, and the
+// exhaust tips (car space), which outlive the pack.
 static Copy s_nitro[MAX_NITRO];
 static int s_nNitro;
 static bool s_nitroTried;
 static float s_exhaust[CARKIT_EXHAUSTS][3];
-// The flag girl's flare emitters (#497): one set, as retail's one
-// FlagGirlFlareEffect, moved to each flare in turn.
+// The flag girl's flare emitters: one shared set, moved to each flare in turn.
 static Copy s_flare[MAX_FLARE];
 static int s_nFlare;
 static bool s_flareTried;
 static int s_nExhaust;
-// The glass (#513): each break effect's copies, made on its first trigger
-// after an open, and the position lists, which outlive the pack.
+// Glass: each break effect's emitters, made on its first trigger after an open, and
+// the glass position lists (car space), which outlive the pack.
 static Copy s_break[BREAK_EFFECTS][MAX_BREAK];
 static u8 s_nBreak[BREAK_EFFECTS];
 static bool s_breakTried[BREAK_EFFECTS];
@@ -155,7 +156,8 @@ static float rdf(const u8* p) {
 	return f;
 }
 
-// The purge table, from the trailer at the end of the file.
+// Loads the purge groups and parts appended to the pack. The file's last 8 bytes are
+// the table's offset and "PRGT"; the table itself starts with "NFSP".
 static bool readPurge(const char* path) {
 	FILE* f = fopen(path, "rb");
 	if (!f)
@@ -259,6 +261,7 @@ void carfx_close(void) {
 
 bool carfx_is_open(void) { return s_afx != NULL; }
 
+// Binary search: the packer writes the parts sorted by hash.
 static const PurgePart* findPart(u32 h) {
 	int lo = 0, hi = s_nParts;
 	while (lo < hi) {
@@ -277,8 +280,8 @@ static const PurgeGroup* findGroup(u32 h) {
 	return NULL;
 }
 
-// afxGetEmitters for one list: a state-3 copy of every member, coloured with
-// the part's override (NosBlowoffOverrideColours, afxShiftEmitterColours).
+// Creates one emitter per member of a purge group, tinted with the part's colour
+// curves (retail afxGetEmitters + NosBlowoffOverrideColours).
 static void addCopies(const PurgeGroup* g, const float* color) {
 	for (int k = 0; g && k < g->count && s_nCopy < MAX_COPIES; k++) {
 		const s16 h = afx_car_emitter(s_afx, g->m[k].tmpl);
@@ -313,6 +316,7 @@ void carfx_set_purge(u32 part, const CarKitInfo* kit, const float wheel[2][4]) {
 		clog("carfx: purge part %08lx kept for the next open", (unsigned long)part);
 }
 
+// Rebuilds the purge emitters and nozzles from s_want.
 static void applyPurge(void) {
 	const u32 part = s_want.part;
 	// The lists and positions go (their particles live out their time).
@@ -329,9 +333,9 @@ static void applyPurge(void) {
 	}
 	addCopies(findGroup(p->hoodGroup), p->hood);
 	addCopies(findGroup(p->wheelGroup), p->tire);
-	// HOODLEFT on marker 0xE3DE69DB as it is, HOODRIGHT on 0x601A6CCE
-	// mirrored across y; WHEELLEFT at the front-left wheel's leading edge
-	// mirrored, WHEELRIGHT at the front-right's as it is.
+	// Markers are per side; the right hood nozzle and the left wheel one are mirrored
+	// across y. Hood nozzles sit on markers 0xE3DE69DB / 0x601A6CCE, wheel nozzles at
+	// the front wheel's leading edge.
 	if ((p->flags & F_HOOD_L) && s_want.hoodOk[0]) {
 		memcpy(s_hood[s_nHood].pos, s_want.hood[0], sizeof(s_hood[0].pos));
 		s_hood[s_nHood++].flipY = false;
@@ -360,9 +364,8 @@ static void applyPurge(void) {
 			s_wheel[i].pos[2], s_wheel[i].flipY ? " (mirrored)" : "");
 }
 
-// CarRenderInfo::TriggerEffect's matrix for one copy at one position: the
-// copy's rows (y column negated when mirrored) times the car's frame, the
-// position carried through it to the world.
+// World matrix for one emitter at a car-space position p: its own rotation (y column
+// negated when mirrored) times the car's (from CarRenderInfo::TriggerEffect).
 static void emitterMatrix(float m[16], const float rot9[9], bool flipY, const float p[3],
 		const float rot[3][3], const float origin[3]) {
 	float local[9];
@@ -394,8 +397,8 @@ void carfx_set_exhaust(const CarKitInfo* kit) {
 
 int carfx_exhausts(void) { return s_nExhaust; }
 
-// Debug (#317): a few of the flame's particles in the car's frame (x forward,
-// y left, z up from `origin`), with their age, colour and size.
+// Debug: logs a few flame particles in the car's frame (x forward, y left, z up from
+// `origin`), with their age, colour and size.
 void carfx_probe_nitro(const float rot[3][3], const float origin[3]) {
 	if (!s_afx || !s_nNitro)
 		return;
@@ -434,7 +437,7 @@ int carfx_set_glass(const CarKitInfo* kit) {
 	return n;
 }
 
-// The emitter's posType to CARKIT_GLASS_LISTS' index, -1 for none.
+// Maps an emitter's posType to its glass position list, -1 when it is not glass.
 static int glassList(u16 posType) {
 	if (posType >= 12 && posType <= 17)
 		return posType - 12;
@@ -449,7 +452,7 @@ void carfx_trigger_break(int effect, float intensity, const float rot[3][3],
 	if (!s_afx || e < 0 || e >= BREAK_EFFECTS || !(intensity > 0.0f))
 		return;
 	if (!s_breakTried[e]) {
-		// afxGetEmitters(list effect, CARFX_BREAK_*): a copy of every member.
+			// First use since the pack opened: create the group's emitters.
 		s_breakTried[e] = true;
 		const PurgeGroup* g = findGroup(kBreakGroup[e]);
 		for (int k = 0; g && k < g->count && s_nBreak[e] < MAX_BREAK; k++) {
@@ -483,7 +486,7 @@ void carfx_trigger_nitro(float intensity, const float rot[3][3], const float ori
 	if (!s_afx || !s_nExhaust || !(intensity > 0.0f))
 		return;
 	if (!s_nitroTried) {
-		// afxGetEmitters(list 10, CARFX_NITRO): a copy of every member.
+		// First use since the pack opened: create the group's emitters.
 		s_nitroTried = true;
 		const PurgeGroup* g = findGroup(GROUP_NITRO);
 		for (int k = 0; g && k < g->count && s_nNitro < MAX_NITRO; k++) {
@@ -511,9 +514,8 @@ void carfx_trigger_nitro(float intensity, const float rot[3][3], const float ori
 	}
 }
 
-// FlagGirlFlareEffect::TriggerEffect's emitter half (Speed.elf 0x8004F1CC):
-// every member at an identity matrix on `pos`, inheriting the flare's unit
-// axis times 2, TriggerEmitter(-1.0).
+// Fires every flare emitter at `pos` with an unrotated matrix; the particles inherit
+// `dir` scaled to FLARE_SPEED (FlagGirlFlareEffect::TriggerEffect, 0x8004F1CC).
 void carfx_trigger_flare(const float pos[3], const float dir[3], const float eye[3]) {
 	if (!s_afx)
 		return;

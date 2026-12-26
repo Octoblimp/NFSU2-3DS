@@ -11,65 +11,58 @@
 #include "rideinfo.h"
 #include "trackroute.h"
 
-// See traffic.h for what this is and which retail objects it ports.
+// Traffic cars: following lanes, placing and teleporting, intersections, driving
+// and loading. traffic.h describes the parts and the retail objects they port.
 
 #define TR_PI     3.14159265f
 #define TR_TWO_PI 6.28318531f
 
-// TrafficController / TrafficTeleporter figures (Speed.elf).
-#define TR_MAX_SPEED       24.5865f  // +0x7AC, the mover's top speed and GetSpeedLimit
-#define TR_THINK_SEC       0.2f      // Think's period (0x80317D54)
-#define TR_TELEPORT_SEC    1.0f      // DoTimestep's think
-#define TR_VISIBLE_M       250.0f    // CheckIsVisibleOnRaceTrack (0x80318234)
-#define TR_TELEPORT_FROM_M 250.0f    // GuessTargetDestinations' distance (r13-0x7EBC)
-#define TR_TELEPORT_FAR_M  500.0f    // TryToTeleportCarOntoRaceTrack gives up past it
-#define TR_NO_TELEPORT     99999.0f  // GetMinDistanceBetweenCars: no teleport
-#define TR_PLACE_TRIES     100       // PlaceNewCarOntoRaceTrack
-#define TR_TELEPORT_STEPS  100       // TryToTeleportCarOntoRaceTrack
-#define TR_STALL_PLAYER    30.0f     // TooManyStalledCarsNearThisCar: player under it
-#define TR_STALL_CAR       1.0f      //   and a car under this
-#define TR_HIT_STOP        30.0f     // CheckForMajorCollisions (0x80317D9C)
-#define TR_SPEED_EPS       1e-5f     // CreateNewCar: no speed at or under it (0x80318124)
+// Tuning figures of retail's TrafficController and TrafficTeleporter.
+#define TR_MAX_SPEED       24.5865f  // a traffic car's top speed, m/s (+0x7AC)
+#define TR_THINK_SEC       0.2f      // seconds between a car's Thinks (0x80317D54)
+#define TR_TELEPORT_SEC    1.0f      // seconds between the teleporter's
+#define TR_VISIBLE_M       250.0f    // the player can see a car nearer than this (0x80318234)
+#define TR_TELEPORT_FROM_M 250.0f    // a teleport's search starts this far off (r13-0x7EBC)
+#define TR_TELEPORT_FAR_M  500.0f    //   and gives up past this
+#define TR_NO_TELEPORT     99999.0f  // "no spacing" or "no time": not possible
+#define TR_PLACE_TRIES     100       // tries at placing a new car
+#define TR_TELEPORT_STEPS  100       // steps down the road one teleport may search
+#define TR_STALL_PLAYER    30.0f     // no teleports while the player is under this, m/s,
+#define TR_STALL_CAR       1.0f      //   with a traffic car under this near them
+#define TR_HIT_STOP        30.0f     // impulse of a hit that stops a car for good (0x80317D9C)
+#define TR_SPEED_EPS       1e-5f     // a lane speed at or under it counts as 0 (0x80318124)
 
-// The lane walker (PORT: FuturePoints' role, see traffic.h).
+// The lane walker, which lays out the lane ahead of each car.
 #define TR_WALK_AHEAD      100.0f    // metres of lane kept ahead of the car
 #define TR_WALK_KEEP       2         // nodes kept behind the one the car is past
-#define TR_CORNER_GAP_M    30.0f     // AdvancePoint: corners at least this far apart
-#define TR_CORNER_SPEED    6.0f      // FinishInterpolatingCorners: traffic lanes' (0x803185A4)
-#define TR_SCRUB_PER_M     0.2f      // ScrubSpeeds: traffic lanes, m/s a metre (0x803185F4)
+#define TR_CORNER_GAP_M    30.0f     // optional corners are at least this far apart
+#define TR_CORNER_SPEED    6.0f      // a corner's speed, m/s (0x803185A4)
+#define TR_SCRUB_PER_M     0.2f      // most a lane's speed may change, m/s a metre (0x803185F4)
 #define TR_NO_CAP          99999.0f  // a node no corner caps
 
-// The physics a traffic car runs while it is not on the TrafficMover, and how
-// far from the player any of it runs (PORT: the world is only paged in round
-// the player; a car out past this has no ground to drive on and is the
-// teleporter's within a second or two anyway).
+// How far from the player cars collide and run physics. PORT: the world is only
+// paged in round the player, so a car further out has no ground to drive on; the
+// teleporter takes it soon anyway.
 #define TR_PHYS_RANGE      220.0f
 #define TR_CONTACT_RANGE   150.0f
 #define TR_FALL_M          6.0f      // PORT: a mellow car this far under its lane fell through
 
-// PORT: the step each car drives in. Retail's World::DoTimestep runs once a
-// frame on the frame's real time (PrepareRealTimestep, at most
-// MaxTicksPerTimestep 3/60 s), so on the PC at 60 fps a car's PsychoDriver and
-// its mover step 1/60 s at a time. The traffic columns' fixed-weight steering
-// (movement index 3 and 4) is a sampled controller, and it holds the lane at
-// that step but not at the 3DS's ~1/30 s frame: there it weaves, the wheel
-// flapping 7 to 10 degrees either way about once a second and the nose 2 to 5,
-// on the TrafficMover and the MellowMover alike, every traffic car (an offline
-// run of traffic.c's drive over the cars' own physics, TASKS.md #316). So the
-// frame is cut into steps of at most this.
+// PORT: the longest step a car is driven in. Retail's traffic steering is tuned
+// for the PC's 1/60 s frame and makes the cars weave in their lanes at the 3DS's
+// 1/30 s, so a frame is cut into steps of at most this.
 #define TR_STEP_SEC        (1.0f / 60.0f)
 
-// Think -> ChooseNewAction puts a car on the MellowMover for an avoid, a hit
-// and an unstuck (AIAction types 2, 8 and 1, 0x8002AC6C). Off holds an
-// avoiding car on the TrafficMover, which brakes it all the same.
+// Retail puts a car on physics (the MellowMover) to avoid something, as well as
+// after a hit (0x8002AC6C). False keeps an avoiding car on the cheaper
+// TrafficMover, which still brakes.
 static const bool kAvoidMellow = true;
 
-// TrafficMover's acceleration and braking, m/s^2, 4 samples over [0, 24.5865]
-// (TrafficAcceleration / TrafficBraking).
+// The TrafficMover's acceleration and braking, m/s^2: 4 samples evenly spaced from
+// rest to TR_MAX_SPEED (TrafficAcceleration / TrafficBraking).
 static const float kAccel[4] = { 3.57622f, 2.68216f, 2.01162f, 1.34108f };
 static const float kBrake[4] = { 6.70541f, 13.41082f, 20.11623f, 26.82164f };
 
-// bStringHash.
+// The hash textures are named by (retail's bStringHash).
 static u32 strHash(const char* s) {
 	u32 h = 0xFFFFFFFFu;
 	for (; *s; s++) h = h * 33u + (u8)*s;
@@ -80,6 +73,7 @@ static float clampf(float v, float lo, float hi) {
 	return v < lo ? lo : (v > hi ? hi : v);
 }
 
+// Reads one of the tables above at `speed`, between its samples.
 static float tableAt(const float t[4], float speed) {
 	const float x = clampf(speed, 0.0f, TR_MAX_SPEED) * (3.0f / TR_MAX_SPEED);
 	int i = (int)x;
@@ -87,7 +81,7 @@ static float tableAt(const float t[4], float speed) {
 	return t[i] + (t[i + 1] - t[i]) * (x - (float)i);
 }
 
-// bRandom on the traffic's own state (PORT: retail draws from the World's).
+// Random numbers from traffic's own state: a float in [0, f), an int in [0, n).
 static float randf(Traffic* t, float f) { return difficulty_random(&t->rng, f); }
 static int randi(Traffic* t, int n) { return n > 0 ? (int)rideinfo_random(&t->rng, (u32)n) : 0; }
 
@@ -96,6 +90,7 @@ static float dist2d(const float a[2], const float b[2]) {
 	return sqrtf(dx * dx + dy * dy);
 }
 
+// Half a car's length and width, m, with a typical car's where the data has none.
 static float carHalfL(const CarSim* s) {
 	return s->chassis.length > 1.0f ? s->chassis.length * 0.5f : 2.2f;
 }
@@ -104,13 +99,19 @@ static float carHalfW(const CarSim* s) {
 }
 
 // ---------------------------------------------------------------- lanes
+//
+// A traffic lane is 2 (innermost) to 5 (outermost) on the car's own side of the
+// road. A driving line is the route file's number for it: the lane itself going
+// forward, GPS_LANES_PER_SIDE higher going back.
 
 static int laneLine(int lane, bool fwd) { return lane + (fwd ? 0 : GPS_LANES_PER_SIDE); }
 
+// The lane, 2..5, that a node is in.
 static int nodeLane(const TrafficNode* nd) {
 	return nd->fwd ? nd->line : nd->line - GPS_LANES_PER_SIDE;
 }
 
+// Whether route `r` has traffic lane `lane` going that way.
 static bool routeHasLane(int r, int lane, bool fwd) {
 	return r >= 0 && lane >= 2 && lane <= 5 && gps_route_has_line(r, laneLine(lane, fwd));
 }
@@ -127,16 +128,15 @@ static void lanePos(int p, int lane, bool fwd, float out[3], float dir[2]) {
 	if (dir) { dir[0] = d[0]; dir[1] = d[1]; }
 }
 
-// GetFurthestOutsideTrafficLane: the highest lane, 5 down to 2, route `r`
-// has that way; -1 for none.
+// The outermost traffic lane route `r` has that way, -1 for none.
 static int outsideLane(int r, bool fwd) {
 	for (int lane = 5; lane >= 2; lane--)
 		if (routeHasLane(r, lane, fwd)) return lane;
 	return -1;
 }
 
-// ChooseNearestTrafficLane: the lane of point `p`'s route, that way, whose
-// position is nearest `pos`; -1 for none.
+// The lane of point `p`'s route, going that way, that is nearest to `pos`; -1 for
+// none.
 static int nearestLane(int p, bool fwd, const float pos[2]) {
 	const int r = gps_point_route(p);
 	int best = -1;
@@ -151,9 +151,9 @@ static int nearestLane(int p, bool fwd, const float pos[2]) {
 	return best;
 }
 
-// MaybeSwitchTrafficLanes (0x8001D7A8): `lane` where point `p`'s route has
-// it that way, else the nearest one it has within three, the higher first at
-// each step; `lane` unchanged when there is none.
+// The lane to use at point `p` for a car that wants `lane`: that one if the route
+// has it, else the nearest within three, outer first. `lane` unchanged when there
+// is none (MaybeSwitchTrafficLanes 0x8001D7A8).
 static int laneAt(int p, bool fwd, int lane) {
 	const int r = gps_point_route(p);
 	if (routeHasLane(r, lane, fwd)) return lane;
@@ -164,7 +164,8 @@ static int laneAt(int p, bool fwd, int lane) {
 	return lane;
 }
 
-// ChooseRandomValidTrafficLane (0x8002D7A0): the driving line, 2..9, or -1.
+// A random traffic line, 2..9, at point `p`: on the side `fwd` asks if it has any,
+// else the other; -1 for none (ChooseRandomValidTrafficLane 0x8002D7A0).
 static int randomLaneLine(Traffic* t, int p, bool fwd) {
 	const int r = gps_point_route(p);
 	for (int side = 0; side < 2; side++) {
@@ -180,9 +181,9 @@ static int randomLaneLine(Traffic* t, int p, bool fwd) {
 	return -1;
 }
 
-// DecideSignpostAsTraffic (0x8000A754) for a type-4 signpost: a coin, which
-// at a corner (bit 26) only a car in its route's furthest outside lane, whose
-// lane the new route has, may take.
+// Whether a car takes an optional turn: half the time. A corner (bit 26) is open
+// only to a car in its road's outermost lane, and only if the new road has that
+// lane too (DecideSignpostAsTraffic 0x8000A754).
 static bool decideTurn(Traffic* t, int p, bool fwd, int lane, int sign) {
 	const u32 bits = gps_sign_bits(sign);
 	float chance = 0.5f;
@@ -196,15 +197,14 @@ static bool decideTurn(Traffic* t, int p, bool fwd, int lane, int sign) {
 	return randf(t, 1.0f) < chance;
 }
 
-// FuturePoints::AdvancePoint (0x800339C4) for a traffic car (gps.c's
-// fpAdvance is the GPS's twin): the signposts at `*p` that apply to the way
-// the car is going (bit 18 against the direction), a dead end (traffic type 3)
-// ending the lane, the ones it must take (2 and 8) and the coin of type 4;
-// else the next point. A corner (bit 26) the car need not take is only
-// decided once the walk is 30 m (0x803184FC) past the last corner it took,
-// `sinceCorner`. `*lane` follows the car onto a new route, the nearest lane
-// where the new route lacks it; `*taken` gets the signpost taken, -1 for
-// none. False at the lane's end.
+// Moves the lane walk on by one route point, following signposts as a traffic car
+// does (FuturePoints::AdvancePoint 0x800339C4; gps.c's fpAdvance is the GPS's).
+//
+// Only signposts facing the way the car is going count. Type 3 is a dead end, 2
+// and 8 must be taken, and 4 is a coin toss; an optional corner also needs
+// `sinceCorner`, the metres since the last one, to be over 30. `*lane` follows
+// the car onto a new route, and `*taken` gets the signpost used, -1 for none.
+// False at the lane's end.
 static bool walkAdvance(Traffic* t, int* p, bool* fwd, int* lane, float sinceCorner,
 		int* taken) {
 	*taken = -1;
@@ -239,8 +239,8 @@ static bool walkAdvance(Traffic* t, int* p, bool* fwd, int* lane, float sinceCor
 	return true;
 }
 
-// How far point `to` is on from `from`, along the way a car facing `fwd`
-// drives there: FillUpArray's measure of a signpost's jump (gps.c jumpCost).
+// How far point `to` is ahead of `from` for a car driving `fwd` there, m. Negative
+// when a signpost's jump lands behind.
 static float jumpAhead(int from, bool fwd, int to) {
 	float d[2], a[3], b[3];
 	if (fwd) gps_point_fwd(from, d);
@@ -250,9 +250,9 @@ static float jumpAhead(int from, bool fwd, int to) {
 	return (b[0] - a[0]) * d[0] + (b[1] - a[1]) * d[1];
 }
 
-// FarEnoughFromPrevPoint (0x80034D98): a node on another route, at a point
-// with no signpost and no traffic intersection, must be over 5 m (0x80318558)
-// on from the last one along its lane, or it is dropped.
+// Whether a new node is worth keeping. One on another route with no signpost or
+// intersection is dropped unless it is over 5 m on from the last
+// (FarEnoughFromPrevPoint 0x80034D98).
 static bool farEnough(const TrafficNode* last, const TrafficNode* nd) {
 	if (gps_point_num_signs(nd->point) > 0 || ((gps_point_bits(nd->point) >> 19) & 0x3Fu) != 0x3Fu)
 		return true;
@@ -264,6 +264,7 @@ static bool farEnough(const TrafficNode* last, const TrafficNode* nd) {
 	return (nd->pos[0] - last->pos[0]) * d[0] + (nd->pos[1] - last->pos[1]) * d[1] > 5.0f;
 }
 
+// Fills in a node at route point `p`, `s` metres along the walk.
 static void setNode(TrafficNode* nd, int p, bool fwd, int lane, float s) {
 	nd->point = p;
 	nd->fwd = fwd;
@@ -276,18 +277,19 @@ static void setNode(TrafficNode* nd, int p, bool fwd, int lane, float s) {
 	nd->cap = TR_NO_CAP;
 }
 
+// The direction of travel at point `p` for a car going `fwd`.
 static void travelDir(int p, bool fwd, float d[2]) {
 	if (fwd) gps_point_fwd(p, d);
 	else     gps_point_back(p, d);
 }
 
+// The length of point `p`'s stretch of road going that way, m.
 static float pointLen(int p, bool fwd) {
 	return fwd ? gps_point_len(p) : gps_point_len_back(p);
 }
 
-// The road's edges at point `p`, metres right of the way `fwd` drives:
-// GetUnadjustedMinL / MaxL's +0x14 and +0x16, which a FuturePointBackwards
-// reads the other way round.
+// The road's edges at point `p`, metres right of a car driving `fwd` there (so the
+// left one is negative).
 static void roadEdges(int p, bool fwd, float* left, float* right) {
 	float l, r;
 	gps_point_halves(p, &l, &r);
@@ -295,9 +297,8 @@ static void roadEdges(int p, bool fwd, float* left, float* right) {
 	*right = fwd ? r : l;
 }
 
-// Node `nd` moved `localD` metres on from its point the way its lane runs
-// (FuturePoint::GetPosition from +0x54), its height eased toward the next
-// point's.
+// Moves node `nd` `localD` metres on from its route point, with its height eased
+// toward the next point's.
 static void nodeOn(TrafficNode* nd, float localD) {
 	nd->localD = localD;
 	if (localD == 0.0f) return;
@@ -315,11 +316,9 @@ static void nodeOn(TrafficNode* nd, float localD) {
 	}
 }
 
-// ScrubSpeeds (0x80036CD8) on the traffic lanes: no node faster than the one
-// before it plus 0.2 m/s a metre -- FillInDrivingLineSpeeds' pass over each
-// new point -- and up to the last corner none faster than the one after it
-// plus as much -- FinishInterpolatingCorners'. A corner's two nodes carry its
-// caps.
+// Smooths the walk's speeds so that a car slows in good time for a corner and picks
+// up gradually after it: no node may be faster than its neighbour by more than
+// TR_SCRUB_PER_M a metre (ScrubSpeeds 0x80036CD8).
 static void scrubSpeeds(TrafficCar* c) {
 	int lastCap = -1;
 	for (int k = 0; k < c->nNodes; k++) {
@@ -341,23 +340,19 @@ static void scrubSpeeds(TrafficCar* c) {
 	}
 }
 
-// InterpolateFuturePointsForCorner (0x80035230) on the one lane walked: the
-// old lane is cut short of the new road's near edge, and the walk rejoins the
-// new route 3 m (0x80318584) past the corner's apex. A lane's apex is the
-// middle of its quarter circle round the inner edge -- sqrt(d^2 / 2) on and in
-// from the edge, d its distance from it -- less 1.2 m (0x80318580); on a right
-// turn onto a route with an outside traffic lane that lane's apex is taken,
-// else the racing line's on a 5 m arc (sqrt 12.5, 0x8031856C). The cut is the
-// nearest of them all. `*p`, `*fwd` and `*lane` come in at the new route's
-// point and leave where the walk goes on from; `nd` is the node it rejoins
-// at, `*cornerD` the near edge's metres. False is retail's fallback
-// (LAB_800356C0): no old lane left short of the cut, the point taken as it is.
+// Joins the lane to a new road at a corner by cutting across it, instead of
+// running into the middle of the junction (InterpolateFuturePointsForCorner
+// 0x80035230). The old lane is trimmed short of the new road's near edge, and the
+// walk rejoins the new route 3 m past the corner's apex.
 //
-// PORT: GetFixup's per-line fixup is not applied. The cubic of Finish-
-// InterpolatingCorners (InterpolateSplineDrivingLinesForCorner 0x800361A8)
-// bends only the racing line, and its type-2 InterpolateDrivingLinesForCorner
-// keeps nothing, so a traffic lane runs straight from the cut to the new
-// point, as on the GameCube.
+// `*p`, `*fwd` and `*lane` come in at the new route's point and leave where the
+// walk goes on from. `nd` gets the node it rejoins at and `*cornerD` the near
+// edge, in metres along the walk. False when there is no old lane left before the
+// cut; the caller then uses the new point as it is.
+//
+// PORT: retail's small per-line correction (GetFixup) is not applied. Its curve
+// through the corner bends only the racing line, so a traffic lane is straight
+// from the cut to the new road, as on the GameCube.
 static bool cornerCut(Traffic* t, TrafficCar* c, int from, bool fromFwd, int* p, bool* fwd,
 		int* lane, TrafficNode* nd, float* cornerD) {
 	float od[2], nwd[2], p0[3], p1[3];
@@ -368,11 +363,11 @@ static bool cornerCut(Traffic* t, TrafficCar* c, int from, bool fromFwd, int* p,
 	const float oRight[2] = { od[1], -od[0] };
 	const float nRight[2] = { nwd[1], -nwd[0] };
 	TrafficNode* last = &c->node[c->nNodes - 1];
-	// D on the old route: the walk's metres, through the old point.
+	// The old route point, in metres along the walk.
 	const float s0 = last->s + (p0[0] - last->pos[0]) * od[0] + (p0[1] - last->pos[1]) * od[1];
 
-	// The new road's nearer edge along the old route, and the turn's side:
-	// right when the old road's right edge is the further along the new one.
+	// The new road's nearer edge along the old route, and which way the turn goes:
+	// right when the old road's right-hand side points along the new one.
 	float ol, orr, nl, nr;
 	roadEdges(from, fromFwd, &ol, &orr);
 	roadEdges(*p, *fwd, &nl, &nr);
@@ -384,8 +379,9 @@ static bool cornerCut(Traffic* t, TrafficCar* c, int from, bool fromFwd, int* p,
 	}
 	const bool right = oRight[0] * nwd[0] + oRight[1] * nwd[1] >= 0.0f;
 
-	// Each traffic slot's apex, the slots the route lacks too (their offsets
-	// read about the centre).
+	// Each lane's apex distance: the middle of a quarter circle round the corner's
+	// inner edge, less 1.2 m (0x80318580). The cut is made for the nearest of these
+	// and the racing line's, whose arc is 5 m. Lanes the road lacks count too.
 	const float rRace = sqrtf(12.5f);
 	float r[4], rMin = rRace;
 	for (int k = 0; k < 4; k++) {
@@ -397,8 +393,8 @@ static bool cornerCut(Traffic* t, TrafficCar* c, int from, bool fromFwd, int* p,
 	}
 	const float cut = edgeD + rMin;
 
-	// The old lane's nodes from 3 m short of the cut go, and it runs on
-	// straight in 3 m steps to within 6 m (0x80318588) of it.
+	// Drop the old lane's nodes near the cut, then run it on straight in 3 m steps
+	// to within 6 m of it.
 	while (c->nNodes > c->cur + 2 && c->node[c->nNodes - 1].s > cut - 3.0f) c->nNodes--;
 	last = &c->node[c->nNodes - 1];
 	if (last->s > cut - 3.0f) return false;
@@ -409,6 +405,8 @@ static bool cornerCut(Traffic* t, TrafficCar* c, int from, bool fromFwd, int* p,
 		last = e;
 	}
 
+	// The apex to aim for: on a right turn the new road's outermost lane's if it
+	// has one, else the racing line's.
 	int k = -1;
 	if (right) {
 		const int o = outsideLane(gps_point_route(*p), *fwd);
@@ -419,8 +417,7 @@ static bool cornerCut(Traffic* t, TrafficCar* c, int from, bool fromFwd, int* p,
 	const float apex[2] = { p0[0] + od[0] * on + oRight[0] * across,
 	                        p0[1] + od[1] * on + oRight[1] * across };
 
-	// Down the new route (AdvancePoint) until the apex, seen along it, plus
-	// 3 m is inside the point's length.
+	// Go on down the new route to the point whose stretch holds the apex plus 3 m.
 	float localD = 0.0f;
 	for (int n = 0; ; n++) {
 		float d[2], q[3];
@@ -442,13 +439,10 @@ static bool cornerCut(Traffic* t, TrafficCar* c, int from, bool fromFwd, int* p,
 	return true;
 }
 
-// Walks the car's lane on until it reaches TR_WALK_AHEAD past the car:
-// FillUpArray (0x800344F4) with one lane instead of every driving line. A
-// corner (a signpost with bit 26) is cut as InterpolateFuturePointsForCorner
-// does (cornerCut), and FinishInterpolatingCorners caps the lane at 6 m/s
-// there: the old lane's last node at 6 m/s plus 0.2 a metre short of the new
-// road's edge, the new one at 6 plus 0.2 a metre past it; scrubSpeeds then
-// ramps the nodes either side.
+// Lays the car's lane out until it reaches TR_WALK_AHEAD past the car, dropping the
+// nodes it has left behind (FillUpArray 0x800344F4, for one lane instead of every
+// driving line). At a corner the nodes either side get a speed cap, and scrubSpeeds
+// ramps the lane down to it and back up.
 static void walkExtend(Traffic* t, TrafficCar* c) {
 	// Drop the nodes the car is well past.
 	if (c->cur > TR_WALK_KEEP) {
@@ -470,9 +464,8 @@ static void walkExtend(Traffic* t, TrafficCar* c) {
 		}
 		const bool corner = sign >= 0 && ((gps_sign_bits(sign) >> 26) & 1u);
 		if (sign >= 0 && !corner) {
-			// A lane change or a merge can land level with, or behind, where
-			// the signpost is: outside a race FillUpArray walks on down the
-			// new route until it is 3 m (0x80318530) on.
+			// A lane change or merge can land level with the signpost or behind
+			// it, so walk on until the new point is 3 m ahead (0x80318530).
 			int n = 0, dummy;
 			while (!c->walkEnded && jumpAhead(from, fromFwd, p) < 3.0f)
 				if (++n > 100 || !walkAdvance(t, &p, &fwd, &lane, last->s - c->cornerS, &dummy))
@@ -491,6 +484,7 @@ static void walkExtend(Traffic* t, TrafficCar* c) {
 			nd.s = last->s + dist2d(last->pos, nd.pos);
 		}
 		if (corner) {
+			// 6 m/s at the new road's edge, a little more away from it.
 			c->cornerS = last->s;
 			if (cut) t->cornersCut++;
 			else     t->cornersStraight++;
@@ -510,7 +504,7 @@ static void walkExtend(Traffic* t, TrafficCar* c) {
 	scrubSpeeds(c);
 }
 
-// The lane's position, heading and speed `s` metres along the walk.
+// The lane's position and speed (may be NULL) `s` metres along the walk.
 static void walkSample(const TrafficCar* c, float s, float pos[3], float* speed) {
 	int i = c->cur;
 	while (i + 1 < c->nNodes - 1 && c->node[i + 1].s < s) i++;
@@ -527,8 +521,8 @@ static void walkSample(const TrafficCar* c, float s, float pos[3], float* speed)
 	if (speed) *speed = a->speed + (b->speed - a->speed) * u;
 }
 
-// Projects the car onto its lane: `progress`, `cur`, the lane's height and
-// direction under it and the car's offset off it, metres to the right.
+// Finds where the car is along its lane: sets `progress`, `cur` and `roadZ`, and
+// returns the lane's direction there and how far right of it the car is, m.
 static void walkTrack(TrafficCar* c, float dir[2], float* lateral) {
 	const float q[2] = { c->x, c->y };
 	dir[0] = cosf(c->heading);
@@ -544,13 +538,10 @@ static void walkTrack(TrafficCar* c, float dir[2], float* lateral) {
 		if (c->cur + 2 < c->nNodes) {
 			bool past = u >= 1.0f;
 			if (!past && len2 > 1e-8f) {
-				// PORT (#401): a car inside a corner never gets past the far
-				// node along its segment, so `progress` stalls; Think's
-				// ChangeCurrentL then takes the growing L as the lane's and
-				// the car orbits a target that no longer moves -- a donut at
-				// 6 m/s round any sharp corner (tools/carsim_walltest.c
-				// trafficcorner). Past the bisector at the node, it is on the
-				// next segment.
+				// PORT: a car cutting inside a corner may never pass the node
+				// measured along its own segment. Its progress would stall and
+				// it would circle a target that no longer moves. So it is on the
+				// next segment once past the line that bisects the corner.
 				const TrafficNode* n2 = &c->node[c->cur + 2];
 				const float fx = n2->pos[0] - b->pos[0], fy = n2->pos[1] - b->pos[1];
 				const float m2 = fx * fx + fy * fy;
@@ -586,9 +577,8 @@ static bool walkFinished(const TrafficCar* c) {
 	return c->progress >= c->node[c->nNodes - 1].s - 0.5f;
 }
 
-// The lane, 2..5, the walk's node `nd` is in.
-// FuturePoints +0xB8: how far along the walk lane `lane` runs unbroken from
-// the car's node.
+// How far along the walk lane `lane` runs without a break from the car's node, m
+// (FuturePoints +0xB8).
 static float laneExtent(const TrafficCar* c, int lane) {
 	float s = c->node[c->cur].s;
 	for (int k = c->cur; k < c->nNodes; k++) {
@@ -599,12 +589,9 @@ static float laneExtent(const TrafficCar* c, int lane) {
 	return s;
 }
 
-// CanChangeDrivingLine (0x8003AF48) from traffic lane `from` to `to`: `to`
-// is at the car's point (IsDrivingLineValid) and runs to the walk's end
-// (DoesDrivingLineExtendAllTheWayForCar; a traffic car is control mode 4, so
-// it is asked) or 25 m (0x803187C0) further than `from` does
-// (DoesDrivingLineExtendAtLeastAsFar). InvalidLaneChange is the drag race's
-// and is not asked outside one.
+// Whether the car may move from lane `from` to `to`: the road has `to` here, and
+// it runs to the end of the walk or 25 m further than `from` does
+// (CanChangeDrivingLine 0x8003AF48).
 static bool canChangeLane(const TrafficCar* c, int from, int to) {
 	if (to < 2 || to > 5 || c->nNodes < 2) return false;
 	const TrafficNode* nd = &c->node[c->cur];
@@ -613,11 +600,9 @@ static bool canChangeLane(const TrafficCar* c, int from, int to) {
 	return ext >= c->node[c->nNodes - 1].s || ext - laneExtent(c, from) >= 25.0f;
 }
 
-// SetChoice (0x8001CE04) to another lane. Retail's FuturePoints hold every
-// driving line at once, so its choice just picks another; the port's walk
-// holds one, so its points move to the new lane (laneAt where a route lacks
-// it, as FillUpDriveTarget's MaybeSwitchTrafficLanes does) and the walk goes
-// on in it. The drive target's L eases the car across (driveLAt).
+// Moves the car's lane to another one. Retail keeps every lane laid out and just
+// picks another; the port keeps one, so its nodes are moved over. The car itself
+// is eased across by driveLAt (SetChoice 0x8001CE04).
 static void changeLane(Traffic* t, TrafficCar* c, int lane) {
 	for (int k = 0; k < c->nNodes; k++) {
 		TrafficNode* nd = &c->node[k];
@@ -633,7 +618,7 @@ static void changeLane(Traffic* t, TrafficCar* c, int lane) {
 	t->laneChanges++;
 }
 
-// The way the walk runs `s` metres along it.
+// The lane's direction `s` metres along the walk.
 static void walkDirAt(const TrafficCar* c, float s, float dir[2]) {
 	int i = c->cur;
 	while (i + 1 < c->nNodes - 1 && c->node[i + 1].s < s) i++;
@@ -649,10 +634,10 @@ static void walkDirAt(const TrafficCar* c, float s, float dir[2]) {
 	}
 }
 
-// ChangeCurrentL (0x8001DADC) down the drive target: from the car's L at the
-// last Think, back toward the lane (SetChoice's L, 0) by 0.151 m (0x803172C4)
-// a metre. PORT: the clamp to the road's edges (GetMinL / GetMaxL) is left
-// out; the lanes are inside them.
+// How far right of the lane the drive target is `s` metres along the walk: the
+// car's offset at its last Think, shrinking by 0.151 m a metre (ChangeCurrentL
+// 0x8001DADC). PORT: retail's clamp to the road's edges is left out, as the lanes
+// are inside them.
 static float driveLAt(const TrafficCar* c, float s) {
 	const float m = fmaxf(0.0f, fabsf(c->driveL) - 0.151f * fmaxf(0.0f, s - c->driveS));
 	return c->driveL < 0.0f ? -m : m;
@@ -666,41 +651,40 @@ static void playerPos(const CarSim* player, float out[3]) {
 	out[2] = player->rbPos[2];
 }
 
-// TheTrackPathManager +0x2C (0x803F4494): a race's path is loaded, so a
-// distance round it means something. traffic_update has the race's frame in
-// t->rc whenever this is true.
+// Whether distances round a race can be used. t->rc is always set during an update
+// when this is true.
 static bool racing(const Traffic* t) { return t->race; }
 
-// pCurrentRace's state is RACE_STAGE_RACING. Free roam's race always is.
+// Whether the race is under way; free roam always counts as so.
 static bool raceOn(const Traffic* t) {
 	return !t->race || (t->rc && t->rc->stage == RACE_STAGE_RACING);
 }
 
-// CompareDistances (0x8020309C): a - b round the race.
+// How far `a` is ahead of `b` round the race, m (CompareDistances 0x8020309C).
 static float compareDist(const Traffic* t, float a, float b) {
 	return race_route_compare(t->rc->route, a, b);
 }
 
-// DistanceAroundTrackIsValid (0x801F4E28): racing, the point's route one the
-// race measures (not bit 9), and the point's own bit 29.
+// Whether point `p` has a usable distance round the race: its route must be one the
+// race measures (bit 9 clear) and its own bit 29 set (DistanceAroundTrackIsValid
+// 0x801F4E28).
 static bool distValid(const Traffic* t, int p) {
 	return racing(t) && !((gps_route_bits(gps_point_route(p)) >> 9) & 1u) &&
 		((gps_point_bits(p) >> 29) & 1u);
 }
 
-// GetBits(route, 1, 1) while racing: route `r` runs against the race, so its
-// sides swap wherever traffic picks one by the race's way.
+// Whether route `r` runs against the race, so that its sides must be swapped
+// wherever traffic picks one by the race's way.
 static bool againstRace(const Traffic* t, int r) {
 	return racing(t) && ((gps_route_bits(r) >> 1) & 1u);
 }
 
-// WantTrafficCarGoingForwardsWRTRace (0x8002F4C8): Random(1) < 1 - TrackInfo
-// +0x108[level].
+// Picks which way a new car should go: with the race, except for the track's share
+// of oncoming traffic (WantTrafficCarGoingForwardsWRTRace 0x8002F4C8).
 static bool wantForwards(Traffic* t) { return randf(t, 1.0f) < 1.0f - t->oncoming; }
 
-// TooCloseToAnotherCar(bVector2) (0x8002F844): within `minDist` of any car in
-// the world but `self` -- the player, the race's AI cars, and each traffic car
-// that is on the road and not stopped.
+// Whether `pos` is within `minDist` of the player, an AI racer or a moving traffic
+// car other than `self` (TooCloseToAnotherCar 0x8002F844).
 static bool tooClose(const Traffic* t, int self, const CarSim* player, const float pos[3],
 		float minDist) {
 	if (player) {
@@ -720,9 +704,9 @@ static bool tooClose(const Traffic* t, int self, const CarSim* player, const flo
 	return false;
 }
 
-// TooCloseToAnotherCar(float) (0x8002F9AC): the same round the race, from
-// distance `d`. A traffic car is too close either way; the player or a racer
-// only when `d` is ahead of it, by under `minDist`.
+// The same measured round the race, from distance `d`. A traffic car is too close
+// on either side; the player or a racer only when `d` is ahead of them
+// (TooCloseToAnotherCar 0x8002F9AC).
 static bool tooCloseDist(const Traffic* t, int self, float d, float minDist) {
 	const TrafficRace* rc = t->rc;
 	float x = compareDist(t, d, rc->playerDist);
@@ -739,8 +723,8 @@ static bool tooCloseDist(const Traffic* t, int self, float d, float minDist) {
 	return false;
 }
 
-// CheckIsVisibleOnRaceTrack(bVector2) (0x8002F3E4): the race on and the
-// player under 250 m away.
+// Whether the player could see a car at `pos`: under 250 m away, with the race on
+// (CheckIsVisibleOnRaceTrack 0x8002F3E4).
 static bool visibleAt(const Traffic* t, const CarSim* player, const float pos[3]) {
 	if (!player || !raceOn(t)) return false;
 	float pp[3];
@@ -748,25 +732,23 @@ static bool visibleAt(const Traffic* t, const CarSim* player, const float pos[3]
 	return dist2d(pp, pos) < TR_VISIBLE_M;
 }
 
-// CheckIsVisibleOnRaceTrack(float) (0x8002F434): the race on and the player
-// under 250 m away round it (GetDATToClosestPlayer 0x80211418).
+// The same measured round the race, at distance `d` (0x8002F434).
 static bool visibleDist(const Traffic* t, float d) {
 	return raceOn(t) && fabsf(compareDist(t, t->rc->playerDist, d)) < TR_TELEPORT_FROM_M;
 }
 
-// CheckIsVisibleOnRaceTrack(Car*) (0x8002F348): by the car's distance round
-// the race while racing, else where it is.
+// The same for a traffic car: round the race while racing, else in a straight line
+// (0x8002F348).
 static bool visibleCar(const Traffic* t, const TrafficCar* c, const CarSim* player) {
 	if (racing(t)) return visibleDist(t, c->coord.dist);
 	const float cp[3] = { c->x, c->y, c->roadZ };
 	return visibleAt(t, player, cp);
 }
 
-// CanPlaceCarHere (0x8002F130) at route point `p`. Before a race starts no
-// car goes behind the start line or within the track's +0xF8 metres past it
-// (unless its +0xF4 allows); then the point must be out of the player's sight
-// and `minDist` from every car -- round the race where the point has a race
-// distance, else in a straight line.
+// Whether a car may appear at route point `p`: out of the player's sight and at
+// least `minDist` from every other car. Before a race starts it must also be clear
+// of the start line, unless the track allows traffic there (CanPlaceCarHere
+// 0x8002F130).
 static bool canPlace(const Traffic* t, int self, const CarSim* player, int p, float minDist) {
 	if (!t->startOk && racing(t) && !t->rc->started &&
 			compareDist(t, gps_point_race_dist(p), t->rc->startDist) < t->startClear)
@@ -780,9 +762,9 @@ static bool canPlace(const Traffic* t, int self, const CarSim* player, int p, fl
 	return !visibleAt(t, player, pos) && !tooClose(t, self, player, pos, minDist);
 }
 
-// CreateNewCar (0x8002D4C4) / TeleportCar (0x8002EE7C): the car on `line` at
-// point `p`, facing the lane's way, rolling at the lane's speed, on the
-// TrafficMover.
+// Puts car `i` on driving line `line` at point `p`, facing the lane's way, already
+// rolling at the lane's speed and fresh from any hit (CreateNewCar 0x8002D4C4,
+// TeleportCar 0x8002EE7C).
 static void putCar(Traffic* t, int i, int p, int line) {
 	TrafficCar* c = &t->car[i];
 	const bool fwd = line < GPS_LINE_TRAFFIC_BACK;
@@ -837,13 +819,14 @@ static void putCar(Traffic* t, int i, int p, int line) {
 	c->drv.prevBrake = 0.0f;
 }
 
+// Takes a car off the road, free for the teleporter to use at once.
 static void disableCar(TrafficCar* c) {
 	c->active = false;
 	c->stopped = true;
 }
 
-// GenerateRandomPoint: uniform over the points of every route with traffic
-// lanes on the side `fwd` says.
+// A random route point, evenly over every route with traffic lanes that way; -1 for
+// none (GenerateRandomPoint).
 static int randomPoint(Traffic* t, bool fwd) {
 	const int* cum = fwd ? t->cumFwd : t->cumBack;
 	const int total = fwd ? t->totalFwd : t->totalBack;
@@ -858,10 +841,9 @@ static int randomPoint(Traffic* t, bool fwd) {
 	return gps_route_first(lo) + (k - cum[lo]);
 }
 
-// PlaceNewCarOntoRaceTrack (0x8002D0B0): a point posted for traffic both
-// ways and not its route's last, where CanPlaceCarHere allows at the track's
-// spacing, then a lane the way the car is to go -- the race's way, on a route
-// that runs against the race.
+// Puts car `i` somewhere random on the road network, or takes it off the road after
+// TR_PLACE_TRIES misses. The point must allow traffic both ways and not be its
+// route's last (PlaceNewCarOntoRaceTrack 0x8002D0B0).
 static void placeNewCar(Traffic* t, int i, const CarSim* player) {
 	for (int tries = 0; tries < TR_PLACE_TRIES; tries++) {
 		const bool fwd = wantForwards(t);
@@ -878,11 +860,10 @@ static void placeNewCar(Traffic* t, int i, const CarSim* player) {
 	disableCar(&t->car[i]);
 }
 
-// TooManyStalledCarsNearThisCar (0x80030040): a slow player and a traffic car
-// all but stopped within 250 m of it round the race. PORT: free roam has no
-// race distance, so there it is straight-line. Retail's is map-wide there:
-// PathsFreeRoam.bin has no 0x34148 path points, so UpdatePosition (0x8020281C)
-// finds none and every car's Car +0x8EC is 0 (TASKS.md #341).
+// Whether the player is slow with a nearly stopped traffic car within 250 m, in which
+// case no more are sent to the jam (TooManyStalledCarsNearThisCar 0x80030040).
+// PORT: free roam has no race distance, so it is measured in a straight line there;
+// retail's distances are all 0 in free roam, which makes its check map-wide.
 static bool tooManyStalled(const Traffic* t, const CarSim* player) {
 	if (!player || player->speed >= TR_STALL_PLAYER) return false;
 	float pp[3];
@@ -898,15 +879,15 @@ static bool tooManyStalled(const Traffic* t, const CarSim* player) {
 	return false;
 }
 
-// Why a teleport failed, for the log: the player outside every traffic zone,
-// a stalled car near a slow player, no route point near the player, the walk
-// at a lane's end, past 500 m of the player, out of steps, or (racing) a spot
+// Why a teleport failed, for the log: the player is in no traffic zone, a stalled
+// car is near a slow player, there is no route point near the player, the road ran
+// out, the search passed 500 m, it ran out of steps, or (racing) the spot was
 // further from the player than the car already is.
 enum { TF_NO_ZONE, TF_STALLED, TF_NO_POINT, TF_DEAD_END, TF_TOO_FAR, TF_NO_ROOM, TF_FURTHER };
 
-// GetMinDistanceBetweenCars (0x8002FC10): the spacing the player's traffic
-// zone asks for at the traffic level (the zone's +0x30 + (level - 1) * 4), or
-// TR_NO_TELEPORT and why.
+// The spacing between cars that the player's traffic zone asks for at the traffic
+// level, m. TR_NO_TELEPORT, with the reason in `*why`, when no car should be moved
+// (GetMinDistanceBetweenCars 0x8002FC10).
 static float minDistance(Traffic* t, const CarSim* player, int* why) {
 	*why = TF_NO_ZONE;
 	if (!t->paths || !player) return TR_NO_TELEPORT;
@@ -940,44 +921,32 @@ static int playerPoint(const CarSim* player, bool* fwd) {
 	return pick.point;
 }
 
-// GuessTargetDestinations (0x800174E8) as the teleporter calls it: one
-// target, for traffic. From point `*p` going `*fwd`, `metres` on: each point
-// takes its length off what is left (going back, the start point's own is
-// added first), and the first point to take it under 0 (DAT_80316FE4) is the
-// target, written back to `*p` / `*fwd`.
+// Finds the route point `metres` down the road from `*p` going `*fwd`, and writes it
+// back to both. False when the road runs out (GuessTargetDestinations 0x800174E8).
 //
-// At a point, its signposts that apply to the way the walk is going (bit 18
-// against it), in order:
-// - sign type 3, a dead end: what is left becomes -1 (DAT_80316FE8), so the
-//   point itself is the target;
-// - with the point posted for traffic -- forward, whichever the way, as
-//   retail reads it -- traffic sign type 7 is passed by and type 2 taken: the
-//   walk jumps to the signpost's point less its along-distance (the route's
-//   own forward direction) and turns round on bit 23;
-// - any other is a junction: the straight on goes in at the front of a
-//   20-entry ring deque, and the turn at the front on a coin under 0.5
-//   (DAT_80316FF0; racing, when its sign type is 0) or else at the back. The
-//   walk stops there, after the point's other signposts have had their go.
-// With none of them in the way the walk takes the route's next point. A walk
-// also stops at a route's end and on a point not posted at all the way the
-// search started (cr4, set once from the argument: a jump that turns the walk
-// round does not change it). A stopped walk goes on from the deque's front;
-// an empty deque is a failure. Caps: numRoutes << 10 steps (TheTrackRoute-
-// Manager +0x2EF8) and NumSignposts pops (r13-0x62B8).
+// The walk takes each point's length off what is left and stops when that goes
+// negative. On the way, the signposts facing it are read in order:
+// - sign type 3, a dead end: the target is this point;
+// - where traffic is allowed, traffic type 7 is ignored and type 2 is always taken;
+// - any other is a junction: both ways on go in a small queue (a ring), and the walk
+//   carries on from its front. The turn goes in front on a coin toss or, racing,
+//   when its sign type is 0; otherwise at the back.
+// The walk also drops the way it is on at a route's end, and at a point that is not
+// open the way the search STARTED, even if a jump has since turned it round.
 //
-// PORT: a signpost whose point does not resolve (gps_sign_to -1) is a turn
-// that cannot be taken: a forced one stops the walk, a junction keeps only
-// its straight on. Retail's data has none.
+// PORT: a signpost with no destination cannot be taken: a forced one ends that way,
+// a junction keeps only its straight on. Retail's data has none.
 #define TR_GUESS_DEQUE 20
 
+// A way on that is still to be tried: the point, metres left and direction.
 typedef struct {
 	int p;
 	float left;
 	bool fwd;
 } GuessStep;
 
-// How far a signpost's point `to` is along route point `p`'s own forward
-// direction: what GuessTargetDestinations takes off for the jump.
+// How far signpost destination `to` is ahead of point `p` in the route's forward
+// direction, whichever way the walk is going (as retail measures the jump).
 static float guessAlong(int p, int to) {
 	float d[2], a[3], b[3];
 	gps_point_fwd(p, d);
@@ -1083,15 +1052,13 @@ int traffic_route_point(const CarSim* car, bool* fwd) {
 	return car ? playerPoint(car, fwd) : -1;
 }
 
-// GetAlternateStartingPoints (0x8002E390): the player's point `p`, walked the
-// way `fwd` says, and up to two more on other routes alongside -- the first
-// point of each route whose box, 30 m (0x803181B8) past the road's wider half
-// all round, holds `p`, that runs within 0.85 (0x803181C8) of along or against
-// it, is posted for traffic the way it would be walked, and lies 2 to 30 m
-// (0x803181BC) out past either edge and no further along or back than the
-// point's length or 20 m (0x803181B4). A route's points are tried a
-// distance / 50 m (0x803181D8) apart. Each is walked the player's way, or
-// the other where its route runs against the player's.
+// Collects the points a teleport may search from: the player's own `p`, and up to
+// two more on roads alongside, such as the other half of a dual carriageway
+// (GetAlternateStartingPoints 0x8002E390). Returns how many.
+//
+// A road alongside is one that runs nearly parallel, allows traffic, and lies 2 to
+// 30 m past either edge of the player's road. Each start is walked the player's way,
+// so against its route where that runs the other way.
 static int alternateStarts(int p, bool fwd, int pts[3], bool fwds[3]) {
 	pts[0] = p;
 	fwds[0] = fwd;
@@ -1128,6 +1095,7 @@ static int alternateStarts(int p, bool fwd, int pts[3], bool fwds[3]) {
 					break;
 				}
 			}
+			// Skip ahead by distance: far-off points cannot match.
 			const int step = (int)(sqrtf(dx * dx + dy * dy) / 50.0f);
 			k += step < 1 ? 1 : step;
 		}
@@ -1135,15 +1103,15 @@ static int alternateStarts(int p, bool fwd, int pts[3], bool fwds[3]) {
 	return n;
 }
 
-// TryToTeleportCarOntoRaceTrack (0x8002E9BC): from the player's point or one
-// of its alternates, in turn (the counter at +0xC), 250 m on down the road and
-// then point by point to 500 m.
+// Moves car `i` to a road near the player: the first free spot between 250 and 500 m
+// off, searching from the player's road and those alongside in turn
+// (TryToTeleportCarOntoRaceTrack 0x8002E9BC).
 //
-// Racing, the walk goes the race's way, or back down it when the player is
-// going the wrong way at speed or, below it, on a coin; and a car still on the
-// road is never sent further from the player round the race than it is.
-// PORT: in free roam the walk starts the way the player is driving rather
-// than down the route (retail's direction 1 there).
+// It searches ahead, or behind on a coin toss when the player is slow, or behind when
+// a fast player is going the wrong way round a race. In a race a car still on the
+// road is never sent further from the player than it is.
+// PORT: in free roam "ahead" is the way the player is driving; retail uses the
+// route's own direction.
 static bool teleportOntoTrack(Traffic* t, int i, const CarSim* player, float minDist, int* why) {
 	TrafficCar* const c = &t->car[i];
 	const bool wantFwd = wantForwards(t);
@@ -1190,9 +1158,8 @@ static bool teleportOntoTrack(Traffic* t, int i, const CarSim* player, float min
 			putCar(t, i, p, line);
 			return true;
 		}
-		// The next step: the spacing, or the point's own length if longer. A
-		// search that fails or ends on the same point (a dead end there) is a
-		// failure: retail's doubling loop never gets a second go.
+		// On by the spacing, or by the point's own length if that is longer.
+		// Ending on the same point means a dead end.
 		const float len = gps_point_len(p);
 		const int was = p;
 		*why = TF_DEAD_END;
@@ -1203,14 +1170,12 @@ static bool teleportOntoTrack(Traffic* t, int i, const CarSim* player, float min
 	return false;
 }
 
-// ---------------------------------------------------------------- the drag
+// ---------------------------------------------------------------- drag races
 
-// FindClosestPointAheadAtLeastThisFarAway (0x801F88D4) on route `r`: the
-// point whose distance away from `dist` -- GetDistanceAway: round the race
-// (0x801F8160), or with `pos` the larger of the straight line to it and the
-// race gap less 50 m (0x801F7FB4) -- passes `ahead` by the least, of those
-// ahead of `dist` round the race. The scan skips (excess / 50) - 2 points
-// past one that is far over. -1 for none.
+// The point on route `r` that is nearest to being `ahead` metres past `dist` round
+// the race without falling short; -1 for none. With `pos`, distance is the larger of
+// the straight line from it and the race gap less 50 m
+// (FindClosestPointAheadAtLeastThisFarAway 0x801F88D4).
 static int routePointAhead(const Traffic* t, int r, float dist, float ahead, const float* pos) {
 	const int first = gps_route_first(r), n = gps_route_points(r);
 	int best = -1;
@@ -1230,17 +1195,16 @@ static int routePointAhead(const Traffic* t, int r, float dist, float ahead, con
 			best = p;
 			bestOver = over;
 		}
+		// Skip on quickly while the point is far past what is wanted.
 		const int skip = (int)(over / 50.0f) - 2;
 		if (skip > 0) k += skip;
 	}
 	return best;
 }
 
-// GetClosestPointToThisPosition (0x8002DCF8): over every route with traffic
-// lanes the way `fwd` asks (flipped on a route against the race), its point
-// above, if posted for traffic `fwd` and not at the route's end that way
-// (IsEnoughRoomLeftOnRoute 0x8002DE94); of those, the one nearest ahead of
-// `dist` round the race. -1 for none.
+// The same over every route with traffic that way: the nearest point ahead that
+// allows traffic and is not at its route's end; -1 for none
+// (GetClosestPointToThisPosition 0x8002DCF8).
 static int closestPointAhead(const Traffic* t, float dist, float ahead, const float* pos, bool fwd) {
 	int best = -1;
 	float bestRel = 999999.0f;
@@ -1260,12 +1224,9 @@ static int closestPointAhead(const Traffic* t, float dist, float ahead, const fl
 	return best;
 }
 
-// PlaceNewCarOntoDragTrack (0x8002D2C8), PlaceNewCar's first choice in a
-// drag (TheRaceParameters +0x40, g_tweakIsDragRace): car `i` (DriverInfo id
-// 50 + i, AddTrafficCars') goes down the strip from the start, up to 100
-// tries, the n-th at (n + i) x the track's +0x100 spacing on, at a point
-// CanPlaceCarHere allows at that spacing, in a lane the way it is to go.
-// PORT: PlaceNewCar falls back on PlaceNewCrossTrafficCar, not ported.
+// Puts car `i` on a drag strip at the start: cars are spaced down it from the start
+// line, each trying one spacing further on per miss (PlaceNewCarOntoDragTrack
+// 0x8002D2C8). PORT: retail falls back on cross traffic, which is not ported.
 static bool placeNewCarDrag(Traffic* t, int i, const CarSim* player) {
 	if (!racing(t)) return false;
 	const float spacing = t->initialSpacing;
@@ -1282,10 +1243,8 @@ static bool placeNewCarDrag(Traffic* t, int i, const CarSim* player) {
 	return false;
 }
 
-// TryToTeleportCarOntoDragTrack (0x8002DB3C): the nearest point 250 m
-// (r13 - 0x7EBC) or more ahead of the player round the strip -- by the
-// larger of the straight line and the race gap less 50 m -- in a lane the
-// wanted way, if CanPlaceCarHere allows at the zone's spacing. One go.
+// Moves car `i` to the nearest point 250 m or more ahead of the player on a drag
+// strip. One try only (TryToTeleportCarOntoDragTrack 0x8002DB3C).
 static bool teleportOntoDrag(Traffic* t, int i, const CarSim* player, float minDist, int* why) {
 	*why = TF_NO_POINT;
 	if (!racing(t)) return false;
@@ -1301,16 +1260,13 @@ static bool teleportOntoDrag(Traffic* t, int i, const CarSim* player, float minD
 	return true;
 }
 
-// DbgTrafficBehind, a diagnostic and not retail: car 0 put down `dbgBehindM`
-// metres back down the road from the player, in the player's lane, so that it
-// comes up on the player -- the avoid's lane change on demand. Negative puts
-// it that far up the road instead, standing on its brakes (StopDriving), for
-// the player to drive into: the crash camera's wild hit (main.c, #335).
-// False when there is no lane to put it in yet; only the first miss is logged.
+// DbgTrafficBehind, a test aid that is not in retail. Puts car 0 `dbgBehindM` metres
+// behind the player in the player's lane, so it catches up and has to change lane.
+// Negative parks it that far ahead instead, to test the crash camera. False when
+// there is no lane to use yet; only the first miss is logged.
 static bool dbgPlaceBehind(Traffic* t, const CarSim* player, void (*log)(const char*)) {
-	// Ahead, it waits for the player to be going fast enough for the hit to
-	// be a crash: wildCollision's impulse of 30 (carsim.c) comes to about 30
-	// m/s of closing speed between two cars.
+	// Ahead, wait until the player is fast enough for the hit to count as a
+	// crash, about 30 m/s of closing speed.
 	if (t->dbgBehindM < 0.0f && hypotf(player->vel[0], player->vel[1]) < 33.0f)
 		return false;
 	// The nearest lane that runs the way the player faces: a two-way street
@@ -1344,9 +1300,8 @@ static bool dbgPlaceBehind(Traffic* t, const CarSim* player, void (*log)(const c
 		if (log && !quiet) log(b);
 		return false;
 	}
-	// Back down the player's own route (or on up it), point by point: no
-	// signposts, which walkOn would take the way a car leaving the player
-	// would.
+	// Follow the player's own route point by point. Signposts are ignored: they
+	// would lead the way a car leaving the player goes.
 	const bool ahead = t->dbgBehindM < 0.0f;
 	const float want = fabsf(t->dbgBehindM);
 	int p = pp;
@@ -1389,9 +1344,9 @@ static bool dbgPlaceBehind(Traffic* t, const CarSim* player, void (*log)(const c
 	return true;
 }
 
-// TrafficTeleporter::DoTimestep's think (0x8002C8B0): round robin from the
-// last car, ONE attempt at a car it may teleport (CanWeTeleportThisCar
-// 0x8002CB6C: stopped, or out of the player's sight).
+// The teleporter's turn, once a second: takes the next car that is off the road or
+// out of sight and makes ONE attempt to move it near the player
+// (TrafficTeleporter::DoTimestep 0x8002C8B0).
 static void teleporterThink(Traffic* t, const CarSim* player) {
 	for (int n = 0; n < t->count; n++) {
 		const int i = (t->lastCar + 1 + n) % t->count;
@@ -1401,9 +1356,7 @@ static void teleporterThink(Traffic* t, const CarSim* player) {
 		int why;
 		const float minDist = minDistance(t, player, &why);
 		bool ok = false;
-		// TryToTeleportCar (0x8002D9D0): the drag strip's own in a drag,
-		// else round the race. PORT: cross traffic first in retail; not
-		// ported.
+		// PORT: retail tries cross traffic first; it is not ported.
 		if (minDist != TR_NO_TELEPORT)
 			ok = t->drag ? teleportOntoDrag(t, i, player, minDist, &why)
 				: teleportOntoTrack(t, i, player, minDist, &why);
@@ -1418,18 +1371,17 @@ static void teleporterThink(Traffic* t, const CarSim* player) {
 	}
 }
 
-// ---------------------------------------------------------------- Think
+// ---------------------------------------------------------------- driver's senses
 
-// IsSomeoneAheadInThisLane (0x8000EC44) over the port's stand-in for the
-// NearbyAvoidableList (Build 0x8022F998): the player's car and every other
-// traffic car on the road within `range`, measured along the lane's direction
-// at the car and across it. The nearest one ahead and in the lane -- across
-// it by no more than the two half-widths and 0.5 m -- that is closing on the
-// car (the gap over the closing speed), or within `look` metres, or within
-// 20 m of a car that is all but stopped. Returns who (TRAFFIC_MAX for the
-// player, -1 for nobody), with its time and gap. The lane is centred `shift`
-// metres right of the car: 0 for where the car is (retail's L, the car's
-// own), a lane's offset for TryLane's (L 0 on that lane).
+// The nearest car in the lane ahead that this one has to care about: a car index,
+// TRAFFIC_MAX for the player, -1 for nobody (IsSomeoneAheadInThisLane 0x8000EC44).
+//
+// `dir` is the lane's direction and `shift` how many metres right of the car the lane
+// is. Cars within `range` count if the gap is closing, if they are within `look`
+// metres, or if this car is all but stopped within 20 m of them. `*outTime` gets the
+// seconds until they meet (0 for those last two), `*outGap` the metres between
+// bumpers, and `*outRelV` (may be NULL) their speed relative to this car.
+// PORT: goes over all the cars, where retail keeps a list of those nearby.
 static int someoneAhead(const Traffic* t, int self, const CarSim* player, const float dir[2],
 		float range, float look, float shift, float* outTime, float* outGap, float* outRelV) {
 	const TrafficCar* c = &t->car[self];
@@ -1471,12 +1423,14 @@ static int someoneAhead(const Traffic* t, int self, const CarSim* player, const 
 	return best;
 }
 
-// SetDesiredSpeedAsTraffic (0x8000B2D8).
+// The speed the car should drive at when nothing is in its way: the lane's speed here
+// or a little ahead, whichever is lower, and less before a crest that would throw it
+// into the air (SetDesiredSpeedAsTraffic 0x8000B2D8).
 static float desiredSpeed(const TrafficCar* c) {
 	if (c->stopped || c->stopDriving) return 0.0f;
 	const float v = c->sim.speed;
 	float maxV = TR_MAX_SPEED;
-	// The steepest drop in slope over the next max(20, 1.3 v) m.
+	// The sharpest downward change of slope over the next stretch.
 	const float window = fmaxf(20.0f, 1.3f * v);
 	float worst = 0.0f, worstAt = 0.0f;
 	for (int i = c->cur; i + 2 < c->nNodes; i++) {
@@ -1492,7 +1446,8 @@ static float desiredSpeed(const TrafficCar* c) {
 		if (change < worst) { worst = change; worstAt = at; }
 	}
 	if (worst < -0.1f) {
-		// TrafficSpeedDistanceToJumpSpeedReduction, {(10, 1), (40, 0)}.
+		// Down to 10 m/s at 10 m from it, no limit yet at 40 m
+		// (TrafficSpeedDistanceToJumpSpeedReduction).
 		const float g = clampf((40.0f - worstAt) / 30.0f, 0.0f, 1.0f);
 		maxV = (maxV - 10.0f) * (1.0f - g) + 10.0f;
 	}
@@ -1505,17 +1460,17 @@ static float desiredSpeed(const TrafficCar* c) {
 
 // ---------------------------------------------------------------- intersections
 //
-// TrafficIntersection (0x8002B930 on): where two routes cross, which one has
-// the right of way (the baton) and the traffic coming down each. Every one of
-// the PC's 4636, free roam's 38 among them, is type 1: the first route goes,
-// the second gives way to it.
+// Where two routes cross, each car coming up is listed with its distance and arrival
+// time, and one route at a time holds the "baton", the right of way (retail's
+// TrafficIntersection, 0x8002B930 on). Every intersection in the PC's data is type
+// 1: the first route goes and the second gives way.
 
-#define TR_STOP_ZONE_M   12.0f     // GetLengthOfStoppingZone (0x80317E70)
-#define TR_GIVE_WAY_ETA  3.0f      // AllowedToProceed: the first route's soonest car (0x80317E74)
-#define TR_ETA_NONE      99999.0f  // GetSoonestIncomingCarETA with nobody coming (0x80317E7C)
-#define TR_OBEY_LOOK     30.0f     // Obey's CalculatePointsToDrive (0x80316C0C)
+#define TR_STOP_ZONE_M   12.0f     // length of the zone where a car waits (0x80317E70)
+#define TR_GIVE_WAY_ETA  3.0f      // the second route goes if nobody is nearer, s (0x80317E74)
+#define TR_ETA_NONE      99999.0f  // arrival time when nobody is coming (0x80317E7C)
+#define TR_OBEY_LOOK     30.0f     // start slowing this far off, m (0x80316C0C)
 
-// RecomputeSoonestIncomingCar (0x8002C058).
+// Finds again which car will arrive first down route `side`.
 static void interRecompute(TrafficInter* in, int side) {
 	in->soonest[side] = -1;
 	float best = 999999.0f; // 0x80317E84
@@ -1527,13 +1482,12 @@ static void interRecompute(TrafficInter* in, int side) {
 	}
 }
 
-// GetSoonestIncomingCarETA (0x8002C028).
+// Seconds until the first car down route `side` arrives.
 static float interSoonestEta(const TrafficInter* in, int side) {
 	return in->soonest[side] < 0 ? TR_ETA_NONE : in->car[in->soonest[side]].eta;
 }
 
-// RemoveMeFromAllTrafficIntersections (0x80008C10): RemoveCarFromList
-// (0x8002BFC8) at each.
+// Takes a car off every intersection's list.
 static void interRemoveAll(Traffic* t, int car) {
 	for (int x = 0; x < t->nInter; x++) {
 		TrafficInter* in = &t->inter[x];
@@ -1547,9 +1501,9 @@ static void interRemoveAll(Traffic* t, int car) {
 	}
 }
 
-// AllowedToProceed (0x8002BC20) for types 1 and 2: the route with the baton
-// goes and the other waits; with no baton the first goes, and the second
-// only if nothing on the first is under 3 s off.
+// Whether a car on route `side` may go: the route holding the baton does. With no
+// baton out the first route goes, and the second only if nothing on the first is
+// under 3 s away (AllowedToProceed 0x8002BC20).
 static bool interAllowed(const TrafficInter* in, int type, int side) {
 	if (type < 1 || type > 2) return false;
 	if (in->baton == side) return true;
@@ -1557,19 +1511,19 @@ static bool interAllowed(const TrafficInter* in, int type, int side) {
 	return side == 0 || interSoonestEta(in, 0) >= TR_GIVE_WAY_ETA;
 }
 
-// MustStopBeforeProceeding (0x8002BD1C).
+// Whether route `side` has a stop sign, where a car must halt before going
+// (MustStopBeforeProceeding 0x8002BD1C).
 static bool interMustStop(int type, int side) {
 	return type == 3 || (type == 2 && side == 1);
 }
 
-// SetBaton (0x8002BCBC): taken unless the other route holds it.
+// Claims the right of way for route `side`, unless the other holds it.
 static void interSetBaton(TrafficInter* in, int side) {
 	if (in->baton != (side == 0 ? 1 : 0)) in->baton = (s8)side;
 }
 
-// MaybeReleaseBaton (0x8002C0CC), every frame for each (UpdateTraffic-
-// Intersections 0x8002FD48): the baton goes once nothing on its route is
-// within the stopping zone.
+// Gives up the baton once no car on its route is within the stopping zone. Run every
+// frame (MaybeReleaseBaton 0x8002C0CC).
 static void interRelease(TrafficInter* in) {
 	if (in->baton < 0) return;
 	bool near[2] = { false, false };
@@ -1578,12 +1532,9 @@ static void interRelease(TrafficInter* in) {
 	if (!near[(int)in->baton]) in->baton = -1;
 }
 
-// FlagUpcomingTrafficIntersections (0x8002B42C): the first traffic
-// intersection up the lane (GetFirstTrafficIntersection 0x80038FA4), how far
-// the car's nose is from its stopping zone -- the crossing point, less
-// GetLength, less the 12 m zone (GetDistanceToFirstTrafficIntersection
-// 0x80038FC8) -- and when it gets there at the speed it has (AddCarToList
-// 0x8002BEFC).
+// Finds the first intersection up the car's lane and puts the car on its list, with
+// the metres from its nose to the stopping zone and the seconds until it gets there
+// at its present speed (FlagUpcomingTrafficIntersections 0x8002B42C).
 static void flagUpcoming(Traffic* t, int i) {
 	TrafficCar* c = &t->car[i];
 	c->firstInter = -1;
@@ -1611,10 +1562,10 @@ static void flagUpcoming(Traffic* t, int i) {
 	}
 }
 
-// NeedToAvoidTrafficCar (0x8000E86C): a traffic car need not be avoided when
-// the two are coming to the car's first intersection down different routes,
-// neither of them in its stopping zone yet (AreCarsApproachingAlongDifferent-
-// Routes 0x8002BD78). The player is always avoided.
+// Whether the car needs to avoid `who`. It can ignore another traffic car that is
+// coming to the same intersection down the other route while neither is in the
+// stopping zone, as the right of way settles that. The player is always avoided
+// (NeedToAvoidTrafficCar 0x8000E86C).
 static bool needToAvoid(const Traffic* t, int self, int who) {
 	const TrafficCar* c = &t->car[self];
 	if (who < 0 || who >= TRAFFIC_MAX || c->firstInter < 0) return true;
@@ -1624,11 +1575,9 @@ static bool needToAvoid(const Traffic* t, int self, int who) {
 	return !apart;
 }
 
-// IsUpcomingStopSign (0x8002ACFC): a dead end (signpost type 3) at the
-// walk's last point, facing the car's way, that the car reaches inside a
-// second at max(its speed, 0.1). Think then has it StopDriving (0x80008B3C)
-// for good. Only the race routes carry any (3400 over the PC's route files);
-// RoutesFreeRoam.bin has none.
+// Whether the car is within a second of a dead end (signpost type 3) at the end of
+// its lane, where it stops for good. Only race routes have any
+// (IsUpcomingStopSign 0x8002ACFC).
 static bool upcomingStopSign(const TrafficCar* c) {
 	if (c->nNodes < 1) return false;
 	const TrafficNode* nd = &c->node[c->nNodes - 1];
@@ -1644,16 +1593,15 @@ static bool upcomingStopSign(const TrafficCar* c) {
 
 // ---------------------------------------------------------------- actions
 
+// The priority of each action (see TRAFFIC_ACT_* in traffic.h).
 static int actionScore(int action) {
 	return action == TRAFFIC_ACT_OBEY ? 600 : (action == TRAFFIC_ACT_AVOID ? 300 : 0);
 }
 
-// AIActionAvoidAvoidableAsTraffic::TryLane (0x80013F3C): whether the car,
-// in lane `cur` and `lat` metres right of it, may drive in lane `lane` -- a
-// forward traffic lane it can change to, with nobody ahead in it within the
-// avoid's look-ahead, or nobody it must avoid, or nobody under 5 s
-// (0x80316AD0) off, or someone other than the car it avoids that is further
-// off in time than that one.
+// Whether an avoiding car, in lane `cur` and `lat` metres right of it, may use lane
+// `lane`. It must be able to change to it, and the lane must be clear: nobody ahead
+// that matters or anyone over 5 s off, or at least someone other than the car being
+// avoided who is further off than that one (TryLane 0x80013F3C).
 static bool tryLane(const Traffic* t, int i, const CarSim* player, const float dir[2],
 		float range, int lane, int cur, float lat) {
 	const TrafficCar* c = &t->car[i];
@@ -1668,13 +1616,10 @@ static bool tryLane(const Traffic* t, int i, const CarSim* player, const float d
 	return time > c->avoidTime && who != c->avoidWho;
 }
 
-// Think (0x8002A8EC) every 0.2 s: off every intersection's list, then the
-// first one up the lane flagged, then AIGoalBeTrafficCar's action. The one
-// running is kept until it is done (HasBeenAccomplished) or ChooseNewAction
-// (0x8000CC34) finds one that scores higher: obey the intersection ahead
-// (600), else avoid what is ahead in the lane (300), else drive the lane (0).
-// Every action builds the drive target afresh (BuildDriveTarget 0x8001CFBC),
-// from where the car is across its lane.
+// A car's decisions, every 0.2 s: choose what to do (obey an intersection, avoid a car,
+// or just drive the lane), change lane if that helps, and set the speed to hold
+// (TrafficController::Think 0x8002A8EC). The running action is kept until it is done
+// or one with a higher score turns up.
 static void think(Traffic* t, int i, const CarSim* player) {
 	TrafficCar* c = &t->car[i];
 	float dir[2], lat;
@@ -1699,20 +1644,18 @@ static void think(Traffic* t, int i, const CarSim* player) {
 	float desired = desiredSpeed(c);
 	float time, gap, relV;
 
-	// UpdateStatus: whether the action running is done.
+	// Is the current action finished?
 	bool done = false;
 	if (c->action == TRAFFIC_ACT_OBEY) {
-		// HasBeenAccomplished (0x80014B50): no intersection up the lane; a
-		// new one starts it afresh (ResetForNewIntersection 0x80014618).
+		// Done once no intersection is ahead; a new one starts it afresh.
 		done = c->firstInter < 0;
 		if (!done && c->firstInter != c->obeyInter) {
 			c->obeyInter = c->firstInter;
 			c->obeyStopped = false;
 		}
 	} else if (c->action == TRAFFIC_ACT_AVOID) {
-		// HasBeenAccomplished (0x80013D80): the one it avoids is still ahead
-		// and not pulling away by more than 5 m/s, or someone is ahead within
-		// 5 s.
+		// Not done while the car being avoided is ahead and not pulling away by
+		// more than 5 m/s, or while anyone is ahead within 5 s.
 		bool keep = false;
 		const int who = someoneAhead(t, i, player, dir, range, TR_NO_TELEPORT, 0.0f, &time, &gap, &relV);
 		if (who == c->avoidWho && relV <= 5.0f) keep = true;
@@ -1730,7 +1673,7 @@ static void think(Traffic* t, int i, const CarSim* player) {
 		done = !keep;
 	}
 
-	// ChooseNewAction. A finished action counts as none, at -1.
+	// Choose a new action if one scores higher. A finished one counts as -1.
 	const int cur = done ? -1 : c->action;
 	const int curScore = done ? -1 : actionScore(c->action);
 	int want = TRAFFIC_ACT_LANE, avoidWho = -1;
@@ -1738,9 +1681,8 @@ static void think(Traffic* t, int i, const CarSim* player) {
 	if (cur != TRAFFIC_ACT_OBEY && curScore <= 600 && c->firstInter >= 0) {
 		want = TRAFFIC_ACT_OBEY;
 	} else if (cur != TRAFFIC_ACT_AVOID && curScore <= 300) {
-		// CalculateScore (0x80013BC4): anyone ahead in the lane within 5 s
-		// whom NeedToAvoidTrafficCar does not excuse -- unless it is a racer
-		// pulling away at over 20 m/s from a car on the TrafficMover.
+		// Avoid anyone ahead within 5 s, except a fast player while this car is
+		// still on the TrafficMover.
 		const int who = someoneAhead(t, i, player, dir, range, TR_NO_TELEPORT, 0.0f, &time, &gap, NULL);
 		if (who >= 0 && time <= 5.0f &&
 				!(who == TRAFFIC_MAX && !c->mellow && player->speed > 20.0f) &&
@@ -1768,11 +1710,10 @@ static void think(Traffic* t, int i, const CarSim* player) {
 	}
 
 	if (c->action == TRAFFIC_ACT_AVOID) {
-		// CalculatePointsToDrive (0x8001405C). Avoiding the player, and the
-		// player not coming at it faster than 40 m/s (0x80316B14), the car
-		// tries its own lane and then the ones beside it -- first the side
-		// the player is not drifting to -- and takes the first TryLane lets
-		// it have; with none, it brakes.
+		// Avoiding the player, if not closing at over 40 m/s: stay in this lane if
+		// it is clear, else try the lanes beside it, starting with the side the
+		// player is not drifting to. With none clear, brake
+		// (CalculatePointsToDrive 0x8001405C).
 		const int cur = nodeLane(&c->node[c->cur]);
 		float toPlayer = 0.0f;
 		bool brake = false;
@@ -1799,8 +1740,7 @@ static void think(Traffic* t, int i, const CarSim* player) {
 				}
 			}
 		}
-		// Then whoever is ahead in the lane it has chosen: IsSomeoneAhead-
-		// InThisLane at the choice's L, `lat` off the car's own across.
+		// Then check whoever is ahead in the lane it has chosen.
 		const int who = someoneAhead(t, i, player, dir, range, c->avoidLook, -lat, &time, &gap, NULL);
 		if (who >= 0) {
 			if (who != c->avoidWho) {
@@ -1809,9 +1749,8 @@ static void think(Traffic* t, int i, const CarSim* player) {
 			}
 			c->avoidTime = time;
 			if (c->sim.speed < 0.5f) {
-				// At rest behind it: the look-ahead stretched to the gap, and
-				// the lane the car has come to be in (GetNearestTrafficLane
-				// 0x80018650) taken as its own.
+				// Stopped behind it: look as far as the gap, and take the lane
+				// the car has ended up in as its own.
 				c->avoidLook = fmaxf(gap, fmaxf(c->avoidLook, 30.0f));
 				const TrafficNode* nd = &c->node[c->cur];
 				const float pos[2] = { c->x, c->y };
@@ -1823,18 +1762,16 @@ static void think(Traffic* t, int i, const CarSim* player) {
 					c->driveS = c->progress;
 				}
 			}
-			// Under 1.5 s (0x80316B20) off, or the player within the look-
-			// ahead, it slows; `toPlayer` stays 0 when it is not the player
-			// being avoided, so behind anything else it always does.
+			// Brake if under 1.5 s away, or if the player is within the look-ahead.
+			// `toPlayer` stays 0 when avoiding anyone else, so for them it
+			// always brakes.
 			brake = time < 1.5f || toPlayer <= c->avoidLook;
 		}
 		if (brake) desired = gap <= 15.0f ? 0.0f : fminf(desired, 6.0f);
 	} else if (c->action == TRAFFIC_ACT_OBEY) {
-		// CalculatePointsToDrive (0x80014CD0): the car ahead first, as the
-		// avoid would, and then the intersection. Held, the car slows to
-		// 6 m/s inside 30 m of the stopping zone and stops in it; at rest
-		// there (under 0.5 m/s), a stop sign has been obeyed. Let through,
-		// it takes the baton.
+		// Mind the car ahead first, then the intersection. A car that has to wait
+		// slows to 6 m/s within 30 m of the stopping zone and stops inside it;
+		// one that may go takes the baton (CalculatePointsToDrive 0x80014CD0).
 		const int who = someoneAhead(t, i, player, dir, range, TR_OBEY_LOOK, 0.0f, &time, &gap, NULL);
 		if (who >= 0 && needToAvoid(t, i, who) && (time < 1.5f || gap < TR_OBEY_LOOK))
 			desired = gap <= 15.0f ? fminf(desired, 0.0f) : fminf(desired, 6.0f);
@@ -1863,7 +1800,8 @@ static void think(Traffic* t, int i, const CarSim* player) {
 
 // ---------------------------------------------------------------- driving
 
-// TrafficMover::Move (0x8002A080).
+// Rolls a car along without physics: round the circle its steering angle gives, or
+// straight on, then updates its speed from the pedals (TrafficMover::Move 0x8002A080).
 static void moverMove(TrafficCar* c, float dt) {
 	const float fx = cosf(c->heading), fy = sinf(c->heading);
 	const float lx = -fy, ly = fx;
@@ -1872,6 +1810,7 @@ static void moverMove(TrafficCar* c, float dt) {
 	const float rearX = c->sim.wheel[3].pos[0];
 	const float wb = c->sim.wheel[0].pos[0] - rearX;
 	const float d = c->speed * dt;
+	// Turning about the rear axle; anything wider than 100 m counts as straight.
 	if (wb > 0.0f && fabsf(steer) >= wb / 100.0f) {
 		const float r = wb / steer;
 		const float dth = d / r;
@@ -1893,13 +1832,14 @@ static void moverMove(TrafficCar* c, float dt) {
 	c->speed = clampf(c->speed, 0.0f, TR_MAX_SPEED);
 }
 
+// One step of a car: follow the lane, think when it is due, steer and move.
 static void driveCar(Traffic* t, int i, const CarSimWorld* w, const CarSim* player, float dt) {
 	TrafficCar* c = &t->car[i];
 	walkExtend(t, c);
 	float dir[2], lat;
 	walkTrack(c, dir, &lat);
 	if (walkFinished(c)) {
-		// FuturePoints::AllowTeleportation: the lane ran out, the car goes.
+		// The lane has ended, so the car leaves the road for the teleporter.
 		disableCar(c);
 		return;
 	}
@@ -1911,9 +1851,8 @@ static void driveCar(Traffic* t, int i, const CarSimWorld* w, const CarSim* play
 		walkTrack(c, dir, &lat); // a lane change moves the walk
 	}
 
-	// The drive target: the lane at the driver's look-ahead, off it by the
-	// L the target has eased to there; the lateral offset is the car's off
-	// the target where it is.
+	// Steer for the lane at the driver's look-ahead distance, plus whatever is
+	// left of the car's sideways offset there (driveLAt).
 	const float bodySpeed = c->sim.vel[0] * c->sim.rot[0][0] + c->sim.vel[1] * c->sim.rot[0][1];
 	const float look = aidriver_lookahead(&c->drv, &c->sim, bodySpeed);
 	float tgt[3], tdir[2];
@@ -1928,7 +1867,7 @@ static void driveCar(Traffic* t, int i, const CarSimWorld* w, const CarSim* play
 	CarSimInput in;
 	aidriver_drive(&c->drv, &c->sim, dt, &in);
 	if (c->stopDriving) {
-		// StopDriving: the pedals let go, the brake held.
+		// Off the throttle, brake held.
 		in.throttle = 0.0f;
 		in.brake = 1.0f;
 		c->drv.prevThrottle = 0.0f;
@@ -1945,8 +1884,8 @@ static void driveCar(Traffic* t, int i, const CarSimWorld* w, const CarSim* play
 		if (c->sim.rbPos[2] < c->roadZ - TR_FALL_M)
 			disableCar(c);
 	} else {
-		// PORT: a mellow car out of the world's reach rolls on the
-		// TrafficMover until the teleporter takes it.
+		// PORT: a mellow car too far away for physics also rolls on the
+		// TrafficMover, until the teleporter takes it.
 		moverMove(c, dt);
 		walkTrack(c, dir, &lat);
 		carsim_traffic_pose(&c->sim, nearPlayer ? w : NULL, c->x, c->y, c->roadZ, c->heading,
@@ -1954,10 +1893,9 @@ static void driveCar(Traffic* t, int i, const CarSimWorld* w, const CarSim* play
 	}
 }
 
-// Car against car: the player's against each traffic car near it, and the
-// traffic's against each other. A hit puts a car on the MellowMover (Think's
-// AIActionTraffic hit, type 8); CheckForMajorCollisions (0x8002B5A4) stops
-// it driving once a collision's impulse passes 30.
+// Reacts to a hit on a traffic car: it goes onto physics, and stops driving for good
+// once the impulse adds up to TR_HIT_STOP. Hits over half a second apart are
+// counted separately (CheckForMajorCollisions 0x8002B5A4).
 static void hitCar(TrafficCar* c, float impulse) {
 	if (!c->mellow) {
 		c->mellow = true;
@@ -1973,6 +1911,8 @@ static void hitCar(TrafficCar* c, float impulse) {
 	}
 }
 
+// Collides two cars. `ca` and `cb` are their traffic cars, NULL for the player's or a
+// racer's; each traffic car is told how hard it was hit (its change of momentum).
 static bool contact(CarSim* a, TrafficCar* ca, CarSim* b, TrafficCar* cb, float dt) {
 	float pa[3], pb[3];
 	memcpy(pa, a->P, sizeof(pa));
@@ -1989,6 +1929,7 @@ static bool contact(CarSim* a, TrafficCar* ca, CarSim* b, TrafficCar* cb, float 
 	return true;
 }
 
+// The player against each traffic car near them, and those cars against each other.
 static void contacts(Traffic* t, CarSim* player, float dt) {
 	for (int i = 0; i < t->count; i++) {
 		TrafficCar* a = &t->car[i];
@@ -2015,8 +1956,9 @@ void traffic_car_contact(Traffic* t, CarSim* car, float dt) {
 	}
 }
 
-// ---------------------------------------------------------------- types
+// ---------------------------------------------------------------- car types
 
+// Whether the game data has a model pack for this car.
 static bool packExists(const char* root, const char* dir) {
 	char path[320];
 	snprintf(path, sizeof(path), "%s/CARS/%s.nfsc", root, dir);
@@ -2026,6 +1968,7 @@ static bool packExists(const char* root, const char* dir) {
 	return true;
 }
 
+// The model's texture slot with this name hash, -1 for none.
 static int findSlot(const Model3D* m, u32 hash) {
 	const int n = model3d_texture_count(m);
 	for (int i = 0; i < n; i++)
@@ -2033,10 +1976,10 @@ static int findSlot(const Model3D* m, u32 hash) {
 	return -1;
 }
 
-// The pack's TRFX block (tools/car_pack.py): the light material each batch is
-// authored with, the body's head- and brake-light markers, and from version 2
-// where each corner's tyre turns. A pack without one draws with the plain car
-// lighting and no flares; one before version 2 keeps its tyres still.
+// Reads the pack's TRFX block (written by tools/car_pack.py): each batch's light
+// material, the head- and brake-light positions and, from version 2, the points the
+// wheels turn about. A pack without one gets plain lighting and no flares; before
+// version 2 its wheels do not turn.
 #define TRFX_MAGIC   0x58465254u  // "TRFX"
 #define TRFX_HDR     16u
 #define TRFX_LIGHT   28u
@@ -2079,6 +2022,8 @@ static void loadExtras(Traffic* t, TrafficType* ty) {
 	carlights_setup(&ty->lights, &info);
 }
 
+// Loads a type's model, its light data and a texture array for each of its skins.
+// False when the model would not load.
 static bool loadType(Traffic* t, TrafficType* ty, void (*log)(const char*)) {
 	char path[320], name[48], b[400];
 	snprintf(path, sizeof(path), "%s/CARS/%s.nfsc", t->dataRoot, ty->car.geomDir);
@@ -2088,14 +2033,13 @@ static bool loadType(Traffic* t, TrafficType* ty, void (*log)(const char*)) {
 		return false;
 	}
 	model3d_set_car_lods(ty->model, true);
-	// The rear tyres' inboard axes, for TireFace's swap to TIRE_FRONT_B
-	// (car_pack.py BATCH_CORNER_SHIFT): the right one sits as authored,
-	// running inboard along +y, the left one half a turn about z. A pack from
-	// before the tags has no batch to swap.
+	// Which way the rear wheels' axles point, right then left, so the inner side
+	// of the tyre can be drawn (car_pack.py BATCH_CORNER_SHIFT). Packs made before
+	// that was added are not affected.
 	static const float rimAxis[2][3] = { { 0.0f, 1.0f, 0.0f }, { 0.0f, -1.0f, 0.0f } };
 	model3d_set_car_rims(ty->model, rimAxis);
 	loadExtras(t, ty);
-	// After the light materials, which are per batch as packed (#345).
+	// Must come after the light materials, which go by the batches as packed.
 	{
 		const int before = model3d_batch_count(ty->model);
 		const int gone = model3d_merge_batches(ty->model);
@@ -2131,9 +2075,9 @@ static bool loadType(Traffic* t, TrafficType* ty, void (*log)(const char*)) {
 	return true;
 }
 
-// SetInitialDesiredCarTypes (0x8003C760): up to four types, each capped at
-// its weight in the zone; the cars draw among the types that still have room
-// (PORT: the order of the draws is the port's own).
+// Picks a type for a new car, adding it to t->type if it is new; -1 for none. There are
+// at most TRAFFIC_TYPES, and each may have as many cars as its weight in the zone
+// (SetInitialDesiredCarTypes 0x8003C760). PORT: the order of the draws is not retail's.
 static int pickType(Traffic* t, const CarDb* db) {
 	int eligible[TRAFFIC_CANDIDATES + TRAFFIC_TYPES];
 	int n = 0;
@@ -2163,6 +2107,7 @@ static int pickType(Traffic* t, const CarDb* db) {
 
 static bool trafficOpen(Traffic* t, const TrafficOpen* o);
 
+// Selects the right road network for the call, then puts back the one in use.
 bool traffic_open(Traffic* t, const TrafficOpen* o) {
 	memset(t, 0, sizeof(*t));
 	if (!o || !o->cars || !o->track || o->level < 1 || o->level >= TRACKDB_TRAFFIC_LEVELS)
@@ -2190,12 +2135,12 @@ static bool trafficOpen(Traffic* t, const TrafficOpen* o) {
 	t->startOk = o->track->trafficStartOk[rev] != 0;
 	t->startClear = o->track->trafficStartClear[rev];
 
-	// AddTrafficCars (0x80119E20): min(16, TrackInfo +0xEC[reversed + level
-	// * 2]). Free roam is level 3, not reversed.
+	// How many cars the track asks for at this level and direction (TrackInfo
+	// +0xEC). Free roam is level 3, not reversed.
 	int count = o->track->trafficCars[rev + o->level * 2];
 	if (count > TRAFFIC_MAX) count = TRAFFIC_MAX;
 
-	// The zone the player starts in picks the weights (+0x3C).
+	// The zone the player starts in decides the mix of car types.
 	t->zoneType = 0;
 	if (o->paths && o->playerPos) {
 		const TrackPathZone* z = trackpath_find(o->paths, o->playerPos[0], o->playerPos[1],
@@ -2203,6 +2148,7 @@ static bool trafficOpen(Traffic* t, const TrafficOpen* o) {
 		if (z && z->unk30[3] < CARDB_TRAFFIC_ZONE_TYPES) t->zoneType = (int)z->unk30[3];
 	}
 
+	// The car types on offer: every traffic record that has a pack.
 	for (int r = 0; r < o->cars->count && t->nCand < TRAFFIC_CANDIDATES; r++) {
 		const CarRec* rec = &o->cars->recs[r];
 		if (rec->kind != 2 || !rec->geomDir[0]) continue;
@@ -2210,8 +2156,7 @@ static bool trafficOpen(Traffic* t, const TrafficOpen* o) {
 		t->cand[t->nCand++] = r;
 	}
 
-	// The routes with traffic each way, for GenerateRandomPoint -- each way
-	// the race's, on a route that runs against it.
+	// Running point totals for randomPoint, each way being the race's way.
 	t->nRoutes = gps_num_routes();
 	if (t->nRoutes > 0) {
 		t->cumFwd = (int*)calloc((size_t)t->nRoutes + 1, sizeof(int));
@@ -2228,7 +2173,7 @@ static bool trafficOpen(Traffic* t, const TrafficOpen* o) {
 		t->totalBack = t->cumBack[t->nRoutes];
 	}
 
-	// The intersections' state, as the chunk has it: no baton, nobody coming.
+	// Intersections start with no baton out and nobody coming.
 	t->nInter = gps_num_intersections();
 	t->inter = t->nInter > 0 ? (TrafficInter*)calloc((size_t)t->nInter, sizeof(TrafficInter)) : NULL;
 	if (!t->inter) t->nInter = 0;
@@ -2249,6 +2194,7 @@ static bool trafficOpen(Traffic* t, const TrafficOpen* o) {
 		return false;
 	}
 
+	// Give each car a type, a skin, a sim and a driver.
 	for (int i = 0; i < count; i++) {
 		TrafficCar* c = &t->car[i];
 		const int k = pickType(t, o->cars);
@@ -2263,7 +2209,7 @@ static bool trafficOpen(Traffic* t, const TrafficOpen* o) {
 		c->drv.racing = true;
 		c->drv.traffic = true;
 		c->drv.trafficMover = true;
-		// Spread the cars' Thinks over the period.
+		// Spread the cars' Thinks out so they do not all land on one frame.
 		c->thinkSec = TR_THINK_SEC * (float)i / (float)count;
 		c->used = true;
 		c->stopped = true;
@@ -2298,14 +2244,14 @@ void traffic_hide_all(Traffic* t, bool hide) {
 		TrafficCar* c = &t->car[i];
 		if (!c->used) continue;
 		if (hide) {
-			// DisableCar, then RecycleCar's +0x784.
+			// Remember who was on the road, for bringing them back.
 			c->hideActive = c->active;
 			disableCar(c);
 			interRemoveAll(t, i);
 		} else if (c->hideActive) {
-			// EnableCar: back on the road where it was, still recycled.
-			// PORT: only the cars that were on it; retail's also brings back
-			// one the teleporter had failed to place, where it stood.
+			// Back where it was, still free to be teleported. PORT: only cars that
+			// were on the road return; retail also brings back any the teleporter
+			// had failed to place.
 			c->active = true;
 		}
 	}
@@ -2327,6 +2273,7 @@ void traffic_close(Traffic* t) {
 static void trafficUpdate(Traffic* t, const CarSimWorld* w, CarSim* player, float dt,
 		void (*log)(const char* msg));
 
+// Selects the road network and lends the race's state to t->rc for the update.
 void traffic_update(Traffic* t, const CarSimWorld* w, CarSim* player,
 		const TrafficRace* race, float dt, void (*log)(const char* msg)) {
 	if (!t || !t->open || !player || dt <= 0.0f) return;
@@ -2343,9 +2290,8 @@ static void trafficUpdate(Traffic* t, const CarSimWorld* w, CarSim* player, floa
 		void (*log)(const char* msg)) {
 
 	if (!t->placed) {
-		// AddTrafficCars: each car put down somewhere on the network.
-		// PlaceNewCar (0x8002CD00): the drag strip's own in a drag (where a
-		// miss leaves the car off: PlaceNewCarOntoRaceTrack is not tried).
+		// First update: put every car on the road. A car that finds no place on a
+		// drag strip stays off.
 		for (int i = 0; i < t->count; i++) {
 			if (!t->car[i].used) continue;
 			if (t->drag) {
@@ -2368,12 +2314,11 @@ static void trafficUpdate(Traffic* t, const CarSimWorld* w, CarSim* player, floa
 		const float cp[2] = { c->x, c->y };
 		c->playerDist = dist2d(cp, pp);
 		c->hitLast += dt;
-		// Each car's TrackPathCoordinate, as every Car keeps one in a race.
+		// Keep its distance round the race up to date.
 		if (racing(t) && c->active) race_coord_update(t->rc->route, &c->coord, cp);
 	}
 
-	// DoTimestep (0x8002C8B0) thinks only while the race is on, and not
-	// while MakeAllTrafficCarsDisappear has the teleporter off.
+	// The teleporter runs only while the race is on and traffic is not hidden.
 	if (raceOn(t) && !t->hidden) {
 		t->thinkSec -= dt;
 		if (t->thinkSec <= 0.0f) {
@@ -2383,13 +2328,13 @@ static void trafficUpdate(Traffic* t, const CarSimWorld* w, CarSim* player, floa
 		}
 	}
 
-	// UpdateTrafficIntersections (0x8002FD48), every frame. PORT: a car off
-	// the road leaves the lists here; retail leaves it on them until its
-	// next Think, which a car the teleporter could not place may never have.
+	// Intersections, every frame. PORT: a car off the road leaves their lists at
+	// once; retail waits for its next Think, which may never come.
 	for (int i = 0; i < t->count; i++)
 		if (!t->car[i].active) interRemoveAll(t, i);
 	for (int x = 0; x < t->nInter; x++) interRelease(&t->inter[x]);
 
+	// Drive the cars, in steps short enough for the steering (TR_STEP_SEC).
 	int steps = (int)ceilf(dt / TR_STEP_SEC - 0.01f);
 	if (steps < 1) steps = 1;
 	const float h = dt / (float)steps;
@@ -2400,8 +2345,8 @@ static void trafficUpdate(Traffic* t, const CarSimWorld* w, CarSim* player, floa
 	}
 	contacts(t, player, dt);
 
-	// #401's donut watch (PORT, a diagnostic): a car that turns a whole circle
-	// in 8 s without leaving a 20 m circle says how it is driving.
+	// PORT, a diagnostic: log a car that turns a whole circle within 8 s without
+	// getting more than 20 m away, with how it is driving.
 	for (int i = 0; i < t->count; i++) {
 		TrafficCar* c = &t->car[i];
 		if (!c->used || !c->active) {
@@ -2452,6 +2397,7 @@ static void trafficUpdate(Traffic* t, const CarSimWorld* w, CarSim* player, floa
 		}
 	}
 
+	// The status line, every 10 s.
 	t->logSec -= dt;
 	if (log && t->logSec <= 0.0f) {
 		t->logSec = 10.0f;
@@ -2483,7 +2429,8 @@ static void trafficUpdate(Traffic* t, const CarSimWorld* w, CarSim* player, floa
 			t->cornerNew, t->cornerOn);
 		log(b);
 		if (player->speed < TR_STALL_PLAYER) {
-			// PORT, #341: what TooManyStalled is counting right now.
+			// The player is slow: what is stalled near them and why, as that
+			// stops the teleporter (tooManyStalled).
 			int nHit = 0, nSign = 0, nHeld = 0, nMellow = 0, nOther = 0;
 			float nearest = 1e9f;
 			for (int i = 0; i < t->count; i++) {

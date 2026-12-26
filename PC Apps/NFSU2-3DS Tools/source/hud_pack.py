@@ -75,12 +75,14 @@ import extract_global_textures as egt
 import huff
 import paint_pack
 
+# HUD.nfsh's header and record sizes; pack_hud() has the layout.
 HUD_MAGIC = b"NFSH"
 HUD_VERSION = 2
 HUD_HDR = 0x20
 HUD_REC = 16
 HUD_STYLE_REC = 8
 
+# Texture record flag: every texel is the same, so it need not be sampled.
 HUD_TEX_UNIFORM = 1 << 0
 
 OUT_NAME = "HUD.nfsh"
@@ -110,8 +112,8 @@ CUSTOM_STEMS = [
 ]
 
 # What the cluster additionally needs out of Global/HudTexturesSingleRace.tpk.
-# The other textures in that pack are the SMS/phone, d-pad, drift and getaway
-# overlays -- not this task, and left out rather than packed unused.
+# The pack's other textures (SMS/phone, d-pad, drift and getaway overlays) are
+# left out, bar the ones in DRIFT_HASHED_NAMES.
 INRACE_NAMES = [
     "3RDPERSON_REDLINE",
     "SHIFT_UP_ICON",
@@ -121,16 +123,16 @@ INRACE_NAMES = [
     "3RDPERSON_TURBORED_1",
     "3RDPERSON_TURBORED_2",
     "DRIFT_ANGLE_BACKING2",
-    # HUD_Drift.fng's angle box (TASKS.md #268 E): DriftGauge registers 1
-    # with a turbo, 3 without.
+    # HUD_Drift.fng's angle box: DriftGauge registers 1 with a turbo, 3
+    # without.
     "DRIFT_ANGLE_BACKING1",
     "DRIFT_ANGLE_BACKING3",
     # LapCounter's lap box, LapCounterBacking_1.
     "3RDPERSON_BOXLAPS",
-    # WrongWIndi's WrongWayImage (TASKS.md #247).
+    # WrongWIndi's WrongWayImage.
     "ICON_WRONGWAY",
     # RacePosition's PositionBacking, behind the place on the bottom screen
-    # (TASKS.md #268 D, hud_draw_race_stats).
+    # (hud_draw_race_stats).
     "3RDPERSON_BOXCORNER",
 ]
 
@@ -141,18 +143,18 @@ GLOBAL_HUD_NAMES = ["3RDPERSON_REDLINE_%d" % rpm
 # common pack rather than beside its lap box.
 GLOBAL_HUD_NAMES.append("3RDPERSON_BOXTIME")
 # NitrousGauge's NOS_Mask: the half disc Update turns over the TACH_NOS arc
-# (FEngSetRotationZ, 152 * nos - 180). hud.c reads its alpha on the CPU and is
+# (FEngSetRotationZ, 152 * nos - 180). hud.c reads its alpha on the CPU; it is
 # never drawn as an image of its own.
 GLOBAL_HUD_NAMES.append("NOS_MASK")
-# The rear-view mirror's frame and cut-out (TASKS.md #501): SPEED2.EXE's
+# The rear-view mirror's frame and cut-out: SPEED2.EXE's
 # FUN_005b98b0 loads both out of this pack (0x8707e8 / 0x8707ec). After the
 # mirror's scene, FUN_005caad0 blends RVM (black, alpha ~136 inside the
 # trapezoid) over the capture and then writes RVM_MASK's alpha into it, so
 # the mirror is the darkened view inside the trapezoid. Both 128x64 DXT3.
 GLOBAL_HUD_NAMES += ["RVM", "RVM_MASK"]
 
-# HUD_Drag.fng's art, out of GLOBAL/InGameDrag.bun's HudTexturesDrag.tpk
-# (TASKS.md #268 D): ChooseLoadableTextures' drag plates and redline bands,
+# HUD_Drag.fng's art, out of GLOBAL/InGameDrag.bun's HudTexturesDrag.tpk:
+# ChooseLoadableTextures' drag plates and redline bands,
 # and the textures the package authors itself. The tpk's info records clip
 # names at 23 characters (DRAG_POSITION_BACKING_01..03 all read
 # "DRAG_POSITION_BACKING_0"), so these are matched by bStringHash of the full
@@ -171,11 +173,11 @@ DRAG_NAMES = (["DRAG_RPM_%d_LINES" % rpm for rpm in (7000, 8000, 9000, 10000)] +
 DRAG_PLATE_MAXDIM = 256
 DRAG_PLATES = set(DRAG_NAMES[:4] + ["DRAG_RPM_BACKING"])
 
-# HUD_Drift.fng's BestDriftBacking (TASKS.md #268 E), in the same pack as the
-# cluster's art, whose info record clips it to "DRIFT_STYLE_POINTS_BACK": so
-# matched by bStringHash of the full name, as the drag set is.
+# HUD_Drift.fng's BestDriftBacking, in the same pack as the cluster's art. The
+# info record clips its name, so it is matched by bStringHash of the full name,
+# as the drag set is.
 DRIFT_HASHED_NAMES = ["DRIFT_STYLE_POINTS_BACKING",
-                      # The Outrun's GetAwayMeter (TASKS.md #268 H step 2),
+                      # The Outrun's GetAwayMeter,
                       # clipped the same way ("GETAWAY_DISTANCE_BACK...").
                       "GETAWAY_DISTANCE_BACKING",
                       "GETAWAY_DISTANCE_BAR",
@@ -205,9 +207,7 @@ def load_styles(pc_root):
 
 
 def is_uniform(rgba):
-    """True when every texel is the same RGBA value. Same question
-    texpack_is_uniform() answers at runtime for the frontend packs, asked here
-    instead because the answer is a property of the art, not of the load."""
+    """True when every texel is the same RGBA value."""
     return len(rgba) >= 4 and rgba.count(rgba[:4]) * 4 == len(rgba)
 
 
@@ -303,6 +303,7 @@ def main():
                          "eyeballing the art before it ships")
     args = ap.parse_args()
 
+    # Collect every texture, then shrink and encode them all below.
     picks = []  # (hash, name, w, h, srcfmt, rgba)
     exe = os.path.join(args.pc_root, EXE)
     if not os.path.isfile(exe):

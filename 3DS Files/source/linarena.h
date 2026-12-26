@@ -3,32 +3,28 @@
 
 #include <3ds.h>
 
-// The world's own piece of the linear heap (TASKS.md #270).
+// The world's own piece of the linear heap.
 //
-// The streamed world frees and re-allocates linear memory for the whole drive:
-// a section's vertex and index pools (50 KB to 6 MB each) and its share of the
-// texture bank (2 to 171 KB per texture), interleaved on one heap with
-// everything else. libctru's allocator is first-fit over all of it, and after
-// a few minutes of that the heap is in pieces: on 2026-10-25 a race had 23 MB
-// of linear memory free and no single block over 2.7 MB, so A32's vertex pool
-// did not allocate, and the run before it eight A sections never loaded at
-// all -- the user's "holes that never loaded".
+// The streamed world frees and re-allocates linear memory for the whole drive: a
+// section's vertex and index pools (50 KB to 6 MB each) and its textures (2 to 171
+// KB each). On the shared heap, with libctru's first-fit allocator, a few minutes
+// of that leaves plenty free in total but no block big enough for the next pool,
+// and sections fail to load.
 //
-// So the world gets one block, taken once at world_open() and sized to its
-// budget, and allocates inside it from both ends: textures first-fit from the
-// bottom, where same-sized ones reuse each other's holes, and geometry pools
-// best-fit from the top, where a freed pool leaves a gap the next one fits.
-// What the world holds can never eat into what the overlays and the race were
-// promised -- it stops at the arena's edge -- and what breaks up inside it
-// anyway is put back together by moving blocks (compaction, below). Retail's TrackStreamer has a pool of its own for the
-// same reasons (MakeSpaceInPool 0x802065E4 works on its largest free block).
+// So the world takes one block at world_open(), sized to its budget, and allocates
+// inside it from both ends: textures first-fit from the bottom, where same-sized
+// ones reuse each other's holes, and geometry pools best-fit from the top, where a
+// freed pool leaves a gap the next one fits. The world can never use memory the
+// overlays and the race count on, and what still breaks up inside is put back
+// together by moving blocks (compaction, below). Retail's TrackStreamer has a pool
+// of its own for the same reasons (MakeSpaceInPool 0x802065E4).
 //
-// Nothing calls into the arena directly: the link wraps libctru's
-// linearAlloc/linearMemAlign/linearFree (Makefile, -Wl,--wrap), and the world
-// says which end the next allocations on this thread come from with
-// arena_route(). citro3d's C3D_TexInitWithParams() and model3d's pools then
-// land in the arena without either knowing; linearFree() finds them by
-// address. Main thread only, like the allocator it stands in for.
+// Nothing allocates from the arena directly. The link wraps libctru's
+// linearAlloc/linearMemAlign/linearFree (Makefile, -Wl,--wrap), and the world says
+// which end the next allocations on this thread come from with arena_route().
+// citro3d's textures and model3d's pools then land in the arena without either
+// knowing, and linearFree() recognises them by address. Main thread only, like the
+// allocator it stands in for.
 
 typedef enum {
 	ARENA_OFF = 0,   // the ordinary linear heap (the default)
@@ -39,8 +35,8 @@ typedef enum {
 // Takes `bytes` of linear memory as the arena. False, with no arena, when the
 // heap will not give one block that size.
 bool arena_create(u32 bytes);
-// Gives the block back. Anything still allocated in it is leaked -- logged by
-// the caller through arena_used().
+// Gives the block back. Anything still allocated in it is lost; check arena_used()
+// first.
 void arena_destroy(void);
 bool arena_active(void);
 
@@ -62,22 +58,20 @@ u32  arena_run_if_freed(const void* p, const void* q);
 
 // ------------------------------------------------------------- compaction
 //
-// Two ends were not enough. On 2026-10-25 the arena itself was 12 MB free with
-// no block over 1 MB after a few minutes of driving -- a texture freed in the
-// middle of the pools, a pool freed in the middle of the textures -- and C22
-// and B26, wanted, did not fit. Retail meets the same thing with hole filling
-// after UnloadLRU (MakeSpaceInPool 0x802065E4); this is that: blocks move.
+// Even with two ends the free space slowly breaks into pieces, so blocks can be
+// moved to join it up again (retail does the same after UnloadLRU, in
+// MakeSpaceInPool).
 //
 // A block can move when its owner said who it is (arena_tag(), set around the
-// allocation the way arena_route() is) and says now that nothing is writing
-// it. arena_make_run() picks the window of the arena that is cheapest to
-// empty, copies each block in it to a free stretch outside it, flushes the
-// copy for the GPU, and has the owner repoint at the copy before the old
-// block is freed. Main thread only, between frames: the GPU must not be
-// reading what moves, which world_update() can promise because C3D_FrameBegin
-// waited for the last frame and this frame has drawn nothing yet. Every block
-// is assumed 0x80-aligned, which is all linearAlloc() gives and all citro3d
-// and model3d ask for.
+// allocation the way arena_route() is) and says now that nothing is writing it.
+// arena_make_run() picks the window of the arena that is cheapest to empty, copies
+// each block in it to a free stretch outside it, flushes the copy for the GPU, and
+// has the owner repoint at the copy before the old block is freed.
+//
+// Main thread only, between frames: the GPU must not be reading what moves.
+// world_update() can promise that because C3D_FrameBegin() has waited for the last
+// frame and this one has drawn nothing yet. Every block is assumed 0x80-aligned,
+// which is all linearAlloc() gives.
 
 // The owner tag the next allocations on this thread carry, 0 for none (such
 // a block never moves). Returns the previous one, for nesting.
@@ -106,9 +100,8 @@ ArenaRun arena_make_run(u32 need, u32 maxBytes, const ArenaMover* mv, u32* moved
 
 #endif
 
-// #521 round 4: while on, linearFree() only notes the block; the blocks are
-// freed by linarena_release_held(), called once the GPU has finished the frame
-// that may still read them (right after the main loop's C3D_FrameBegin()).
-// Returns how many it freed.
+// While on, linearFree() only notes the block. linarena_release_held() frees the
+// noted ones and returns how many; call it once the GPU has finished the frame that
+// may still read them (right after the main loop's C3D_FrameBegin()).
 void linarena_hold_frees(bool on);
 int  linarena_release_held(void);

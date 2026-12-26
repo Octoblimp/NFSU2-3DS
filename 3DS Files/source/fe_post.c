@@ -1,77 +1,54 @@
-// The frontend's top screen as SPEED2.EXE presents it (TASKS.md #312). See
-// fe_post.h.
+// The frontend's top screen as SPEED2.EXE presents it: the scene is drawn into a
+// target of its own, a glow is made from it, and both are put onto the panel.
+// See fe_post.h.
 //
-// The scene target is 256 or 512 wide where the screen needs 240 or 480: the
-// PICA200's colour buffer is laid out in 8x8 tiles row by row, the same as a
-// texture's, so a buffer whose width is a power of two is also a texture --
-// 512x1024 for the biggest, with only the first 800 rows ever written or
-// read. The panel's own target cannot be: 240 is not a power of two. So the
-// scene is drawn here, read back by the filters and the box-down pass, and
-// the panel only takes the result. The display transfer used to do the box
-// down (DISPLAY_TRANSFER_FLAGS_SS, #312's first cut), but that leaves no
-// texture to filter.
+// The scene target. The PICA200 lays a colour buffer out in 8x8 tiles row by
+// row, like a texture, so a buffer whose width is a power of two can be read as
+// one. The panel's own target cannot (240 wide), which is why the scene is drawn
+// in a 256 or 512 wide buffer here. The buffer is made for the largest scale the
+// caller will ask for; a smaller scene fills its first rows and columns. Scale
+// and glow size are fepost_mode()'s: a 2x2 scene is a heavy GPU load.
 //
-// How big (#319): #312 drew the scene 2x2, 480x800, and on the card the
-// frontend fell from 60 FPS to about 20 (UI_Main 45.4 ms of GPU a frame
-// against 14 before). fepost_mode() picks the scene's scale on each axis
-// and the glow's size; the buffer is made for the largest the caller will
-// ask for, and a smaller scene fills its first rows and columns.
-//
-// Orientation, which a render target and a texture agree on: clip-space +y is
-// the buffer's first row, which a texture reads as t = 1 (envmap.c reads its
-// faces the same way). A scene of 400 sy rows in a texture of 512 maxSy is
-// therefore t = 1 - 400 sy / (512 maxSy) .. 1, and its 240 sx columns
+// Orientation: clip-space +y is the buffer's first row, which a texture reads as
+// t = 1. A scene of 400 sy rows in a texture of 512 maxSy is therefore
+// t = 1 - 400 sy / (512 maxSy) .. 1, and its 240 sx columns
 // s = 0 .. 240 sx / (256 maxSx). Each texture unit has its own map from the
-// quad's 0..1 to its source (post.v.pica), so the scene and the glow need not
-// sit alike in their buffers.
+// quad's 0..1 to its source (post.v.pica).
 //
-// The filters are the PC's overbright glow as its tier 3 runs it in the
-// frontend (0x5cca00), as the PC runs it at half its screen's resolution:
+// The filters are the PC's overbright glow, tier 3 (0x5cca00), which the PC runs
+// at half its screen's resolution:
 //
-//   h    the scene, boxed down (the PC point-samples its back buffer)
+//   h    the scene, boxed down
 //   O    (a * 0.588 (a.r + a.g + a.b))^2, a = sat(4 (h - 0.2529)): the
-//        overbright ps (0x4407d0) at the frontend's settled threshold,
-//        [0x7ff10c] = 129, which the ps halves
+//        overbright ps (0x4407d0) at the frontend's settled threshold
 //   D    O blurred along x then y, twice ([0x7ff110]): 1/3 at +-1 texel and
 //        1/6 at +-3, the centre left out (0x7ff1cc, 0x7ff19c)
-//   out  h + 0.3137 max(0, D - 0.6275 h): the blend factors 0x50 and 0xa0 the
-//        frontend sets for the add into the glow buffer and for the reverse
-//        subtract before it
+//   out  h + 0.3137 max(0, D - 0.6275 h)
 //
-// The glow is 240x400, the panel's own size, or 120x200 (glowDiv 2), the
-// shipped one (#319: on the card the 240x400 glow was 6.4 ms of GPU a frame,
-// the 120x200 1.6). The PC's half of 640x480 is 320x240, so its blur's taps
-// are 1/320 of its screen's width apart: the camera's angle is the horizontal
-// one, as on the PC, so the taps here are spaced to that same part of the
-// panel's 400 -- 0.625 of a texel of the 200, 1.25 of the 400 -- and land
-// between texels, where the filter takes both.
+// Tier 4 would grade the scene first (the bleach filter, 0x5c68d0), which turns
+// the garage's yellow disc grey, so tier 3 is used.
 //
-// That glow buffer ([0x86ff70]) is not cleared between frames. 0x5cbb00
-// scales it by the BLENDFACTOR 0xff785aaa -- it keeps 120, 90 and 170 /255 of
-// its red, green and blue -- then draws the car's neon (RenderNeon 0x60d7f0)
-// and flares (0x60c8a0) into it, and the add above goes in after them; the
-// back buffer then takes the whole of it, ONE/ONE (0x5ccba5). Held still,
-// what goes in each frame settles at 1 / (1 - kept): 1.89, 1.55 and 3 times
-// itself, which is where the PC's violet tube and orange disc come from.
-// PORT: the settled buffer, not the buffer -- the lights drawn into the
-// scene at that gain, after the glow has read it, and the add at 0.3137 of
-// it. Kept, the buffer would be the scene's size (the lights test depth) and
-// the VRAM is not there; what it loses is the trail the lights leave for a
-// few frames as the car turns.
+// The glow is 240x400 or, with glowDiv 2, 120x200, a quarter of the GPU cost. The
+// PC's glow is 320 texels across, so the blur's taps are spaced to the same part
+// of the panel's 400 and land between texels, where the bilinear filter takes
+// both.
 //
-// Tier 4 grades the scene first (the bleach screen filter, 0x5c68d0), which
-// takes its blue from its green and turns the garage's yellow disc grey; the
-// PC shot of #312 has the yellow, so the tier 3 chain is the one here.
+// The PC does not clear its glow buffer ([0x86ff70]) between frames. It keeps
+// 120, 90 and 170 /255 of its red, green and blue (0x5cbb00), then adds the car's
+// neon (RenderNeon 0x60d7f0), its flares (0x60c8a0) and the glow above. Held
+// still, what goes in settles at 1 / (1 - kept): 1.89, 1.55 and 3 times itself,
+// which is where the PC's violet neon and orange disc come from.
+// PORT: only that settled state is reproduced. The lights are drawn into the
+// scene at that gain, after the glow has read it, and the glow is added at 0.3137
+// times it. Keeping a real buffer would need more VRAM than there is; what is
+// lost is the short trail the lights leave as the car turns.
 //
-// The glow targets are 256x408: a texture's width, and the 400 rows the glow
-// fills plus 8 left black, which the blur reads past the screen's far edge.
-// Their texture view is 256x512, laid out like the scene's. A viewport counts
-// its y from the buffer's last row, so the glow's 400 / glowDiv rows are
-// y = 408 - 400 / glowDiv .. 408.
+// The glow targets are 256x408: a texture's width, and the glow's 400 rows plus 8
+// left black, which the blur reads past the screen's far edge. A viewport counts
+// its y from the buffer's last row, so the glow is at y = 408 - 400 / glowDiv.
 //
-// The clears are the memory fill's (C3D_RenderTargetClear, as
-// C2D_TargetClear does it), not a quad drawn over the buffer: #312 drew one
-// over all of the 2x2 buffer, 409,600 pixels of colour and depth a frame on
+// Clears use the memory fill (C3D_RenderTargetClear), not a quad, which would
+// cost GPU fill over the whole buffer.
 // the GPU, before the room.
 #include "fe_post.h"
 
@@ -86,7 +63,7 @@
 
 #define GL_BUF_H 408    // the glow targets' rows: its 400 and 8 black ones
 #define PC_GLOW_W 320   // the PC's glow across its screen, half of 640
-#define GL_TEX_W 256
+#define GL_TEX_W 256    // the glow targets seen as textures
 #define GL_TEX_H 512
 
 // SPEED2.EXE's constants, as the TEV's 8-bit greys.
@@ -125,7 +102,7 @@ static struct {
 	int glowCleared;    // the glowDiv the glow buffers were last cleared for, 0 none
 	C3D_RenderTarget* glow[2];
 	C3D_Tex glowTex[2];
-	DVLE_s* dvle;   // the shared blob's (shaders.h, #352)
+	DVLE_s* dvle;   // the shared shader blob's (shaders.h); not owned
 	bool progReady; // prog and quad made (kept over fepost_release())
 	shaderProgram_s prog;
 	int uMap[3];
@@ -155,6 +132,7 @@ static void texOver(C3D_Tex* t, C3D_RenderTarget* rt, u16 w, u16 h,
 	C3D_TexSetWrap(t, GPU_CLAMP_TO_EDGE, GPU_CLAMP_TO_EDGE);
 }
 
+// v held to 1..max.
 static int clampScale(int v, int max) {
 	return v < 1 ? 1 : v > max ? max : v;
 }
@@ -268,6 +246,7 @@ static void sceneMap(float m[4]) {
 	m[3] = 1.0f - m[1];
 }
 
+// The same for the glow.
 static void glowMap(float m[4]) {
 	m[0] = (float)(PANEL_W / s.fglow) / GL_TEX_W;
 	m[1] = (float)(PANEL_H / s.fglow) / GL_TEX_H;
@@ -322,11 +301,10 @@ static void passDraw(void) {
 	C3D_DrawArrays(GPU_TRIANGLE_STRIP, 0, 4);
 }
 
-// citro3d's own depth map (C3D_Init's) and the 3D's test, as envmap.c puts
-// them back, no stage writing the combiner buffer, and C3D_Init's alpha
-// blend: C2D_Prepare() does not set one, so the passes' replace would draw
-// every 2D quad after them solid -- text as bars -- until something else
-// set it (#319: the GPU sweep's label, with the menu off).
+// Puts back the state the passes changed: citro3d's own depth map, the 3D's depth
+// test, no stage writing the combiner buffer, and C3D_Init's alpha blend. The
+// blend matters because C2D_Prepare() does not set one: left on replace, every 2D
+// quad drawn after would be solid, text included.
 static void passDone(void) {
 	C3D_DepthMap(true, -1.0f, 0.0f);
 	C3D_DepthTest(true, GPU_GREATER, GPU_WRITE_ALL);
@@ -349,10 +327,10 @@ static void glowOn(int i) {
 	C3D_SetViewport(0, GL_BUF_H - h, w, h);
 }
 
-// O, into glow 0, from the scene boxed down (unit 0's bilinear at each block's
-// shared corner where the scene has two texels a glow texel). Stage 0 is a,
-// kept in the combiner buffer; stages 1-3 the halved l, 0.294 (a.r + a.g +
-// a.b); stage 4 m = a times that; stage 5 4 m^2, which is (a l)^2.
+// The overbright pass (O above), from the scene boxed down into glow 0. Unit 0's
+// bilinear does the boxing. Stage 0 is a, kept in the combiner buffer; stages 1-3
+// the halved sum 0.294 (a.r + a.g + a.b); stage 4 is m = a times that; stage 5 is
+// 4 m^2, which undoes the halving and squares.
 static void overbright(void) {
 	float sm[4];
 	sceneMap(sm);
@@ -425,12 +403,10 @@ C3D_RenderTarget* fepost_target(void) {
 	return s.ready ? s.scene : NULL;
 }
 
-// The glow, from the scene as it stands, into glow 1: O, blurred, less the
-// reverse subtract's 0.6275 h. The subtract is here, not in the composite,
-// because the lights drawn after it are the PC's glow buffer's, not the back
-// buffer the subtract reads. Each glow texel's centre maps to the corner its
-// block of the scene shares, where the bilinear filter weighs the block's
-// texels alike, or to the scene texel's own centre when there is one.
+// Makes the glow from the scene as it stands, into glow 1: overbright, blurred
+// twice, less 0.6275 h. The subtract is done here, not in the composite, because
+// the car's lights are drawn into the scene afterwards and must not be part of
+// what is subtracted.
 static void glowPass(void) {
 	if (s.glowCleared != s.fglow) {
 		// The whole of each, when the glow's size changes: the passes write

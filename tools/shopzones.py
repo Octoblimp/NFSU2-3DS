@@ -19,6 +19,7 @@ TPZ_SHOP_TRIGGER = 14
 
 
 def chunks(buf, off, end):
+    """(tag, body offset, size) of each chunk in [off, end)."""
     while off + 8 <= end:
         t, s = struct.unpack_from("<II", buf, off)
         if t == 0 and s == 0:

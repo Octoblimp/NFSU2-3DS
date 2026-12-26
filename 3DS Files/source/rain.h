@@ -1,5 +1,5 @@
-// The weather (TASKS.md #315): retail's Rain class, one per player view, as
-// the GameCube build has it (Speed.elf; decompiles in tools/re/wip315).
+// The weather: rain, wind, wet road and rain fog. Retail's Rain class, one per player view,
+// as the GameCube build has it (Speed.elf; decompiles in tools/re/wip315).
 //
 //   IsRainingAt              0x80251144  the rain front: |0.5 cos(x / 50 m +
 //                                        WorldTimeSeconds, in degrees) + 0.5|
@@ -24,24 +24,16 @@
 //   SetRainBase              0x8025092C  the World's constructor: the road
 //                                        wet (dampness 1), every drop idle
 //
-// The dampness is what fades the road's reflection (#296): eDisplayFrame sets
-// KColorWorldReflection's alpha to dampness * 255 for the reflection views.
-// The haze is ScreenEffect type 2: the fog's colour (CalculateFogInfo writes
-// it, the Night Raining Fog layer's mixed in by the intensity). The GameCube
-// draws it as eScreenQuadReplace(0x6D), source over at alpha intensity * 128,
-// a grey veil over half the frame in a full rain. PC (SPEED2.EXE
-// FUN_005C7860, the user's reference) draws it as a 2x modulate instead
-// (D3DBLEND_DESTCOLOR / SRCCOLOR, colour writes only) whose colour is
-// ((c / 128 - 1) * I + 1) * 127.5: the Night Raining Fog grey (128) changes
-// nothing, the rain only tints the frame toward the fog colour. The port
-// draws PC's (the user, 2026-11-06, on the GameCube veil: "WAY TOO FOGGY").
+// Dampness fades the road's reflection: it sets KColorWorldReflection's alpha.
+// The haze tints the whole frame with the fog's colour. The GameCube draws a grey veil
+// (source over at alpha intensity * 128); PC (SPEED2.EXE FUN_005C7860) draws a 2x
+// modulate, under which the Night Raining Fog grey (128) changes nothing. The port uses
+// PC's, as the GameCube's veil is far too heavy here.
 //
-// PORT: retail steps every per-tick term once a frame at a floating frame
-// rate made for 60; here each one is scaled by dt * 60 so the rain falls as
-// fast at the 3DS's rate. Split screen is not ported, so eGetCurrentViewMode
-// is never above 2 and its 1/8 intensity never applies. OnScreenRain (the
-// lens drops; PC's "Rain Splatter" option, rain_drop.efx over the captured
-// frame) is PC's (#406, rain_lens_draw): the GameCube keeps their state and
+// PORT: retail steps every per-tick term once a frame, tuned for 60 Hz. Here each one is
+// scaled by dt * 60 so the rain falls as fast at the 3DS's rate. The lens drops
+// (OnScreenRain, "Rain Splatter" on PC) are PC's too: the GameCube keeps their state but
+// never draws them. Split screen is not ported, so its reduced intensity never applies.
 // never draws them.
 #pragma once
 
@@ -77,12 +69,11 @@ void rain_update(float dt, const RainInput* in, float forceIntensity);
 // before the 2D; it leaves the blend and depth state as afx_draw does.
 void rain_draw(const C3D_Mtx* vp);
 
-// OnScreenRain (#406), PC's "Rain Splatter" (g_RainEnable): up to 20 drops
-// on the lens while it rains and the car is not under cover, each showing the
-// frame around it through RAINDROPPC's refraction (rain_drop.efx). Active
-// when one would be drawn. Draw with the eye's finished frame (smear.h's
-// smear_capture) after the speed smear, before the 2D; `eye` 0 or 1 (the
-// stereo right eye). Leaves the depth test and blend as smear_draw() does.
+// The drops on the lens, PC's "Rain Splatter" (g_RainEnable): up to 20 while it rains and
+// the car is not under cover, each showing the frame around it refracted. Active when at
+// least one would be drawn. Draw with the eye's finished frame (smear.h's smear_capture)
+// after the speed smear and before the 2D; `eye` is 0, or 1 for the stereo right eye.
+// Leaves the depth test and blend as smear_draw() does.
 bool rain_lens_active(void);
 void rain_lens_draw(const C3D_Tex* frame, int eye);
 // DbgLensHold: the drops stop ageing and moving (retail's OverRide).
@@ -98,23 +89,22 @@ float rain_dampness(void);     // Rain +0x43E8, 0..1
 // the fog colour the frame is drawn with (0xRRGGBB).
 bool rain_haze(u32 fogRgb, u8 rgb[3]);
 
-// The world fog in the rain (#407). PC's CalculateFogInfo (SPEED2.EXE
-// 0x614300) blends the Normal Fog set at the car toward the Night Raining
-// Fog's by the intensity, and eDisplayFrame (0x5CB02D) hands the world's
-// vertex shaders FogValue = { 250, 1 / (250 - start), floor }, floor = 1 -
-// the density, at most 0.6. The shader (vs_1_1 in the world effects):
-// oFog = min(max((250 - z) / (250 - start), floor), 1), z the eye depth, 1 =
-// clear. `wet` is that with the rain blended in, `dry` without; false when it
-// does not rain (they would be the same) or there is no Normal Fog layer.
-// PORT: the port's world fog is its own (the draw-radius curve, #148, and the
-// GameCube's, whose world never reads these layers); the rain's share of PC's
-// fog, wet over dry, is laid on top of it (main.c rainFogTick).
+// The world fog in the rain. PC's CalculateFogInfo (SPEED2.EXE 0x614300) blends the Normal
+// Fog set at the car toward the Night Raining Fog's by the intensity, and eDisplayFrame
+// (0x5CB02D) turns it into a visibility per vertex:
+//   min(max((250 - z) / (250 - start), floor), 1), z the eye depth, 1 = clear,
+//   floor = 1 - density, at most 0.6
+// `wet` has the rain blended in, `dry` does not. rain_fog() is false when it is not raining
+// or there is no Normal Fog layer.
+// PORT: the port's world fog is its own, so only the ratio wet over dry is laid on top of
+// it (main.c rainFogTick).
 #define RAIN_FOG_END 250.0f   // 0x7A27A0
 typedef struct {
-	float start;   // FogInfo[3], field 1
-	float floor;   // FogValue.z
+	float start;   // depth where the fog begins, metres (FogInfo[3], field 1)
+	float floor;   // least visibility it goes down to (FogValue.z)
 } RainFog;
 bool rain_fog(RainFog* wet, RainFog* dry);
+// The visibility at eye depth `z`, by the formula above.
 float rain_fog_visibility(const RainFog* f, float z);
 
 // One line of state for the log.
